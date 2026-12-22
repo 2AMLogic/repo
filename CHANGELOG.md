@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.49 (2026-12-22)
+## 0.29.50 (2026-12-22)
 
 - **`/repo:reset` now stashes non-ignored untracked files alongside tracked work (#1459).** Both working-tree checks include untracked paths even when Git is configured to hide them. Before stashing, reset reports any ignored file that a restored tracked path could overwrite, or any assumed-unchanged path whose local edits Git could omit, and leaves the original work in place. A failed or incomplete stash stops the reset before pruning or switching branches. Stash review shows staged changes, working-tree changes and saved untracked files separately, including paths present in more than one group. If inspection fails, reset keeps the stash and stops before offering Drop.
+
+## 0.29.49 (2026-12-22)
 
 - **`/repo:optimize-ci` counts a renamed file at both its previous and its current path before counting its runs as documentation-only (#1463).** `repo-optimize-ci.py report` kept only each changed-file record's `filename`, and the files endpoint gives a renamed file its origin only as `previous_filename`, so a PR that moved a root-level Python file into `docs/` was reported as `1/1 classified PR runs touched only documentation files` and its run's minutes were credited to `unfiltered-pr-workflow` as avoidable, the same as a rename wholly inside `docs/`. A changed-file record now contributes its `previous_filename` beside its `filename` when it carries one, a non-documentation path at either end settles the PR on the page where it is read (no later page is requested), and paging and the endpoint's 3000-file limit still count records, since one rename names two paths: 2900 documentation renames are still a complete list. A move from `docs/tool.py` to `tool.py` earns zero minutes. A rename between two documentation paths earns full credit. Four new tests in `test_optimize_ci.py` send rename records through the six-minute fixture; two fail against the unmodified helper, and two hold the record-counted limit and the followed page, which a destination-only reader already passed.
 
