@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- `/repo:optimize-ci` counts jobs across every page of a sampled Actions run (#1444). The workflow and default-branch reports share the result and exclude runs with incomplete job lists from measured costs. When no complete sample remains, they use the existing wall-time fallback.
+
 ## 0.29.51 (2026-12-22)
 
-- `/repo:optimize-ci` counts jobs across every page of a sampled Actions run (#1444). The workflow and default-branch reports share the result and exclude runs with incomplete job lists from measured costs. When no complete sample remains, they use the existing wall-time fallback.
+- `/repo:update-tools` escapes pipes in the unavailable linked `VERSION` path (#1445). A link root named with a pipe no longer splits the report row into five cells: the Status cell keeps the channel, the consumer minimum and the host-update guidance, and the lookup still uses the literal path.
 
 ## 0.29.50 (2026-12-22)
 
