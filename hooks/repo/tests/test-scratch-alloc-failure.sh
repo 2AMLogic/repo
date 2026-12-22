@@ -64,6 +64,7 @@ MIGRATED_SUITES=(
     hooks/repo/tests/test-session-start-handoff.sh
     hooks/repo/tests/test-shell-wrapper.sh
     hooks/repo/tests/test-skill-parity.sh
+    hooks/repo/tests/test-uninstall-gitignore-rules.sh
 )
 
 REPRESENTATIVE_SUITES=(
