@@ -1666,8 +1666,8 @@ def _record_paths(record):
     """The paths one changed-file record names: a rename's previous and current path.
 
     The files endpoint gives a renamed file its destination as `filename` and
-    its origin only as `previous_filename`. A move into or out of `docs/`
-    changes code at one of its ends, so both are classified (#1463).
+    its origin only as `previous_filename`. Either path can fall outside
+    the documentation patterns, so both are classified (#1463).
     """
     current = record.get("filename", "")
     previous = record.get("previous_filename")

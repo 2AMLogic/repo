@@ -101,8 +101,8 @@ python3 .claude/skills/repo/scripts/repo-optimize-ci.py report --json
   not its first page. The helper follows the list's pages (100 files each)
   until a short page ends it, and stops sooner at a page holding a
   non-documentation file, which settles the answer. A renamed file counts at
-  both its previous and its current path, so moving a source file into `docs/`
-  (or a document out of it) is not documentation-only. A PR whose list cannot
+  both its previous and its current path. Both must match the documentation
+  patterns for the rename to count as documentation-only. A PR whose list cannot
   be read to its end — a page is unreadable, or the list reaches the API's
   3000-file limit with only documentation files so far — is left
   unclassified: out of the `N/M classified PR runs` evidence line and out of
