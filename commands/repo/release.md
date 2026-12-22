@@ -278,7 +278,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
            toml_python=$interpreter
            break
          fi
-       done < <(type -aP python3)
+       done < <(bash -c 'type -aP python3')
        if [ -z "$toml_python" ]; then
          echo "Cargo workspace bump requires a python3 on PATH with tomllib or tomli" >&2
          exit 1
