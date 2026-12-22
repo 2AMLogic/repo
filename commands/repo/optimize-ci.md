@@ -100,8 +100,10 @@ python3 .claude/skills/repo/scripts/repo-optimize-ci.py report --json
   A PR run counts as documentation-only on the PR's whole changed-file list,
   not its first page. The helper follows the list's pages (100 files each)
   until a short page ends it, and stops sooner at a page holding a
-  non-documentation file, which settles the answer. A PR whose list cannot be
-  read to its end — a page is unreadable, or the list reaches the API's
+  non-documentation file, which settles the answer. A renamed file counts at
+  both its previous and its current path. Both must match the documentation
+  patterns for the rename to count as documentation-only. A PR whose list cannot
+  be read to its end — a page is unreadable, or the list reaches the API's
   3000-file limit with only documentation files so far — is left
   unclassified: out of the `N/M classified PR runs` evidence line and out of
   the header's `PR file lists for X/Y PRs`. When a workflow has PR runs and
@@ -196,15 +198,33 @@ Check each finding against the repo before it goes in the report:
   a required check; say what you compared. A name with literal text before
   its first expression still matches on that prefix alone — confirm those by
   eye as well.
+- **Unreadable triggers.** The helper cannot resolve a YAML anchor, alias or
+  tag in `on:` — `pull_request: &p {paths-ignore: [...]}`, `on: &o
+  {pull_request: {...}}`, an alias standing for either, or an anchored event
+  or filter key such as `&f paths-ignore:` — so it cannot see
+  whether a workflow-level PR filter is there. Such a workflow gets
+  `unverified-required-check-paths` saying the trigger configuration could not
+  be read. A readable PR event in a mixed list can still be reported as
+  unfiltered. Its recommendation stays at job level until the unread event
+  names are verified. Settle this one from the file, not from
+  `gh pr checks` (a PR cannot show a filter that did not run): read the `on:`
+  block yourself, and if a PR trigger carries a `paths:`/`paths-ignore:` filter
+  and a job is a required check, report the critical case. A workflow the
+  helper cannot parse at all (`unparseable-workflow`, as with an anchor on its
+  own line before the filter's block) asks for the same check by hand. The
+  `duplicate-push-pr` finding is withheld the same way: a `push` trigger whose
+  configuration the helper could not read (`push: &p {branches: [...]}`, an
+  alias to one) is never reported as running on every branch, so read its
+  filter by hand before recommending `on.push.branches`; a readable `push:`
+  with no filter beside a PR trigger is still reported.
 
 ## 3. Choose the fix shape
 
 ### Path filtering — the required-check rule is absolute
 
-A workflow-level `on.pull_request.paths` / `paths-ignore` filter skips the
-**whole workflow**, and a skipped workflow reports **no status at all**. If any
-of its jobs is a required status check, every PR that touches none of those
-paths is blocked forever waiting for a status that will never arrive.
+When a workflow-level `on.pull_request.paths` / `paths-ignore` filter skips the
+**whole workflow**, it reports **no status**. Any required check that workflow
+provides stays pending and blocks the PR.
 
 So: **never recommend workflow-level `paths:` on a workflow that contains a
 required check — or when required checks could not be (fully) read, or a job

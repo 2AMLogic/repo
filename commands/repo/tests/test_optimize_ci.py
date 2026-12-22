@@ -185,7 +185,39 @@ class GlobTests(unittest.TestCase):
         self.assertFalse(oc.is_doc_only("commands/repo/deps.md"))
 
 
+TRIGGERED = """\
+    name: CI
+    on:@ON@
+    concurrency:
+      group: ci-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    jobs:
+      verify:
+        name: ubuntu-latest tests
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: make test
+"""
+PATH_FINDINGS = ("required-check-workflow-paths", "unverified-required-check-paths",
+                 "unfiltered-pr-workflow", "under-filtered-paths")
+
+
+def triggered_workflow(on):
+    """A PR workflow (#1484) whose only job reports the literal required check
+    `ubuntu-latest tests`. `on` is what follows `on:` on its line: an inline
+    value, or the indented trigger block written relative to a column-0 `on:`.
+    `make test` infers no toolchain, so only the trigger findings vary."""
+    return textwrap.dedent(TRIGGERED).replace("@ON@", on)
+
+
+def path_ids(report):
+    return [i for i in ids(report) if i in PATH_FINDINGS]
+
+
 class RequiredCheckSafetyTests(unittest.TestCase):
+    REQUIRED = ["ubuntu-latest tests"]
+
     def assert_no_workflow_level_paths_recommended(self, report):
         for f in report["findings"]:
             if f["id"] in ("unfiltered-pr-workflow", "required-check-workflow-paths"):
@@ -234,6 +266,187 @@ class RequiredCheckSafetyTests(unittest.TestCase):
                   - uses: dorny/paths-filter@v3
         """), " " * 6)
         self.assertNotIn("unfiltered-pr-workflow", ids(scan({"ci.yml": wf}, required=["unit tests"])))
+
+    ANCHORED_EVENT = "\n  pull_request: &p {paths-ignore: ['docs/**']}"
+    ANCHORED_ON = " &o {pull_request: {paths-ignore: ['docs/**']}}"
+    EVENTS_UNREAD = (ANCHORED_ON, " *triggers", " [pull_request, *pr]")
+
+    def assert_flagged_for_verification(self, report):
+        f = only(report, "unverified-required-check-paths")
+        self.assertEqual((f["severity"], f["category"]), ("medium", "required-check"))
+        self.assertTrue(f["workflow"].endswith(".github/workflows/ci.yml"), f["workflow"])
+        self.assertIn("could not be read", f["message"])
+        self.assertIn("workflow-level `paths:`/`paths-ignore:` filter", f["message"])
+        self.assertIn("stays pending", f["message"])
+        self.assertIn("blocked forever", f["message"])
+        self.assertIn("Read the `on:` block by hand", f["recommendation"])
+        self.assertIn("branch protection / ruleset settings", f["recommendation"])
+        self.assertIn("dorny/paths-filter", f["recommendation"])
+        self.assertNotIn("a workflow-level filter is safe", f["recommendation"])
+        self.assertNotIn("unfiltered-pr-workflow", ids(report))
+        return f
+
+    def test_anchored_inline_trigger_mappings_are_flagged_for_verification(self):
+        for why, on in (
+            ("an anchored event mapping", self.ANCHORED_EVENT),
+            ("an anchored on mapping", self.ANCHORED_ON),
+            ("an anchored pull_request_target mapping",
+             "\n  pull_request_target: &p {paths-ignore: ['docs/**']}"),
+            ("an aliased event mapping", "\n  pull_request: *pr"),
+            ("an aliased on mapping", " *triggers"),
+            ("a tagged on mapping", " !!map {pull_request: {paths-ignore: ['docs/**']}}"),
+        ):
+            with self.subTest(why):
+                report = scan({"ci.yml": triggered_workflow(on)}, required=self.REQUIRED)
+                self.assert_flagged_for_verification(report)
+                self.assertEqual(ids(report), ["unverified-required-check-paths"])
+
+    def test_unreadable_mapping_keys_cannot_hide_pr_filters(self):
+        for event in ("pull_request", "pull_request_target"):
+            for key in ("paths", "paths-ignore"):
+                config = f"{{{key}: ['docs/**']}}"
+                for on in (f" {{&ev {event}: {config}}}",
+                           f"\n  {event}:\n    &f {key}: ['docs/**']",
+                           f" {{{event}: {{&f {key}: ['docs/**']}}}}"):
+                    with self.subTest(on=on):
+                        self.assert_flagged_for_verification(
+                            scan({"ci.yml": triggered_workflow(on)}, required=self.REQUIRED))
+                        self.assert_flagged_for_verification(scan({"ci.yml": triggered_workflow(on)}))
+
+        workflow = triggered_workflow(" {pull_request: {paths-ignore: ['docs/**']}}")
+        with self.subTest(key="on"):
+            self.assert_flagged_for_verification(scan({"ci.yml": workflow.replace("on:", "&t on:", 1)}))
+
+    def test_the_unreadable_part_of_the_triggers_is_named(self):
+        for event in ("pull_request", "pull_request_target"):
+            with self.subTest(event=event):
+                on = f"\n  {event}: &p {{paths-ignore: ['docs/**']}}"
+                f = self.assert_flagged_for_verification(
+                    scan({"ci.yml": triggered_workflow(on)}, required=self.REQUIRED))
+                self.assertIn(f"the configuration of `{event}` could not be read", f["message"])
+                self.assertNotIn("the events that trigger", f["message"])
+                self.assertIn("job(s) `ubuntu-latest tests` here are REQUIRED status checks",
+                              f["message"])
+        for on in self.EVENTS_UNREAD:
+            with self.subTest(on=on):
+                report = scan({"ci.yml": triggered_workflow(on)}, required=self.REQUIRED)
+                f = [x for x in report["findings"] if x["id"] == "unverified-required-check-paths"]
+                self.assertEqual(len(f), 1, ids(report))
+                self.assertIn("the events that trigger this workflow could not be read", f[0]["message"])
+                self.assertNotIn("the configuration of", f[0]["message"])
+        with self.subTest(required="none configured"):
+            report = scan({"ci.yml": triggered_workflow(self.ANCHORED_EVENT)})
+            f = only(report, "unverified-required-check-paths")
+            self.assertIn("if any job here is a required check", f["message"])
+            self.assertNotIn("REQUIRED status checks", f["message"])
+
+    def test_anchored_block_trigger_mapping_is_unparseable_and_carries_the_guidance(self):
+        on = "\n  pull_request: &p\n    paths-ignore: ['docs/**']"
+        report = scan({"ci.yml": triggered_workflow(on)}, required=self.REQUIRED)
+        self.assertEqual(ids(report), ["unparseable-workflow"])
+        f = report["findings"][0]
+        self.assertTrue(f["workflow"].endswith(".github/workflows/ci.yml"), f["workflow"])
+        self.assertIn("could not parse", f["message"])
+        self.assertIn("`paths:`/`paths-ignore:`", f["recommendation"])
+        self.assertIn("required check", f["recommendation"])
+        self.assertIn("stays pending", f["recommendation"])
+        self.assertIn("blocked forever", f["recommendation"])
+        self.assertIn("by hand", f["recommendation"])
+
+    def test_ordinary_pr_triggers_keep_their_findings(self):
+        for event in ("pull_request", "pull_request_target"):
+            report = scan({"ci.yml": triggered_workflow(f"\n  {event}:\n    paths-ignore: ['docs/**']")},
+                          required=self.REQUIRED)
+            with self.subTest(event=event, filtered=True):
+                f = only(report, "required-check-workflow-paths")
+                self.assertEqual(f["severity"], "critical")
+                self.assertIn("stays pending", f["message"])
+                self.assertIn(f"workflow-level `{event}` path filter", f["message"])
+                self.assertEqual(ids(report), ["required-check-workflow-paths"])
+            report = scan({"ci.yml": triggered_workflow(f"\n  {event}:")}, required=self.REQUIRED)
+            with self.subTest(event=event, filtered=False, required=True):
+                f = only(report, "unfiltered-pr-workflow")
+                self.assertIn("contains required check(s) `verify`", f["recommendation"])
+                self.assertIn("do NOT add workflow-level `paths:`", f["recommendation"])
+                self.assertEqual(ids(report), ["unfiltered-pr-workflow"])
+            report = scan({"ci.yml": triggered_workflow(f"\n  {event}:")})
+            with self.subTest(event=event, filtered=False, required=False):
+                f = only(report, "unfiltered-pr-workflow")
+                self.assertIn("a workflow-level filter is safe", f["recommendation"])
+                self.assertEqual(ids(report), ["unfiltered-pr-workflow"])
+
+    def test_anchored_trigger_never_calls_a_workflow_level_filter_safe(self):
+        for on in (self.ANCHORED_EVENT, self.ANCHORED_ON):
+            for required in ({"required": []}, {"required_unknown": True}):
+                with self.subTest(on=on, **required):
+                    report = scan({"ci.yml": triggered_workflow(on)}, **required)
+                    self.assert_flagged_for_verification(report)
+                    self.assertEqual(ids(report), ["unverified-required-check-paths"])
+
+    def test_readable_triggers_beside_an_unreadable_one_keep_their_findings(self):
+        for why, on, expected in (
+            ("a readable filter stays critical beside an unreadable non-PR trigger",
+             "\n  pull_request:\n    paths-ignore: ['docs/**']\n  schedule: *cron",
+             ["required-check-workflow-paths"]),
+            ("a readable PR event keeps its advice beside an unreadable non-PR trigger",
+             "\n  pull_request:\n  push: &p {branches: [main]}",
+             ["unfiltered-pr-workflow"]),
+            ("a known filter stays critical beside an unreadable configuration key",
+             " {pull_request: {paths-ignore: ['docs/**'], &t types: [opened]}}",
+             ["required-check-workflow-paths"]),
+            ("a readable PR event keeps its advice beside an unreadable event name",
+             " [pull_request, *pr]",
+             ["unfiltered-pr-workflow", "unverified-required-check-paths"]),
+        ):
+            with self.subTest(why):
+                report = scan({"ci.yml": triggered_workflow(on)}, required=self.REQUIRED)
+                self.assertEqual(sorted(path_ids(report)), sorted(expected))
+                if "unfiltered-pr-workflow" in expected:
+                    self.assertIn("do NOT add workflow-level `paths:`",
+                                  only(report, "unfiltered-pr-workflow")["recommendation"])
+
+        workflow = triggered_workflow(" [pull_request, *event]").replace("name: CI", "name: &event push")
+        report = scan({"ci.yml": workflow})
+        self.assertEqual(sorted(path_ids(report)), ["unfiltered-pr-workflow", "unverified-required-check-paths"])
+        rec = only(report, "unfiltered-pr-workflow")["recommendation"]
+        self.assertIn("do NOT add workflow-level `paths:`", rec)
+        self.assertNotIn("a workflow-level filter is safe", rec)
+
+    def test_ordinary_trigger_spellings_are_not_unreadable(self):
+        for why, on, expected in (
+            ("a scalar event", " push", []),
+            ("a null value", "", []),
+            ("a null config", "\n  pull_request:", ["unfiltered-pr-workflow"]),
+            ("a list of events", " [push, pull_request]", ["unfiltered-pr-workflow"]),
+            ("a config without a filter", "\n  pull_request:\n    types: [opened]",
+             ["unfiltered-pr-workflow"]),
+            ("an ampersand inside an ordinary value",
+             "\n  pull_request:\n  push:\n    branches: [feat&dev]", ["unfiltered-pr-workflow"]),
+            ("a quoted key beginning with an ampersand is literal",
+             " {pull_request: {}, '&ev push': {}}", ["unfiltered-pr-workflow"]),
+        ):
+            with self.subTest(why):
+                report = scan({"ci.yml": triggered_workflow(on)}, required=self.REQUIRED)
+                self.assertEqual(path_ids(report), expected)
+
+    def test_normalize_on_reports_what_it_could_not_read(self):
+        nothing = (False, frozenset())
+        self.assertEqual(oc.normalize_on(None), ({}, nothing))
+        self.assertEqual(oc.normalize_on("push"), ({"push": {}}, nothing))
+        self.assertEqual(oc.normalize_on(["push", "pull_request"]),
+                         ({"push": {}, "pull_request": {}}, nothing))
+        self.assertEqual(oc.normalize_on({"pull_request": None, "push": {"branches": ["main"]}}),
+                         ({"pull_request": {}, "push": {"branches": ["main"]}}, nothing))
+        config = {"pull_request": {"paths-ignore": ["docs/**"], "types": oc.UnresolvedText("*t")}}
+        self.assertEqual(oc.normalize_on(config), (config, nothing))
+        self.assertEqual(oc.normalize_on(oc.UnresolvedText("&o {pull_request: {}}")), ({}, (True, frozenset())))
+        self.assertEqual(oc.normalize_on(["push", oc.UnresolvedText("*pr")]),
+                         ({"push": {}, "*pr": {}}, (True, frozenset())))
+        self.assertEqual(oc.normalize_on({oc.UnresolvedText("*ev"): {}}), ({"*ev": {}}, (True, frozenset())))
+        self.assertEqual(oc.normalize_on({"pull_request": oc.UnresolvedText("&p {paths-ignore: [...]}"),
+                                          "push": {}, "schedule": oc.UnresolvedText("*c")}),
+                         ({"pull_request": {}, "push": {}, "schedule": {}},
+                          (False, frozenset({"pull_request", "schedule"}))))
 
 
 # A PR workflow whose only job takes its name from an expression (#1425).
@@ -810,6 +1023,39 @@ class CacheTests(unittest.TestCase):
 
 class WastedRunTests(unittest.TestCase):
     PR_ONLY = "on:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n"
+    UNREADABLE_PUSH = (
+        ("an anchored inline push mapping", " &p {branches: [main]}"),
+        ("a tagged push mapping", " !!map {branches: [main]}"),
+        ("a push key the reader cannot resolve", "\n    &f branches: [main]"),
+    )
+    READABLE_UNFILTERED_PUSH = (
+        ("a null push mapping", ""),
+        ("an empty push mapping", " {}"),
+    )
+    READABLE_FILTERED_PUSH = (
+        ("a branches filter", "\n    branches: [main]"),
+        ("a branches-ignore filter", "\n    branches-ignore: ['*']"),
+        ("a tag-only filter", "\n    tags: ['v*']"),
+    )
+    MESSAGE = "triggers on `push` to every branch AND `pull_request`"
+    RECOMMENDATION = "Restrict `on.push.branches` to `[main]`"
+
+    def with_push(self, event, push):
+        return self.PR_ONLY.replace("on:\n  pull_request:", f"on:\n  {event}:\n  push:{push}")
+
+    def assert_no_duplicate_run_finding(self, wf):
+        report = scan({"w.yml": wf})
+        self.assertNotIn("duplicate-push-pr", ids(report))
+        return report
+
+    def assert_duplicate_run_finding(self, wf):
+        report = scan({"w.yml": wf})
+        f = only(report, "duplicate-push-pr")
+        self.assertIn(self.MESSAGE, f["message"])
+        self.assertIn(self.RECOMMENDATION, f["recommendation"])
+        self.assertEqual(f["measure"], "duplicate-push-runs")
+        self.assertEqual(f["severity"], "medium")
+        self.assertEqual(f["category"], "wasted-runs")
 
     def test_missing_concurrency_recommends_pr_only_cancel(self):
         f = only(scan({"w.yml": self.PR_ONLY}), "missing-concurrency")
@@ -844,6 +1090,48 @@ class WastedRunTests(unittest.TestCase):
         wf = self.PR_ONLY.replace("on:\n  pull_request:", "on: [push, pull_request]")
         self.assertIn("duplicate-push-pr", ids(scan({"w.yml": wf})))
         self.assertNotIn("duplicate-push-pr", ids(scan({"w.yml": node_workflow()})))
+
+    def test_unreadable_push_trigger_is_not_reported_as_running_on_every_branch(self):
+        for event in ("pull_request", "pull_request_target"):
+            for why, push in self.UNREADABLE_PUSH:
+                with self.subTest(event=event, why=why):
+                    self.assert_no_duplicate_run_finding(self.with_push(event, push))
+
+    def test_aliased_push_trigger_is_not_reported_as_running_on_every_branch(self):
+        for on in ("  pull_request: &p {branches: [main]}\n  push: *p",
+                   "  pull_request: &p {branches: [main]}\n  pull_request_target:\n  push: *p",
+                   "  pull_request_target: &p {branches: [main]}\n  pull_request:\n  push: *p"):
+            with self.subTest(on=on):
+                wf = self.PR_ONLY.replace("on:\n  pull_request:", f"on:\n{on}")
+                self.assert_no_duplicate_run_finding(wf)
+
+    def test_push_mapping_anchored_on_its_own_line_is_unparseable_not_duplicate(self):
+        for event in ("pull_request", "pull_request_target"):
+            with self.subTest(event=event):
+                wf = self.with_push(event, " &p\n    branches: [main]")
+                self.assertEqual(ids(self.assert_no_duplicate_run_finding(wf)), ["unparseable-workflow"])
+
+    def test_readable_unfiltered_push_plus_pr_still_runs_twice(self):
+        for event in ("pull_request", "pull_request_target"):
+            for why, push in self.READABLE_UNFILTERED_PUSH:
+                with self.subTest(event=event, why=why):
+                    self.assert_duplicate_run_finding(self.with_push(event, push))
+        with self.subTest(event="event list"):
+            wf = self.PR_ONLY.replace("on:\n  pull_request:", "on: [push, pull_request]")
+            self.assert_duplicate_run_finding(wf)
+
+    def test_readable_filtered_push_plus_pr_does_not_run_twice(self):
+        for event in ("pull_request", "pull_request_target"):
+            for why, push in self.READABLE_FILTERED_PUSH:
+                with self.subTest(event=event, why=why):
+                    self.assert_no_duplicate_run_finding(self.with_push(event, push))
+
+    def test_pr_only_and_push_only_workflows_do_not_run_twice(self):
+        self.assert_no_duplicate_run_finding(self.PR_ONLY)
+        self.assert_no_duplicate_run_finding(
+            self.PR_ONLY.replace("  pull_request:", "  pull_request_target:"))
+        self.assert_no_duplicate_run_finding(PUSH_ONLY)
+        self.assert_no_duplicate_run_finding(PUSH_ONLY.replace("branches: [main]", "tags: ['v*']"))
 
     def test_non_pr_workflows_are_not_asked_for_concurrency(self):
         wf = "on:\n  schedule:\n    - cron: '0 0 * * *'\njobs:\n  t:\n    runs-on: x\n    steps:\n      - run: make\n"
@@ -898,6 +1186,11 @@ def run(i, event, branch, created, updated, sha, conclusion="success", prs=(), h
             "head_repository_id": REPOS[head_repo],
             "head_repository": {"id": REPOS[head_repo], "full_name": head_repo},
             "pull_requests": [{"number": n} for n in prs]}
+
+
+def renamed(previous, current):
+    """One changed-file record as the files endpoint describes a rename (#1463)."""
+    return {"filename": current, "previous_filename": previous, "status": "renamed"}
 
 
 def listed_pr(number, branch, sha, head_repo, created="2026-08-31T00:00:00Z"):
@@ -1093,9 +1386,10 @@ class ReportTests(unittest.TestCase):
     def file_pages(number, *pages):
         """A route serving `pages` as the successive 100-per-page file-list pages of one PR.
 
-        A page is a list of filenames or an HTTP status. A request naming no
-        page gets the first one, as GitHub answers it; a page past the ones
-        given is a 404, so a request the list did not call for is not answered.
+        A page is a list of filenames, file records (dicts, passed through as
+        the API sends them) or an HTTP status. A request naming no page gets
+        the first one, as GitHub answers it; a page past the ones given is a
+        404, so a request the list did not call for is not answered.
         """
         def serve(endpoint):
             assert "per_page=100" in endpoint, endpoint
@@ -1104,7 +1398,9 @@ class ReportTests(unittest.TestCase):
             if index > len(pages):
                 return 404
             page = pages[index - 1]
-            return page if isinstance(page, int) else [{"filename": name} for name in page]
+            if isinstance(page, int):
+                return page
+            return [x if isinstance(x, dict) else {"filename": x} for x in page]
         return {f"repos/o/r/pulls/{number}/files": serve}
 
     @staticmethod
@@ -1112,6 +1408,7 @@ class ReportTests(unittest.TestCase):
         return [c for c in gh.calls if c.startswith(f"repos/o/r/pulls/{number}/files")]
 
     DOCS_PAGE = [f"docs/page-{i:03}.md" for i in range(100)]
+    RENAMES_PAGE = [renamed(f"docs/old-{i:03}.md", f"docs/new-{i:03}.md") for i in range(100)]
 
     def test_doc_only_estimate(self):
         f, _, _ = self.doc_only({"repos/o/r/pulls/1/files": [{"filename": "README.md"}],
@@ -1192,6 +1489,58 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(f["estMinutesSaved"], 0.0)
         self.assertIn("0/1 classified PR runs", f["estNote"])
         self.assertEqual(len(self.file_calls(gh, 1)), 1)
+
+    def test_doc_only_rename_counts_both_paths(self):
+        # The report of #1463: the reader kept only the destination filename,
+        # so moving a root-level Python file into docs/ scored six minutes.
+        for label, record, minutes, note in (
+                ("code to docs", renamed("tool.py", "docs/tool.py"), 0.0, "0/1"),
+                ("docs to code", renamed("docs/tool.py", "tool.py"), 0.0, "0/1"),
+                ("docs to docs", renamed("docs/old.md", "docs/new.md"), 6.0, "1/1")):
+            with self.subTest(label):
+                f, report, _ = self.doc_only(self.file_pages(1, [record]), prs=(1,))
+                self.assertEqual(f["estMinutesSaved"], minutes)
+                self.assertIn(f"{note} classified PR runs", f["estNote"])
+                self.assertEqual(report["history"]["prSampled"], 1)
+        # A rename beside plain files: one source path anywhere settles the PR.
+        f, _, _ = self.doc_only(self.file_pages(1, ["README.md", renamed("tool.py", "docs/tool.py"),
+                                                     "docs/x.md"]), prs=(1,))
+        self.assertEqual(f["estMinutesSaved"], 0.0)
+
+    def test_doc_only_page_of_renames_is_followed_to_the_code_change(self):
+        f, report, gh = self.doc_only(self.file_pages(1, self.RENAMES_PAGE, ["src/a.c"]), prs=(1,))
+        self.assertEqual(f["estMinutesSaved"], 0.0)
+        self.assertIn("0/1 classified PR runs", f["estNote"])
+        self.assertEqual(report["history"]["prSampled"], 1)
+        self.assertEqual(len(self.file_calls(gh, 1)), 2)
+        # All documentation on both sides of every rename, to the end of the list.
+        last = [renamed("docs/a.md", "docs/b.md")]
+        f, _, gh = self.doc_only(self.file_pages(1, self.RENAMES_PAGE, last), prs=(1,))
+        self.assertAlmostEqual(f["estMinutesSaved"], 6.0)
+        self.assertIn("1/1 classified PR runs", f["estNote"])
+        self.assertEqual(len(self.file_calls(gh, 1)), 2)
+
+    def test_doc_only_rename_settles_the_page_it_is_on(self):
+        # A code-to-docs rename at the end of page one: page two is not read,
+        # even though every destination filename on page one is documentation.
+        page = self.RENAMES_PAGE[:99] + [renamed("tool.py", "docs/tool.py")]
+        f, _, gh = self.doc_only(self.file_pages(1, page, 502), prs=(1,))
+        self.assertEqual(f["estMinutesSaved"], 0.0)
+        self.assertIn("0/1 classified PR runs", f["estNote"])
+        self.assertEqual(len(self.file_calls(gh, 1)), 1)
+
+    def test_doc_only_api_limit_counts_file_records_not_rename_paths(self):
+        # 3000 rename records name 6000 paths: the limit is the endpoint's
+        # record count, so page 30 is still read and the list is cut off there.
+        f, report, gh = self.doc_only(self.file_pages(1, *[self.RENAMES_PAGE] * 30), prs=(1,))
+        self.assertIsNone(f["estMinutesSaved"])
+        self.assertIn("not measured", f["estNote"])
+        self.assertEqual(report["history"]["prSampled"], 0)
+        self.assertEqual(len(self.file_calls(gh, 1)), 30)
+        # 2900 records: a complete list of documentation renames, under the limit.
+        f, _, gh = self.doc_only(self.file_pages(1, *[self.RENAMES_PAGE] * 29, []), prs=(1,))
+        self.assertAlmostEqual(f["estMinutesSaved"], 6.0)
+        self.assertEqual(len(self.file_calls(gh, 1)), 30)
 
     def test_doc_only_list_cut_off_at_the_api_limit_is_unclassified(self):
         # The files endpoint returns at most 3000 files: 30 full pages of
@@ -1513,6 +1862,73 @@ class DefaultBranchReportTests(unittest.TestCase):
              "repos/o/r/actions/runs/": jobs or job_route(10)}
         r.update(extra)
         return r
+
+    def job_page_report(self, *pages, other_run=False):
+        run = mrun(1, "2026-09-01T00:00:00Z", 70)
+        runs = [run]
+        if other_run:
+            runs.append(mrun(2, "2026-09-02T00:00:00Z", 15))
+        routes = self.routes(runs, jobs=job_route(10))
+        endpoint = "repos/o/r/actions/runs/1/jobs"
+
+        def serve(request):
+            self.assertIn("per_page=100", request)
+            match = re.search(r"[?&]page=(\d+)", request)
+            page = int(match.group(1)) if match else 1
+            return pages[page - 1] if 1 <= page <= len(pages) else 404
+
+        routes[endpoint] = serve
+        report, gh = self.report(routes, {"ci.yml": PUSH_ONLY})
+        history = report["history"]
+        return (
+            history["perWorkflow"][run["path"]],
+            history["defaultBranchRuns"][run["path"]],
+            [c for c in gh.calls if c.startswith(endpoint)],
+        )
+
+    def matrix_first_page(self):
+        job = job_route(1)["jobs"][0]
+        return {"total_count": 101, "jobs": [dict(job, name=f"shard-{i}") for i in range(100)]}
+
+    def test_job_minutes_include_the_last_matrix_job_in_both_reports(self):
+        last = {
+            "name": "integration",
+            "started_at": "2026-09-01T00:00:00Z",
+            "completed_at": "2026-09-01T01:00:00Z",
+        }
+        workflow, main, calls = self.job_page_report(
+            self.matrix_first_page(), {"total_count": 101, "jobs": [last]}
+        )
+        self.assertEqual((workflow["avgRunnerMinutesPerRun"], main["perRunMinutes"]), (160, 160))
+        self.assertEqual((workflow["sampledRuns"], main["sampledJobRuns"]), (1, 1))
+        self.assertEqual(main["costBasis"], "job-minutes")
+        self.assertEqual(workflow["jobs"]["integration"], 60)
+        self.assertEqual(workflow["jobSpread"]["integration"]["n"], 1)
+        self.assertEqual(len(calls), 2)
+
+    def test_incomplete_job_pages_fall_back_to_wall_time_in_both_reports(self):
+        for page in (502, {"total_count": 101, "jobs": []}, {}, {"jobs": [None]}):
+            with self.subTest(page=page):
+                workflow, main, _ = self.job_page_report(self.matrix_first_page(), page)
+                self.assertEqual((workflow["avgRunnerMinutesPerRun"], main["perRunMinutes"]), (70, 70))
+                self.assertEqual((workflow["sampledRuns"], main["sampledJobRuns"]), (0, 0))
+                self.assertEqual(main["costBasis"], "wall-time")
+                self.assertEqual((workflow["jobs"], workflow["jobSpread"]), ({}, {}))
+
+    def test_complete_single_page_run_still_measures_cost_beside_an_incomplete_run(self):
+        workflow, main, _ = self.job_page_report(self.matrix_first_page(), 502, other_run=True)
+        self.assertEqual((workflow["avgRunnerMinutesPerRun"], main["perRunMinutes"]), (10, 10))
+        self.assertEqual((workflow["sampledRuns"], main["sampledJobRuns"]), (1, 1))
+        self.assertEqual(main["costBasis"], "job-minutes")
+        self.assertEqual(workflow["jobs"], {"a": 10})
+
+    def test_exactly_one_full_job_page_uses_the_count_or_reads_the_empty_page(self):
+        jobs = self.matrix_first_page()["jobs"]
+        for pages in (({"total_count": 100, "jobs": jobs},), ({"jobs": jobs}, {"jobs": []})):
+            with self.subTest(page_count=len(pages)):
+                workflow, main, calls = self.job_page_report(*pages)
+                self.assertEqual((workflow["avgRunnerMinutesPerRun"], main["perRunMinutes"]), (100, 100))
+                self.assertEqual(len(calls), len(pages))
 
     def test_push_only_workflow_gets_overlap_and_replay_estimate(self):
         runs = [mrun(1, "2026-09-01T00:00:00Z", 10), mrun(2, "2026-09-01T00:02:00Z", 10),
@@ -2115,13 +2531,7 @@ class ReadOnlyAndCliTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    loader = unittest.defaultTestLoader
-    suite = unittest.TestSuite()
-    for case in (YamlReaderTests, GlobTests, RequiredCheckSafetyTests, UnderFilterTests, CacheTests,
-                 WastedRunTests, DefaultBranchStaticTests, ReplayTests, MainStatsTests,
-                 ReportTests, DefaultBranchReportTests, PullRequestIdentityTests,
-                 PerWorkflowSamplingTests, ReadOnlyAndCliTests):
-        suite.addTests(loader.loadTestsFromTestCase(case))
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     failed = len(result.failures) + len(result.errors)
     print(f"Passed: {result.testsRun - failed}")
