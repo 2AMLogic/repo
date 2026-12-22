@@ -174,7 +174,6 @@ the drop-in is inert, and fails under a working scoped grant.
 
 ```bash
 # host-optimize sudo posture — needs the /repo:sudo helpers (sudo.md step 1) in this call. Read-only.
-SUDO="sudo -n"
 if repo_sudo_resolve; then
     repo_sudo_state_report canonical
     repo_sudo_state_report legacy
@@ -188,9 +187,10 @@ fi
 - **info**: `all: verified` — passwordless sudo for everything — or
   `scoped: verified` — passwordless for launchctl, pkill, spctl and renice.
   Say which scope, and at which of the two paths the managed file lives.
-- **warn**: both scopes read `passwd` or `none` — no passwordless sudo on an
-  unattended agent build host, so a remote agent is blocked on every
-  root-level fix.
+- **warn**: `scoped: partial` — report the scoped commands that still require
+  a password, are denied or could not be verified. If both scopes are
+  `passwd` or `none`, report that the listing verifies neither blanket
+  access nor the four scoped commands.
 - **warn**: a managed file is `owned-all` or `owned-scoped` but marked
   `DOES NOT READ IT`, or its scope is not `verified` — the grant is on disk
   and not in effect (a dotted legacy name, an invalid chain, or a later rule

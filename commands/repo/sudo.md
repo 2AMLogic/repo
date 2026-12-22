@@ -136,15 +136,15 @@ Two scopes are supported:
 
 ### Verification: three checks, each one catching what the others cannot
 
-1. **Candidate syntax** — `sudo visudo -cf "$TMP"` validates the file in
-   isolation *before* it is copied into `/etc/sudoers.d/`. A malformed drop-in
+1. **Candidate syntax** — `visudo -cf` validates the file in
+   isolation *before* it is moved into `/etc/sudoers.d/`. A malformed drop-in
    never becomes live policy.
-2. **Inclusion** — after the copy, `sudo visudo -c` must **list the new file**.
+2. **Inclusion** — after the move, `visudo -c` must **list the new file**.
    Its exit status alone proves nothing: it is 0 with the file ignored (the
    dotted-name case, an insecure include directory) and 0 with a syntax error
    in a file sudo skips. Only the file's own line in the output shows that
    sudo read it.
-3. **Effect** — `sudo -n -l` lists the user's policy, and the grant must be
+3. **Effect** — the sudo policy listing shows the user's rules, and the grant must be
    *in effect* there: an explicit `NOPASSWD` entry for the requested scope,
    with no later entry taking it back. A failed check rolls the change back
    and exits non-zero (step 6).
@@ -160,7 +160,7 @@ host, in policy order, and sudo gives the **last matching rule** the deciding
 word. The interpreter in step 1 reads the listing exactly that way:
 
 - an entry is `(run-as) [tags:] commands`; only entries that may run as root
-  count, and the tags are sticky within one entry (`NOPASSWD: /bin/launchctl,
+  count, applying later run-as inclusions or exclusions. The tags are sticky within one entry (`NOPASSWD: /bin/launchctl,
   PASSWD: /usr/bin/pkill` means launchctl without a password, pkill with one);
 - `ALL` covers everything; a plain path covers that command; anything with a
   glob, arguments or a digest *may* match, so after the grant it makes the
@@ -172,22 +172,17 @@ word. The interpreter in step 1 reads the listing exactly that way:
   cold credentials when no `NOPASSWD` rule exists at all, or under
   `Defaults listpw=always`) is **unknown**, never a pass and never a failure.
 
-The verdicts are `verified`, `broader`, `passwd` (a matching rule wants a
-password), `denied`, `none` (no rule matches), `overridden`, `ambiguous` and
+The verdicts are `verified`, `broader`, `partial` (only some scoped commands
+are passwordless), `passwd`, `denied`, `none`, `overridden`, `ambiguous` and
 `unknown`. `sudo -n -ll` prints the same policy in a longer human-readable
 form (`Options: !authenticate` is `NOPASSWD`) when you want to read it
 yourself.
 
-A cached credential changes nothing here: the listing's tags describe the
-policy, not the session, so warm credentials cannot turn a `PASSWD` rule into a
-positive result — at most they let a listing be printed at all. It is
-deliberately not `sudo -k -n -l`: `-k` throws away the operator's cached
-credential, which is exactly what the rollback in step 6 relies on when the new
-grant is narrower than the one it replaces, and the verdict never depended on
-that cache — only the listing's availability does. The one place this command
-still uses `sudo -k -n true` is a final cold probe of an **ALL** grant in step
-6 — after inclusion and effect are already proven, and after the point where a
-rollback would need the cached credential.
+The tags describe the user's policy. Noninteractive inspection uses
+`sudo -k -n` so it neither relies on nor refreshes cached credentials.
+A refused read is reported as unknown. Confirmed application uses
+`sudo -n -l -U "$USER_NAME"` from the root transaction to read the original
+user's policy even after a grant has narrowed.
 
 ## Steps
 
@@ -195,12 +190,13 @@ rollback would need the cached credential.
 
 Every step below is built on these functions. **Define them in every Bash call
 that uses them** — paste this fence together with the step's own fence into one
-call. They never write and never prompt: each one reaches root through `$SUDO`,
-which is `sudo -n` unless a confirmed write flow sets it to plain `sudo`.
+call. They perform read-only inspection through `SUDO`,
+which is `sudo -k -n` unless the operator chooses an authenticated preview.
 
 ```bash
 # repo-sudo helpers (read-only) — define them in every Bash call that uses them
-SUDO="sudo -n"
+SUDO=(sudo -k -n)
+REPO_SUDO_TRANSACTION=no
 REPO_SUDO_HEADER='# Installed by /repo:sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md'
 REPO_SUDO_DIR=/etc/sudoers.d
 REPO_SUDO_SCOPED='/bin/launchctl, /usr/bin/pkill, /usr/sbin/spctl, /usr/bin/renice'
@@ -208,83 +204,115 @@ REPO_SUDO_SCOPED='/bin/launchctl, /usr/bin/pkill, /usr/sbin/spctl, /usr/bin/reni
 # Listing order is policy order and the LAST matching entry decides, exactly
 # as sudo evaluates a command, so an entry is judged by what comes after it.
 REPO_SUDO_AWK='
-function rootrunas(spec,    n, a, i, u) {
-    n = split(spec, a, / *: */)            # user part, optional " : group"
-    n = split(a[1], u, / *, */)            # comma-separated user list
-    for (i = 1; i <= n; i++)
-        if (u[i] == "ALL" || u[i] == "root" || u[i] == "#0") return 1
-    return 0
+function rootrunas(spec,    a, n, u, i, term, neg, applies) {
+    split(spec, a, / *: */)
+    n = split(a[1], u, / *, */)
+    for (i = 1; i <= n; i++) {
+        term = u[i]
+        neg = (term ~ /^!/)
+        sub(/^! */, "", term)
+        if (term == "ALL" || term == "root" || term ~ /^#0+$/)
+            applies = (neg ? 0 : 1)
+        else if (term ~ /^[%+]/ || term ~ /^[A-Z][A-Z_0-9]*$/)
+            applies = -1
+    }
+    if (applies && a[2] != "" && a[2] != "ALL") return -1
+    return applies
 }
-function classify(word) {
-    if (word == "ALL") return "A"
-    # anything but a plain path (a glob, arguments, quotes, a digest, braces)
-    # may or may not match a command: treat it as unclassifiable
-    if (word == "" || word ~ /[^A-Za-z0-9_\/.+-]/) return "U"
-    return "P"
-}
-function flush(    runas, rest) {
+function flush(    applies) {
     if (cur == "") return
     nentries++
     sub(/^[[:space:]]+/, "", cur)
-    tag = "passwd"                         # tags stick to the rest of one entry only
-    if (match(cur, /^\([^)]*\)[[:space:]]/) && rootrunas(substr(cur, 2, RLENGTH - 3)))
-        consume(substr(cur, RLENGTH + 1))
+    tag = "passwd"
+    if (match(cur, /^\([^)]*\)[[:space:]]/)) {
+        applies = rootrunas(substr(cur, 2, RLENGTH - 3))
+        if (applies) consume(substr(cur, RLENGTH + 1), applies)
+    }
     cur = ""
 }
-function consume(rest,    n, p, i, j, neg) {
+function consume(rest, applies,    n, p, i, cmd, neg, value, key, action) {
+    # A comma escaped inside an argument is not a command separator.
+    if (rest ~ /\\,/) { uncertain["*"] = ++order; uncertainLine["*"] = cur; return }
     n = split(rest, p, /,/)
     for (i = 1; i <= n; i++) {
-        sub(/^[[:space:]]+/, "", p[i]); sub(/[[:space:]]+$/, "", p[i])
-        while (match(p[i], /^[A-Z][A-Z_]*:[[:space:]]/)) {    # NOPASSWD: / PASSWD: / NOEXEC: ...
-            kw = substr(p[i], 1, RLENGTH - 1); sub(/: *$/, "", kw)
-            if (kw == "NOPASSWD") tag = "nopasswd"
-            else if (kw == "PASSWD") tag = "passwd"
-            p[i] = substr(p[i], RLENGTH + 1)
+        cmd = p[i]
+        sub(/^[[:space:]]+/, "", cmd)
+        sub(/[[:space:]]+$/, "", cmd)
+        while (match(cmd, /^[A-Z][A-Z_]*:[[:space:]]+/)) {
+            key = substr(cmd, 1, RLENGTH)
+            sub(/:[[:space:]]*$/, "", key)
+            if (key == "NOPASSWD") tag = "passwordless"
+            else if (key == "PASSWD") tag = "passwd"
+            cmd = substr(cmd, RLENGTH + 1)
         }
-        neg = (p[i] ~ /^!/)
-        sub(/^!/, "", p[i])
-        cls = classify(p[i])
-        if (cls == "A") {                                      # covers every command
-            for (j = 0; j <= nprobe; j++) { last[j] = (neg ? "deny" : tag); risk[j] = 0 }
-            narrow = ""; genline = cur
-        } else if (cls == "P") {                               # one exact command
-            if (neg || tag == "passwd") if (last[0] == "nopasswd" && narrow == "") narrow = cur
-            for (j = 1; j <= nprobe; j++) if (probe[j] == p[i]) { last[j] = (neg ? "deny" : tag); risk[j] = 0 }
-        } else {                                               # may or may not match
-            if (neg || tag == "passwd") for (j = 0; j <= nprobe; j++)
-                if (last[j] == "nopasswd") { risk[j] = 1; riskline[j] = cur }
+        neg = (cmd ~ /^!/)
+        sub(/^! */, "", cmd)
+        value = (neg ? "denied" : tag)
+        action = applies
+        if (cmd == "ALL") key = ""
+        else if (cmd == "sudoedit" || cmd ~ /^\/[a-zA-Z0-9_\/.+-]*[a-zA-Z0-9_.+-]$/) key = cmd
+        else if (match(cmd, /^\/[a-zA-Z0-9_\/.+-]*[a-zA-Z0-9_.+-][[:space:]]+/)) {
+            key = substr(cmd, 1, RLENGTH)
+            sub(/[[:space:]]+$/, "", key)
+            action = -1
+        } else key = "*"
+        if (action < 0 || key == "*") {
+            uncertain[key] = ++order
+            uncertainLine[key] = cur
+        } else {
+            last[key] = ++order
+            result[key] = value
+            rule[key] = cur
         }
     }
 }
-function outcome(j) {
-    if (last[j] == "") return "none"
-    if (last[j] == "deny") return "denied"
-    if (last[j] == "nopasswd") return (risk[j] ? "ambiguous" : "passwordless")
-    return "passwd"
+function outcome(cmd,    key, risk) {
+    key = (last[cmd] > last[""] ? cmd : "")
+    risk = "*"
+    if (uncertain[""] > uncertain[risk]) risk = ""
+    if (uncertain[cmd] > uncertain[risk]) risk = cmd
+    if (uncertain[risk] > last[key]) {
+        detail = uncertainLine[risk]
+        return "ambiguous"
+    }
+    detail = rule[key]
+    return (last[key] ? result[key] : "none")
 }
-BEGIN { nprobe = (scope == "scoped") ? split(allow, probe, /, /) : 0 }
-/^[[:space:]]*\(/ { flush(); cur = $(0); next }   # a new entry: "(runas) tags: commands"
-/^[[:space:]]*$/  { flush(); next }               # a blank line ends the entry list
-cur != ""         { cur = cur " " $(0) }          # sudo word-wraps long entries
+BEGIN { nprobe = split(allow, probe, /, /) }
+/^[[:space:]]*\(/ { flush(); cur = $(0); next }
+/^[[:space:]]*$/  { flush(); next }
+cur != ""         { cur = cur " " $(0) }
 END {
     flush()
     if (nentries == 0) { print "unknown no entry lines recognised"; exit }
-    r0 = outcome(0)
+    blanket = outcome("")
+    blanketDetail = detail
     if (scope == "all") {
-        if (r0 == "none") print "none"
-        else if (r0 != "passwordless") print r0 " " genline
-        else if (narrow != "") print "overridden " narrow
-        else print "verified " genline
+        if (blanket != "passwordless") { print blanket " " blanketDetail; exit }
+        for (cmd in last) {
+            if (cmd == "" || last[cmd] <= last[""]) continue
+            verdict = outcome(cmd)
+            if (verdict == "ambiguous") { print verdict " " detail; exit }
+            if (verdict != "passwordless") { print "overridden " detail; exit }
+        }
+        for (cmd in uncertain) {
+            if (cmd != "" && cmd != "*" && outcome(cmd) == "ambiguous") {
+                print "ambiguous " detail; exit
+            }
+        }
+        print "verified " blanketDetail
         exit
     }
     for (i = 1; i <= nprobe; i++) {
-        r = outcome(i)
-        if (r == "passwordless") continue
-        if (r == "ambiguous") print r " " riskline[i]
-        else print r " " probe[i]
-        exit
+        verdict = outcome(probe[i])
+        if (verdict == "passwordless") { allowed++; continue }
+        if (missing == "") first = verdict
+        else missing = missing ", "
+        missing = missing probe[i] " (" verdict ")"
+        if (verdict == "ambiguous") missing = missing " " detail
     }
-    if (r0 == "passwordless") print "broader " genline
+    if (missing != "") print (allowed ? "partial" : first) " " missing
+    else if (blanket == "passwordless") print "broader " blanketDetail
     else print "verified"
 }'
 
@@ -323,20 +351,41 @@ repo_sudo_path() {   # <canonical|legacy>: print that path
 # repo_sudo_classify <canonical|legacy> prints one of:
 #   absent | owned-all | owned-scoped | foreign | symlink | not-regular |
 #   unreadable | unknown
-repo_sudo_classify() {
-    local path body
+repo_sudo_definitions() {
+    declare -p REPO_SUDO_HEADER REPO_SUDO_DIR REPO_SUDO_SCOPED REPO_SUDO_AWK \
+        USER_NAME LOGIN_HEX DROPIN LEGACY_DROPIN
+    declare -f repo_sudo_path repo_sudo_grant repo_sudo_body repo_sudo_classify_path \
+        repo_sudo_classify repo_sudo_chain repo_sudo_effect repo_sudo_effect_report
+}
+
+repo_sudo_classify_path() {
+    local path rc
     path="$(repo_sudo_path "${1}")"
-    if ! $SUDO true 2>/dev/null; then echo unknown; return 0; fi
-    if $SUDO test -L "$path" 2>/dev/null; then echo symlink; return 0; fi
-    if ! $SUDO test -e "$path" 2>/dev/null; then echo absent; return 0; fi
-    if ! $SUDO test -f "$path" 2>/dev/null; then echo not-regular; return 0; fi
-    body="$($SUDO cat "$path" 2>/dev/null)" || { echo unreadable; return 0; }
-    [ -n "$body" ] || { echo unreadable; return 0; }
-    case "$body" in
-        "$(repo_sudo_body "${1}" all)")    echo owned-all ;;
-        "$(repo_sudo_body "${1}" scoped)") echo owned-scoped ;;
-        *)                                 echo foreign ;;
+    if [ ! -x "$REPO_SUDO_DIR" ]; then echo unknown; return; fi
+    if [ -L "$path" ]; then echo symlink; return; fi
+    if [ ! -e "$path" ]; then echo absent; return; fi
+    if [ ! -f "$path" ]; then echo not-regular; return; fi
+    cmp -s "$path" <(repo_sudo_body "${1}" all); rc=$?
+    case "$rc" in
+        0) echo owned-all; return ;;
+        1) ;;
+        *) echo unreadable; return ;;
     esac
+    cmp -s "$path" <(repo_sudo_body "${1}" scoped); rc=$?
+    case "$rc" in
+        0) echo owned-scoped ;;
+        1) echo foreign ;;
+        *) echo unreadable ;;
+    esac
+}
+
+repo_sudo_classify() {
+    if [ "${REPO_SUDO_TRANSACTION:-}" = yes ]; then
+        repo_sudo_classify_path "${1}"
+    else
+        "${SUDO[@]}" -- /bin/bash -p -c "$(repo_sudo_definitions)
+repo_sudo_classify_path "\${1}"" repo-sudo "${1}" 2>/dev/null || echo unknown
+    fi
 }
 
 # repo_sudo_chain <path> sets REPO_CHAIN to included | ignored | invalid |
@@ -346,8 +395,12 @@ REPO_CHAIN=""; REPO_CHAIN_DETAIL=""
 repo_sudo_chain() {
     local out rc mine
     REPO_CHAIN_DETAIL=""
-    out="$($SUDO visudo -c 2>&1)"; rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q '^sudo:'; then
+    if [ "${REPO_SUDO_TRANSACTION:-}" = yes ]; then
+        out="$(LC_ALL=C visudo -c 2>&1)"; rc=$?
+    else
+        out="$(LC_ALL=C "${SUDO[@]}" visudo -c 2>&1)"; rc=$?
+    fi
+    if [ "$rc" -ne 0 ] && grep -q '^sudo:' <<< "$out"; then
         REPO_CHAIN=unknown; REPO_CHAIN_DETAIL="$out"; return 0
     fi
     # macOS names the real directory, /private/etc/sudoers.d, in its @includedir
@@ -368,7 +421,11 @@ REPO_EFFECT=""; REPO_EFFECT_DETAIL=""
 repo_sudo_effect() {
     local listing rc line
     REPO_EFFECT_DETAIL=""
-    listing="$(sudo -n -l 2>&1)"; rc=$?
+    if [ "${REPO_SUDO_TRANSACTION:-}" = yes ]; then
+        listing="$(LC_ALL=C sudo -n -l -U "$USER_NAME" 2>&1)"; rc=$?
+    else
+        listing="$(LC_ALL=C "${SUDO[@]}" -l 2>&1)"; rc=$?
+    fi
     if [ "$rc" -ne 0 ]; then
         case "$listing" in
             *"may not run sudo"*|*"is not allowed to run sudo"*) REPO_EFFECT=none; return 0 ;;
@@ -407,7 +464,7 @@ repo_sudo_state_report() {
     esac
     if [ "${2:-}" = show ]; then
         printf '           contents:\n'
-        $SUDO cat "$path" 2>/dev/null | sed 's/^/             /'
+        repo_sudo_body "${1}" "${state#owned-}" | sed 's/^/             /'
     fi
 }
 ```
@@ -435,7 +492,7 @@ otherwise → ALL. (`--status` and `--remove` don't request a scope.)
 ### 3. `--status` — report only, write nothing
 
 Run step 1's fence and this one together, then **stop**. This mode never
-writes, never prompts (every `sudo` is `sudo -n`), does not touch cached
+writes, never prompts (every `sudo` is `sudo -k -n`), does not touch cached
 credentials, and leaves the files' mtimes alone.
 
 ```bash
@@ -443,7 +500,7 @@ credentials, and leaves the files' mtimes alone.
 repo_sudo_resolve || { echo "cannot resolve the login name" >&2; exit 1; }
 repo_sudo_state_report canonical
 repo_sudo_state_report legacy
-echo "policy:   what a passwordless sudo may do right now, read from the policy listing (sudo -n -l)"
+echo "policy:   what a passwordless sudo may do right now, read from the policy listing (sudo -k -n -l)"
 repo_sudo_effect_report all
 repo_sudo_effect_report scoped
 ```
@@ -469,374 +526,301 @@ Report what the lines mean, in these terms:
 
 A `file:` line of `owned-*` with `DOES NOT READ IT` is the defect this
 command exists to fix: a grant that looks installed and is not. Point the
-operator at step 5's repair.
+operator at the install preview in step 4.
 
-### 4. `--remove` — delete this command's drop-in files (confirm first)
+### 4. Preview the exact changes (install or remove)
 
-Only ever remove **this command's own** files — the paths whose state is
-`owned-all` or `owned-scoped` — never other files in `/etc/sudoers.d/`.
+Run the read-only helpers and this fence together. Set `MODE=remove` for
+`--remove` and `SCOPE=scoped` for `--scoped`. Report both paths and the
+specific changes listed. If inspection is unknown or unreadable, offer to run
+the same preview with `INSPECT=authenticated` so the operator can authenticate
+for inspection. Ask for confirmation of the actual changes only after that
+preview succeeds. Status always uses the noninteractive reads in step 3.
 
-> **Guard note**: `sudo rm -f "$path"` below is denied inside a
-> Loom-managed repo session under default `guards.rmScope=repo` — see the
-> consolidated guard note in [step 6](#6-confirm-then-write--validate--verify--roll-back)
-> for the full explanation and the manual remedy.
+```bash
+# repo-sudo preview — run with the helpers, before confirmation
+MODE="${MODE:-install}"
+SCOPE="${SCOPE:-all}"
+case "$MODE" in install|remove) ;; *) echo "MODE must be install or remove" >&2; exit 1 ;; esac
+case "$SCOPE" in all|scoped) ;; *) echo "SCOPE must be all or scoped" >&2; exit 1 ;; esac
+if [ "${INSPECT:-}" = authenticated ]; then SUDO=(sudo); fi
+repo_sudo_resolve && repo_sudo_name_fits "${DROPIN##*/}" || exit 1
+CANON="$(repo_sudo_classify canonical)"
+LEGACY="$(repo_sudo_classify legacy)"
+printf 'canonical: %s (%s)\nlegacy:    %s (%s)\n' "$DROPIN" "$CANON" "$LEGACY_DROPIN" "$LEGACY"
+case "$CANON:$LEGACY" in
+    *unknown*|*unreadable*) echo "refusing to plan changes without a readable inspection" >&2; exit 1 ;;
+esac
 
-1. Show what would go. Run step 1's fence with this one and report the
-   output; if nothing is `owned-*`, say so and stop (idempotent — nothing
-   to remove). If a path is `unknown`, the session cannot read it without a
-   prompt: say so rather than calling it absent.
+if [ "$MODE" = install ]; then
+    case "$CANON" in
+        owned-*|absent) ;;
+        *) echo "refusing to write: $DROPIN is $CANON" >&2; exit 1 ;;
+    esac
+    KEEP=""
+    case "$CANON:$LEGACY" in
+        "owned-$SCOPE:owned-"*) ;;
+        "owned-$SCOPE:"*) KEEP="$DROPIN" ;;
+        "absent:owned-$SCOPE") KEEP="$LEGACY_DROPIN" ;;
+    esac
+    if [ -n "$KEEP" ]; then
+        repo_sudo_chain "$KEEP"
+        repo_sudo_effect "$SCOPE"
+        if [ "$REPO_CHAIN:$REPO_EFFECT" = included:verified ]; then
+            printf 'already configured (%s) at %s\n' "$SCOPE" "$KEEP"
+            exit 0
+        fi
+    fi
+    if [ "$CANON" = "owned-$SCOPE" ]; then
+        printf 'keep and verify %s\n' "$DROPIN"
+    else
+        printf 'write %s with these contents:\n' "$DROPIN"
+        repo_sudo_body canonical "$SCOPE"
+    fi
+elif [ "${CANON#owned-}" = "$CANON" ] && [ "${LEGACY#owned-}" = "$LEGACY" ]; then
+    echo "nothing managed by /repo:sudo to remove"
+    exit 0
+fi
 
-   ```bash
-   # repo-sudo remove (1/2) — show what would be deleted. Needs the helpers in this call. Read-only.
-   repo_sudo_resolve || { echo "cannot resolve the login name" >&2; exit 1; }
-   repo_sudo_state_report canonical show
-   repo_sudo_state_report legacy show
-   ```
+for kind in canonical legacy; do
+    if [ "$kind" = canonical ]; then
+        [ "$MODE" = remove ] || continue
+        state="$CANON"
+    else
+        state="$LEGACY"
+    fi
+    case "$state" in
+        owned-*)
+            printf 'remove %s with these contents:\n' "$(repo_sudo_path "$kind")"
+            repo_sudo_body "$kind" "${state#owned-}" ;;
+    esac
+done
+printf 'Confirmation token: %s:%s:%s:%s:%s\n' "$MODE" "$LOGIN_HEX" "$SCOPE" "$CANON" "$LEGACY"
+```
 
-2. List each owned file with its contents and get an explicit **yes**.
-3. Delete exactly those files, re-validate, and report what policy remains —
-   all in one call, with step 1's fence in front. It authenticates once up
-   front (`sudo -v`) so the re-validation still runs after the only
-   passwordless grant is gone. It classifies again before deleting: a file
-   that is no longer verifiably ours is left in place.
+### 5. Confirm the preview
 
-   ```bash
-   # repo-sudo remove (2/2) — delete the owned files confirmed above. Needs the helpers in this call.
-   SUDO="sudo"
-   repo_sudo_resolve || { echo "cannot resolve the login name" >&2; exit 1; }
-   sudo -v || { echo "sudo could not authenticate — nothing was removed" >&2; exit 1; }
-   REMOVED=""
-   for kind in canonical legacy; do
-       path="$(repo_sudo_path "$kind")"
-       state="$(repo_sudo_classify "$kind")"
-       if [ "$state" = owned-all ] || [ "$state" = owned-scoped ]; then
-           sudo rm -f "$path" && REMOVED="${REMOVED} $path"
-       elif [ "$state" != absent ]; then
-           echo "left in place ($state): $path" >&2
-       fi
-   done
-   if [ -z "$REMOVED" ]; then
-       echo "nothing managed by /repo:sudo to remove"
-       exit 0
-   fi
-   echo "removed:$REMOVED"
-   if ! sudo visudo -c; then
-       echo "the sudoers chain no longer validates — run sudo visudo -c yourself now" >&2
-       exit 1
-   fi
-   echo "passwordless policy that remains, read from the policy listing:"
-   repo_sudo_effect_report all
-   repo_sudo_effect_report scoped
-   ```
-
-4. Report the outcome from the lines that follow. Do **not** claim that `sudo`
-   now prompts for a password: other policy — an admin group rule, another
-   drop-in — may still grant passwordless sudo, and the listing says exactly
-   what does.
-
-### 5. Idempotency check (install modes)
-
-Before writing anything, compare the state from step 2 (with `SUDO="sudo -n"`,
-step 1's helpers) against the **requested** scope. "Verified" below means the
-file is `owned-<scope>` **and** listed by `visudo -c` **and** `repo_sudo_effect`
-leaves `REPO_EFFECT` set to `verified`.
-
-| Canonical file | Legacy file | What this is | What to do |
-|---|---|---|---|
-| owned, same scope, verified | absent or not ours | already configured | **No-op.** Report "already configured (`<scope>`) at `<path>`" and stop — no prompt, no write. |
-| absent | owned, same scope, verified | already configured at the legacy path | **No-op** — the legacy grant is still read by sudo (a dot-free login). Say where it lives. |
-| absent | owned, but **not** read by sudo | an inert legacy file | Offer the repair (below). |
-| owned, other scope | any | a real change of the grant | Say so explicitly ("currently `ALL`; you asked for `scoped`") and confirm in step 6. |
-| absent | owned, other scope | a change from a legacy grant | Confirm in step 6; it installs the canonical file and retires the legacy one. |
-| owned | owned | both paths exist | Report both. Removing the legacy file needs its own confirmation; step 6 does it. |
-| absent | absent or not ours | fresh install | Step 6. It never touches the legacy path unless that file is owned. |
-| foreign, symlink, not-regular, unreadable | — | not ours at the canonical path | **Stop.** `/repo:sudo` never replaces a file it cannot verify as its own. |
-| unknown | — | cannot inspect without a prompt | Say so. Step 6 authenticates first and checks again. |
-
-The **repair** — an owned legacy file that sudo does not read (the dotted
-login), or one being changed — needs an explicit confirmation: show the
-contents that will be written to the canonical path, say that the legacy file
-will be removed once the replacement is verified, and get a **yes**. A failed
-repair leaves the previous policy untouched (step 6 rolls back).
+Show the exact contents and paths from the preview and get an explicit **yes**
+for the writes and deletions. The token binds the login, scope and both file
+states to that preview. Keep it from the confirmed preview. If a file changes
+or becomes unreadable before application, get a fresh preview and confirmation.
+A same-scope grant at either path is a no-op when it is included and effective
+and there is no legacy cleanup to confirm.
 
 ### 6. Confirm, then write / validate / verify / roll back
 
-Always show the **exact file contents** — `repo_sudo_body canonical <scope>`
-prints them — name the target path, state whether a legacy file will be
-retired, and get an explicit **yes** before touching anything, even without
-`--ask`. Never write silently.
+Send **one Bash call** containing this fence first, then step 1's helpers,
+then a call to `repo_sudo_apply` with `MODE`, `SCOPE` and `CONFIRMED` set
+from the confirmed preview. The complete
+transaction runs in one root Bash process authorized by sudo before making
+any policy changes. A scoped replacement or removal can revoke the grant
+that authorized the process. The process still has authority to validate and
+restore the files. If sudo denies the root Bash process, the transaction
+cannot start. The effect check lists the original user's rules from that
+process, and never executes a service command.
 
-The candidate file is always built at `0440` in an `mktemp` file and
-syntax-checked **in isolation** with `sudo visudo -cf "$TMP"` *before* it is
-copied into `/etc/sudoers.d/` — only a syntactically valid file ever goes
-live. There is no separate "enable" step for a sudoers.d file: the
-`@includedir` / `#includedir` directive picks it up on the very next `sudo`
-parse, so a broken file that reaches the directory is *already* live policy —
-and because sudo fails closed on a syntax error, the rollback `sudo rm` could
-be denied by the very file it is trying to remove. Validating `$TMP` first
-makes that failure mode impossible. What the isolated check cannot see —
-whether sudo *reads* the file once it lands, and whether the grant is actually
-in effect — is what the two checks after the copy are for:
+The transaction compares file states under a lock, copies and checks each
+owned file it will touch, and stages the `0440` candidate in a private
+`mktemp` directory on the same filesystem. It validates the candidate with
+`visudo -cf` before renaming it into place. It checks that `visudo -c` lists
+the canonical file before retiring any confirmed legacy file, then checks
+the chain and the requested policy. Any failed check or confirmed deletion
+exits nonzero and restores the prior files. Removal also re-validates and
+reports the policy that remains.
 
-1. **Inclusion.** `repo_sudo_chain "$DROPIN"` must leave `REPO_CHAIN` set to
-   `included`.
-2. **Legacy retire.** Only now, with the replacement verified as parsed, is an
-   owned legacy file removed; the chain is checked again.
-3. **Effect.** `repo_sudo_effect "$SCOPE"` must leave `REPO_EFFECT` set to
-   `verified` (plus a cold `sudo -k -n true` for ALL).
-
-Any other result runs `rollback`: the content this call replaced or removed is
-put back, a file this call created is deleted, and the chain is re-validated
-— then the fence exits non-zero.
-
-> **Guard note — these two writes, and all five `rm` calls in this file, are
-> denied inside a Loom-managed repo session, by design.**
+> **Guard note.** The transaction's `rm -f "$path"` handles confirmed removal,
+> legacy retirement, rollback of a new drop-in and staging cleanup.
+> The repo-scoped rm guard (default `guards.rmScope=repo`) blocks an unresolved target
+> (`rm-scope-unresolved-var`) even without managed worktrees. A literal
+> per-user sudoers path is outside the repo and is denied by
+> `rm-scope-outside-repo`. With a managed worktree, write confinement also
+> rejects unresolved writes (`worktree-write-confinement-unresolved-var`),
+> including the `mktemp` staging path and
+> per-user destination. The gate blocks the whole Bash call before the
+> first write. Keep the helpers and the complete transaction in that call.
+> The guard contract is exercised in
+> `commands/repo/tests/test-sudo-rm-guard-contract.sh`.
 >
-> **The two writes below.** The worktree-write-confinement guard
-> (`hooks/repo/guard-destructive.sh`, tag
-> `worktree-write-confinement-unresolved-var`) fails **closed** on any Bash
-> write whose target is an unexpanded shell variable, because it cannot tell
-> where the write will land. Both writes below are exactly that shape:
->
-> - `repo_sudo_body canonical "$SCOPE" > "$TMP"` — `$TMP` holds `$(mktemp)`, a
->   command substitution the guard's same-command variable resolution can
->   never substitute (it only resolves a *literal* assigned value, and only
->   for an **unquoted** `$NAME` token — a double-quoted `"$VAR"` target is
->   left unresolved even when its value is a plain literal).
-> - `sudo cp "$TMP" "$DROPIN"` — `$DROPIN` is per-user by construction
->   (`/etc/sudoers.d/repo-sudo-$(id -un | od -An -v -tx1)`), so it cannot be
->   spelled literally in this file at all.
->
-> The write deny is keyed to whether **any** managed worktree exists in the
-> repository, not to whether the current session is inside one, so it fires
-> from the main checkout too. With zero managed worktrees the write guard
-> fails open and these two writes run unchanged.
->
-> **All five `rm` calls in this file** — step 4's (`--remove`)
-> `sudo rm -f "$path"` (uninstall), this step's first `rm -f "$TMP"`
-> (candidate-validation-failure cleanup) and second `rm -f "$TMP"`
-> (post-install cleanup), this step's `sudo rm -f "$LEGACY_DROPIN"`
-> (legacy retire) and this step's `sudo rm -f "$DROPIN"`
-> (post-install rollback). A separate guard, the repo-scoped `rm`
-> guard (same `hooks/repo/guard-destructive.sh`, tag
-> `rm-scope-unresolved-var`), fails **closed** on all five for the same
-> underlying reason as the write guard above: `$DROPIN`, `$LEGACY_DROPIN`,
-> `$path` and `$TMP` are each the **entire** rm target with no literal path
-> preceding them, so the guard cannot tell where the delete resolves and
-> refuses to guess.
->
-> **This guard's trigger is broader than the write guard's, and the
-> zero-managed-worktree escape hatch above does NOT apply to it.** Unlike
-> write confinement, `rm_scope_repo_enabled()` checks **config only**
-> (`guards.rmScope` / `LOOM_RM_SCOPE` / `REPO_RM_SCOPE`) and **defaults to
-> `repo`** — there is no "only when a managed worktree exists in this repo"
-> condition. So running `/repo:sudo` exactly as recommended at the top of
-> this file — from a host session outside any Loom-managed checkout — avoids
-> the write denials above but does **not** avoid these `rm` denials.
->
-> Narrowing the rule so `$DROPIN` resolves doesn't help either: fully
-> resolved, `$DROPIN` is `/etc/sudoers.d/repo-sudo-<hex-login>`, which is
-> outside the repo under *any* resolution and would still be denied — just by
-> the ordinary out-of-repo `rm-scope-outside-repo` rule instead. Recovering the
-> variable only changes which rule fires, not the outcome. (Making it
-> succeed would require an `/etc/sudoers.d` allowlist entry, which is just a
-> narrower version of exempting this one command — the shape the guard
-> exists to prevent.)
->
-> **What this means per call site, and the manual remedy for each:**
->
-> - **Uninstall (`--remove`, step 4)**: denied under default
->   `guards.rmScope=repo`, so `--remove` cannot complete automatically.
->   Manual remedy: from a host session (or any shell outside this guard) run
->   `sudo rm -f /etc/sudoers.d/repo-sudo-<hex-login>`, then `sudo visudo -c` to
->   confirm the removal didn't break anything. Remove a legacy
->   `/etc/sudoers.d/<user>-nopasswd` file the same way, by its literal name.
-> - **This step's validation-failure cleanup and post-install cleanup** (both
->   `rm -f "$TMP"` — the first immediately after the `visudo -cf` candidate
->   check, the second immediately after the `sudo cp` into
->   `/etc/sudoers.d/`): denied the same way, but low-stakes — `$TMP` is a
->   `mktemp`-created scratch file in the OS temp directory that the OS
->   reclaims eventually regardless. A denial here leaves harmless clutter,
->   not a functional problem.
-> - **This step's rollback — the serious case.** The fence verifies in the
->   same call that writes: inclusion right after the copy, the chain again
->   after retiring a legacy file, then the effect. When one of those checks
->   fails, `sudo rm -f "$DROPIN"` (or the `sudo tee` that puts replaced
->   content back) undoes the change. **Send the whole fence as ONE Bash
->   call.** A guard deny then blocks that call *before* the `sudo cp`, so
->   nothing is installed and there is nothing to strand. Stranding needs the
->   `cp` to have landed in an **earlier, separate** call — and if the guard
->   denies this rollback, **the drop-in stays
->   installed** — and it stays installed *silently*, because the deny blocks
->   the whole Bash call: nothing in the verification tail runs, not the
->   re-check, not the `rm`, and not the fence's own `exit 1`.
->   The operator sees the guard's denial, never this step's "verification
->   failed" message, while the grant stays live. This is
->   **exercised, not inferred**: section 8 of
->   `commands/repo/tests/test-sudo-rm-guard-contract.sh` drives this exact
->   tail through the real hook against a stand-in drop-in and asserts the
->   file survives the denial — with the identical tail under
->   `guards.rmScope=off` removing it as the control. The triggers themselves
->   are reproduced too, none of them by breaking sudo:
->   `commands/repo/tests/test-sudo-policy-verification.sh` feeds the tail a
->   chain that does not list the file and a listing in which a later rule
->   takes the grant back.
->   Manual remedy: run `sudo visudo -c` yourself to see the failure, then
->   `sudo rm -f /etc/sudoers.d/repo-sudo-<hex-login>` by hand to remove the
->   stranded file, then re-run `sudo visudo -c` to confirm it now passes
->   clean.
->
-> **Do not "fix" the write side by hardcoding a predictable temp path.**
-> `mktemp`'s atomic `O_EXCL` creation is load-bearing here: the candidate is
-> `chmod 440`'d and then `sudo cp`'d into `/etc/sudoers.d/` **as root**. A
-> guessable name in a world-writable `/tmp` lets an attacker pre-create (and
-> therefore own) the path, redirect it through a symlink, or swap its
-> contents between `visudo -cf` and the `cp` — turning a guard-friendliness
-> tweak into a root-policy TOCTOU hole. A guard denial is strictly the safer
-> failure, and the same reasoning applies to the `rm` side: an unresolvable
-> delete target fails closed rather than guessing.
->
-> **What to do when any of the above is denied**: stop and run the step from
-> a host session — a plain shell/SSH login, or any Claude session outside a
-> Loom-managed checkout — where these guards are not installed, or have the
-> operator run it by hand using the manual remedy above. Never route around
-> it by switching tools, weakening the temp path, or disabling
-> `guards.worktreeIsolation` / `guards.rmScope` (or their `REPO_*`/`LOOM_*`
-> env equivalents) to push the write or delete through; those escape hatches
-> are the operator's call, not the agent's.
->
-> **Inside a Loom-managed checkout even the read-only fences are denied** —
-> `--status` and the helper definitions included: once a managed worktree
-> exists the write guard cannot finish classifying a command with this many
-> redirections and fails closed on it too. That is one more reason to run
-> every step, `--status` included, from a host session.
-
-Send step 1's fence and this one together, as **one** Bash call. `SCOPE`
-selects the grant (`scoped` for `--scoped`); the fence derives everything
-else from the current state and refuses anything it was not confirmed for.
+> On denial, stop and hand the confirmed transaction to the operator in a
+> plain host shell outside these guards. If a rollback fails within the
+> transaction, the output names the affected path and any saved copies.
+> The operator should restore the reported backup or remove the newly
+> created file by its literal path, then validate with `sudo visudo -c` in
+> the host session. Keep the staging path unpredictable. A predictable
+> file in a writable directory could be swapped between validation and
+> installation.
 
 ```bash
-# repo-sudo install — SCOPE is "all" (default) or "scoped". Needs the helpers in this call.
-# ONE Bash call: a guard deny then lands before anything is written.
-SUDO="sudo"
-SCOPE="${SCOPE:-all}"
-case "$SCOPE" in all|scoped) ;; *) echo "SCOPE must be all or scoped, not \"$SCOPE\"" >&2; exit 1 ;; esac
-repo_sudo_resolve || { echo "cannot resolve the login name" >&2; exit 1; }
-repo_sudo_name_fits "${DROPIN##*/}" || { echo "login name too long for $REPO_SUDO_DIR" >&2; exit 1; }
-# Authenticate once, up front: the cached credential is what lets the
-# rollback run when the new grant is narrower than the one it replaces.
-sudo -v || { echo "sudo could not authenticate — nothing was changed" >&2; exit 1; }
-CANON="$(repo_sudo_classify canonical)"
-LEGACY="$(repo_sudo_classify legacy)"
-case "$CANON" in
-    owned-all|owned-scoped|absent) ;;
-    *) echo "refusing to write: $DROPIN is $CANON, not a file /repo:sudo can verify as its own" >&2
-       exit 1 ;;
-esac
-
-# Rollback puts the previous policy back exactly: what this call replaced or
-# removed is held in PREV and LEG_PREV; what it created is removed. It is
-# defined before the first write so every later failure can use it.
-rollback() {   # <what failed>
-    local bad=""
-    if [ -n "$LEG_PREV" ]; then
-        printf '%s\n' "$LEG_PREV" | sudo tee "$LEGACY_DROPIN" >/dev/null \
-            && sudo chmod 440 "$LEGACY_DROPIN" || bad="$bad $LEGACY_DROPIN"
-    fi
-    if [ -n "$PREV" ]; then
-        printf '%s\n' "$PREV" | sudo tee "$DROPIN" >/dev/null \
-            && sudo chmod 440 "$DROPIN" || bad="$bad $DROPIN"
-    elif [ -n "$WROTE" ]; then
-        sudo rm -f "$DROPIN" || bad="$bad $DROPIN"
-    fi
-    if [ -n "$bad" ]; then
-        echo "ROLLBACK FAILED —$bad may still hold the new grant; restore or remove it by hand" >&2
-    else
-        echo "verification failed (${1}) — previous policy restored, no change made" >&2
-    fi
-    sudo visudo -c || echo "the chain does not validate after the rollback — run sudo visudo -c yourself now" >&2
+# repo-sudo transaction — run with the helpers and the confirmed preview token
+delete_file() {
+    local path="${1}"
+    rm -f "$path"
 }
 
-WROTE=""        # this call created or overwrote $DROPIN
-PREV=""         # the content this call replaced
-LEG_PREV=""     # the content this call removed from the legacy path
-if [ "$CANON" != "owned-$SCOPE" ]; then
-    case "$CANON" in owned-*) PREV="$($SUDO cat "$DROPIN")" ;; esac
-    TMP="$(mktemp)"
-    repo_sudo_body canonical "$SCOPE" > "$TMP"
-    chmod 440 "$TMP"
-    # Validate the candidate BEFORE it can affect live policy: a malformed
-    # drop-in never becomes active and we never depend on a possibly-broken
-    # sudo to undo it.
-    if ! sudo visudo -cf "$TMP"; then
-        rm -f "$TMP"
-        echo "candidate sudoers failed validation — nothing installed" >&2
-        exit 1
+backup_file() {
+    local kind="${1}" state="${2}" path
+    path="$(repo_sudo_path "$kind")"
+    case "$state" in owned-*) ;; *) return 0 ;; esac
+    if cp -p "$path" "$STAGE/$kind" &&
+        cmp -s "$STAGE/$kind" <(repo_sudo_body "$kind" "${state#owned-}"); then
+        return 0
     fi
-    # Only a validated file reaches /etc/sudoers.d/. A failed copy is rolled
-    # back like a failed check: the target may hold a partial write.
-    WROTE=yes
-    COPIED=no
-    if sudo cp "$TMP" "$DROPIN" && sudo chmod 440 "$DROPIN"; then COPIED=yes; fi
-    rm -f "$TMP"
-    if [ "$COPIED" != yes ]; then
-        rollback "could not write $DROPIN"
-        exit 1
-    fi
-fi
+    printf 'could not back up %s; policy unchanged\n' "$path" >&2
+    return 1
+}
 
-# 1. sudo must read the file: `visudo -c` has to list it.
-repo_sudo_chain "$DROPIN"
-if [ "$REPO_CHAIN" != included ]; then
-    rollback "sudo does not read $DROPIN: $REPO_CHAIN; $REPO_CHAIN_DETAIL"
-    exit 1
-fi
-# 2. Retire an owned legacy file only now that its replacement is verified as
-#    parsed. Anything else at that path is never touched.
-if [ "$LEGACY" = owned-all ] || [ "$LEGACY" = owned-scoped ]; then
-    LEG_PREV="$($SUDO cat "$LEGACY_DROPIN")"
-    LEG_REMOVED=no
-    sudo rm -f "$LEGACY_DROPIN" && LEG_REMOVED=yes
-    if [ "$LEG_REMOVED" != yes ]; then
-        LEG_PREV=""
-        echo "could not remove $LEGACY_DROPIN — the old grant stays in effect beside the new one" >&2
+restore_file() {
+    local path="${1}" backup="${2}"
+    if [ -f "$backup" ]; then mv -f "$backup" "$path"
+    else delete_file "$path"
+    fi
+}
+
+rollback() {
+    local bad=""
+    if [ "$CHANGED_LEGACY" = yes ]; then
+        restore_file "$LEGACY_DROPIN" "$STAGE/legacy" || bad="$LEGACY_DROPIN"
+    fi
+    if [ "$CHANGED_CANON" = yes ]; then
+        restore_file "$DROPIN" "$STAGE/canonical" || bad="$bad $DROPIN"
+    fi
+    CHANGED_LEGACY=no
+    CHANGED_CANON=no
+    if ! LC_ALL=C visudo -c; then bad="$bad (sudoers chain)"; fi
+    if [ -n "$bad" ]; then
+        PRESERVE_STAGE=yes
+        printf 'ROLLBACK FAILED (%s):%s; inspect saved files in %s\n' "${1}" "$bad" "$STAGE" >&2
     else
+        printf 'verification failed (%s) — previous policy restored\n' "${1}" >&2
+    fi
+    return 1
+}
+
+cleanup() {
+    if [ "$PRESERVE_STAGE" = yes ]; then return; fi
+    if [ -n "$STAGE" ]; then
+        delete_file "$STAGE/candidate"
+        delete_file "$STAGE/canonical"
+        delete_file "$STAGE/legacy"
+        rmdir "$STAGE"
+    fi
+    rmdir "$LOCK"
+}
+
+transaction() {
+    local CANON LEGACY
+    local LOCK="$REPO_SUDO_DIR/.repo-sudo.lock" STAGE="" PRESERVE_STAGE=no
+    local CHANGED_CANON=no CHANGED_LEGACY=no RETIRED MESSAGE
+    umask 077
+    if ! mkdir "$LOCK"; then
+        echo "cannot acquire sudoers transaction lock: $LOCK" >&2
+        return 1
+    fi
+    # Keep the locals in scope for the EXIT and signal traps.
+    trap 'cleanup' EXIT
+    trap 'if [ "$CHANGED_CANON:$CHANGED_LEGACY" != no:no ]; then rollback "interrupted"; fi; exit 1' HUP INT TERM
+    CANON="$(repo_sudo_classify canonical)"
+    LEGACY="$(repo_sudo_classify legacy)"
+    if [ "$CONFIRMED" != "$MODE:$LOGIN_HEX:$SCOPE:$CANON:$LEGACY" ]; then
+        echo "the confirmed preview no longer matches; inspect and confirm again" >&2
+        exit 1
+    fi
+    case "$CANON:$LEGACY" in
+        *unknown*|*unreadable*) echo "refusing to write without readable inspection" >&2; exit 1 ;;
+    esac
+    if [ "$MODE" = install ]; then
+        case "$CANON" in
+            owned-*|absent) ;;
+            *) echo "refusing to write: $DROPIN is $CANON" >&2; exit 1 ;;
+        esac
+    elif [ "${CANON#owned-}" = "$CANON" ] && [ "${LEGACY#owned-}" = "$LEGACY" ]; then
+        echo "nothing managed by /repo:sudo to remove"
+        exit 0
+    fi
+
+    STAGE="$(mktemp -d "$LOCK/txn.XXXXXXXX")" || exit 1
+    backup_file canonical "$CANON" && backup_file legacy "$LEGACY" || exit 1
+
+    if [ "$MODE" = install ]; then
+        if [ "$CANON" != "owned-$SCOPE" ]; then
+            if ! repo_sudo_body canonical "$SCOPE" > "$STAGE/candidate" ||
+                ! chmod 440 "$STAGE/candidate" || ! LC_ALL=C visudo -cf "$STAGE/candidate"; then
+                echo "candidate sudoers failed validation — nothing installed" >&2
+                exit 1
+            fi
+            CHANGED_CANON=yes
+            mv -f "$STAGE/candidate" "$DROPIN" || { rollback "could not write $DROPIN"; exit 1; }
+        fi
         repo_sudo_chain "$DROPIN"
         if [ "$REPO_CHAIN" != included ]; then
-            rollback "the chain broke when $LEGACY_DROPIN was removed"
+            rollback "sudo does not read $DROPIN: $REPO_CHAIN; $REPO_CHAIN_DETAIL"
             exit 1
         fi
+    elif [ -f "$STAGE/canonical" ]; then
+        CHANGED_CANON=yes
+        delete_file "$DROPIN" || { rollback "could not remove $DROPIN"; exit 1; }
     fi
-fi
-# 3. The effect: the requested scope must be passwordless in the policy
-#    listing, with no later rule taking it back.
-repo_sudo_effect "$SCOPE"
-if [ "$REPO_EFFECT" != verified ]; then
-    rollback "passwordless $SCOPE is not in effect: $REPO_EFFECT ($REPO_EFFECT_DETAIL)"
-    exit 1
-fi
-if [ "$SCOPE" = all ]; then
-    # A cold command adds confidence for ALL. It proves nothing about which
-    # file grants it, so it runs only after inclusion and effect are proven —
-    # and after the point where a rollback would need the cached credential.
-    if ! PROBE="$(sudo -k -n true 2>&1)"; then
-        rollback "a cold passwordless command failed: $PROBE"
+
+    if [ -f "$STAGE/legacy" ]; then
+        CHANGED_LEGACY=yes
+        delete_file "$LEGACY_DROPIN" || { rollback "could not remove $LEGACY_DROPIN"; exit 1; }
+    elif [ "$LEGACY" != absent ]; then
+        printf 'left in place (%s): %s\n' "$LEGACY" "$LEGACY_DROPIN"
+    fi
+
+    if [ "$MODE" = remove ]; then
+        LC_ALL=C visudo -c || { rollback "the sudoers chain failed after removal"; exit 1; }
+        CHANGED_CANON=no CHANGED_LEGACY=no
+        [ ! -f "$STAGE/canonical" ] || printf 'removed: %s\n' "$DROPIN"
+        [ ! -f "$STAGE/legacy" ] || printf 'removed: %s\n' "$LEGACY_DROPIN"
+        echo "passwordless policy that remains, read from the policy listing:"
+        repo_sudo_effect_report all
+        repo_sudo_effect_report scoped
+        exit 0
+    fi
+
+    repo_sudo_chain "$DROPIN"
+    if [ "$REPO_CHAIN" != included ]; then
+        rollback "the chain no longer lists $DROPIN: $REPO_CHAIN; $REPO_CHAIN_DETAIL"
         exit 1
     fi
-fi
+    repo_sudo_effect "$SCOPE"
+    if [ "$REPO_EFFECT" != verified ]; then
+        rollback "passwordless $SCOPE is not in effect: $REPO_EFFECT ($REPO_EFFECT_DETAIL)"
+        exit 1
+    fi
 
-if [ -n "$WROTE" ]; then
-    echo "installed: $DROPIN ($SCOPE)"
-else
-    echo "already installed and verified: $DROPIN ($SCOPE)"
-fi
-sudo ls -l "$DROPIN"
-[ -z "$LEG_PREV" ] || echo "retired the legacy file $LEGACY_DROPIN"
+    if [ "$CHANGED_CANON" = yes ]; then
+        MESSAGE=installed
+    else
+        MESSAGE='already installed and verified'
+    fi
+    RETIRED="$CHANGED_LEGACY"
+    CHANGED_CANON=no CHANGED_LEGACY=no
+    printf '%s: %s (%s)\n' "$MESSAGE" "$DROPIN" "$SCOPE"
+    [ "$RETIRED" = no ] || printf 'retired the legacy file %s\n' "$LEGACY_DROPIN"
+    exit 0
+}
+
+repo_sudo_apply() {
+    MODE="${MODE:-install}"
+    SCOPE="${SCOPE:-all}"
+    case "$MODE" in install|remove) ;; *) echo "MODE must be install or remove" >&2; exit 1 ;; esac
+    case "$SCOPE" in all|scoped) ;; *) echo "SCOPE must be all or scoped" >&2; exit 1 ;; esac
+    [ -n "${CONFIRMED:-}" ] || { echo "a confirmed preview token is required" >&2; exit 1; }
+    repo_sudo_resolve && repo_sudo_name_fits "${DROPIN##*/}" || exit 1
+
+    sudo -- /bin/bash -p -c "$(repo_sudo_definitions)
+$(declare -p MODE SCOPE CONFIRMED)
+$(declare -f delete_file backup_file restore_file rollback cleanup transaction)
+REPO_SUDO_TRANSACTION=yes
+transaction"
+}
 ```
 
 ### 7. Verify and report
 
-The fence ends by printing the installed path and its `ls -l` line. Report:
+For an install, report
 the path written, the scope (ALL vs. the scoped list, with the exact command
 list for the scoped case), that `visudo -c` lists the file and that the
 policy listing verifies the scope, and the removal command
@@ -855,18 +839,9 @@ done on the strength of a written file alone.
    explicit yes. There is no silent/auto-apply mode; confirmation is the only
    mode.
 2. **Validate the candidate before it goes live, then verify and roll back on
-   failure** — the candidate is built at `0440` in an `mktemp` file (the
-   unpredictable, `O_EXCL`-created path is a security property of this flow,
-   not an incidental detail — see the guard note in step 6) and syntax-checked
-   in isolation with `sudo visudo -cf "$TMP"` **before** it is copied into
-   `/etc/sudoers.d/`, so a malformed drop-in never becomes active policy (a
-   sudoers.d file is live the instant it lands, and sudo fails closed on a
-   syntax error — validating pre-install is what keeps the rollback reliable).
-   After the copy, `sudo visudo -c` must **list** the file and `sudo -n -l`
-   must show the scope in effect; on any other result the previous content is
-   restored or the new file removed, and the command exits non-zero. A broken
-   sudoers file can lock the user out of root, so an unvalidated file is never
-   installed or left behind.
+   failure** — stage at `0440` in a private `mktemp` directory. Check with
+   `visudo -cf` before publication, then verify inclusion and the original
+   user's policy. Back up any owned file the transaction will touch.
 3. **Idempotent** — re-running with the same scope detects an existing,
    verified drop-in (at either path) and no-ops; a scope *change*, a repair of
    an inert legacy file, or a legacy cleanup each prompts to confirm.
@@ -888,7 +863,6 @@ done on the strength of a written file alone.
    Never run those commands as a probe: the policy listing is the check.
 8. **Run it from a host session, and never weaken step 6 to satisfy a guard**
    — this is machine-global setup, so it belongs outside a Loom-managed repo
-   session, where the worktree-write-confinement guard denies step 6's
-   `$TMP`/`$DROPIN` writes fail-closed. If that denial happens, hand the step
+   session, where the operator can run the complete transaction. If that denial happens, hand the step
    to the operator; do not hardcode a predictable temp path, switch tools, or
    disable the guard to get the write through (see the guard note in step 6).

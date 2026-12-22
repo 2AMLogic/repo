@@ -26,7 +26,7 @@
 # answers the operations that need root from FIXTURES — real output captured
 # from sudo 1.9.16p2 in a disposable container by fixtures/sudo/capture.sh
 # (sudo -l listings, visudo -c chain reports, cvtsudoers dumps). Where a flow
-# needs the chain to follow the scratch tree (a file appears after the copy,
+# needs the chain to follow the scratch tree (a file appears after the move,
 # disappears after a removal), the shim emulates the one rule the fixtures
 # pin — an include directory skips names containing '.' or ending in '~' —
 # on the files it sees. The fence text has /etc/sudoers.d rewritten to that
@@ -78,101 +78,116 @@ mkdir -p "$SD" "$SHIM_BIN"
 # ---------------------------------------------------------------------------
 cat > "$SHIM_BIN/sudo" <<'SHIM'
 #!/usr/bin/env bash
-# Stand-in for sudo. Runs the wrapped command unprivileged and answers the
-# operations that need root from fixture files. Every invocation is appended
-# to $SHIM_LOG as one line of raw arguments.
-LOG="${SHIM_LOG:?}"
-printf '%s\n' "$*" >>"$LOG"
-for a in "$@"; do
-    case "$a" in
-        /etc/*|/private/etc/*)
-            echo "SHIM REFUSED: real system path in sudo args: $a" >&2
-            exit 99 ;;
-    esac
-done
-args=(); have_n=0; have_k=0
-while [ $# -gt 0 ]; do
+noninteractive=0
+flags=()
+while [ "$#" -gt 0 ]; do
     case "$1" in
-        -n) have_n=1 ;;
-        -k) have_k=1 ;;
-        --) shift; while [ $# -gt 0 ]; do args+=("$1"); shift; done; break ;;
-        # sudo's own flags end at the command word; a later "-x" is the command's
-        -l|-ll|-list|-v) [ ${#args[@]} -eq 0 ] && args+=("$1") ;;
-        -*) [ ${#args[@]} -gt 0 ] && args+=("$1") ;;
-        *)  args+=("$1") ;;
+        -k) flags+=("$1"); shift ;;
+        -n) noninteractive=1; flags+=("$1"); shift ;;
+        --) shift; break ;;
+        *) break ;;
     esac
-    shift
 done
-# a real sudo without a tty cannot ask for a password: under SHIM_STRICT_PROMPT
-# any call that is not -n fails the way it would
-if [ "$have_n" -eq 0 ] && [ "${SHIM_STRICT_PROMPT:-0}" = 1 ]; then
-    echo "PROMPT $*" >>"$LOG"
-    echo "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper" >&2
+cmd="${1:-}"
+if [ "$cmd" = /bin/bash ]; then
+    script="${4:-}"
+    case "$script" in
+        *'REPO_SUDO_DIR="/etc/'*|*'REPO_SUDO_DIR="/private/etc/'*)
+            echo "SHIM REFUSED: real sudoers path" >&2; exit 99 ;;
+    esac
+    if [[ "$script" == *'REPO_SUDO_TRANSACTION=yes'* ]]; then
+        op=transaction
+    else
+        op=inspect
+    fi
+    printf '%s\n' "${flags[*]} sudo $op" | sed 's/^ //' >> "$SHIM_LOG"
+else
+    printf '%s\n' "${flags[*]} $*" | sed 's/^ //' >> "$SHIM_LOG"
+fi
+if [ "$noninteractive" -eq 0 ] && [ "${SHIM_STRICT_PROMPT:-0}" = 1 ]; then
+    echo PROMPT >> "$SHIM_LOG"
+    echo "sudo: a terminal is required to read the password" >&2
     exit 1
 fi
-[ ${#args[@]} -eq 0 ] && exit 0        # sudo -k / sudo -v with no command
-cmd="${args[0]}"
-
-case "$have_k:$cmd" in
-    1:true) exit "${SHIM_TRUE_RC:-0}" ;;                      # the cold probe
-esac
 case "$cmd" in
-    -v) exit "${SHIM_SUDO_V_RC:-0}" ;;
-    true) exit "${SHIM_ACCESS_RC:-0}" ;;                      # the privilege sentinel
-    -l|-ll)
-        [ -n "${SHIM_LISTING:-}" ] && cat "$SHIM_LISTING"
-        exit "${SHIM_LISTING_RC:-0}" ;;
-    visudo)
-        case " ${args[*]} " in
-            *" -f "*|*" -cf "*|*" -c -f "*|*" -x "*) exit "${SHIM_CANDIDATE_RC:-0}" ;;
-        esac
-        [ -f "${SHIM_STATE:-/nonexistent}" ] && . "$SHIM_STATE"
-        if [ "${BROKEN_CHAIN:-0}" = 1 ]; then
-            sed "s#/etc/sudoers\.d#${SHIM_SUDOERS_DIR:?}#g" "$FIXTURES/chain-canonical-syntax-error.txt"
+    /bin/bash)
+        if [ "$op" = inspect ]; then
+            [ "${SHIM_ACCESS_RC:-0}" = 0 ] || {
+                [ "$noninteractive" = 0 ] && [ "${SHIM_AUTH_INSPECTION:-0}" = 1 ] || exit 1
+            }
+        elif [ "${SHIM_TRANSACTION_RC:-0}" != 0 ]; then
+            echo 'sudo: not authorized to run the transaction' >&2
             exit 1
         fi
-        if [ -n "${SHIM_CHAIN:-}" ]; then
-            sed "s#/etc/sudoers\.d#${SHIM_SUDOERS_DIR:?}#g" "$SHIM_CHAIN"
-        else
-            # emulate the include rule on the scratch tree: a file whose name
-            # has a '.' or ends in '~' is not read; an ignored directory still
-            # leaves visudo -c exiting 0 for the main file
-            echo "/etc/sudoers: parsed OK" | sed "s#/etc/sudoers\.d#${SHIM_SUDOERS_DIR:?}#g"
-            [ "${SHIM_DIR_IGNORED:-0}" = 0 ] || exit "${SHIM_CHAIN_RC:-0}"
-            for f in "${SHIM_SUDOERS_DIR:?}"/*; do
-                b="${f##*/}"
-                [ -f "$f" ] || continue
-                case "$b" in *.*|*~) continue ;; esac
-                echo "$f: parsed OK"
-            done
-        fi
-        exit "${SHIM_CHAIN_RC:-0}" ;;
-    cp) [ "${SHIM_CP_FAIL:-0}" = 0 ] || { echo "cp: cannot write: simulated failure" >&2; exit 1; } ;;
-    rm)
-        if [ "${SHIM_RM_FAIL:-0}" = 1 ]; then echo "rm: simulated failure" >&2; exit 1; fi
-        case " ${args[*]} " in
-            *" ${SHIM_SUDOERS_DIR:?}/"*)
-                [ "${SHIM_BREAK_AFTER_RM:-0}" = 1 ] && echo "BROKEN_CHAIN=1" >"${SHIM_STATE:-/dev/null}" ;;
-        esac ;;
+        export SHIM_PRIVILEGED="$op"
+        exec "$@" ;;
+    -l)
+        if [ "${2:-}" = -U ] && [ "${SHIM_PRIVILEGED:-}" != transaction ]; then exit 99; fi
+        [ -z "${SHIM_LISTING:-}" ] || cat "$SHIM_LISTING"
+        exit "${SHIM_LISTING_RC:-0}" ;;
+    visudo)
+        if [ "${SHIM_ONLY_MANAGED_AUTH:-0}" = 1 ] && [ -e "${SHIM_STATE}.narrowed" ]; then exit 1; fi
+        export SHIM_VIA_SUDO=yes
+        exec "$@" ;;
+    *) echo "unexpected sudo operation: $*" >&2; exit 99 ;;
 esac
-# "root" can overwrite a 0440 file; this shim runs unprivileged, so make an
-# existing target writable for its user first
-case "$cmd" in
-    cp|tee) t="${args[${#args[@]}-1]}"; [ -e "$t" ] && [ ! -w "$t" ] && chmod u+w "$t" ;;
-esac
-# reading an "unreadable" file fails, as root-only 0440 does for a plain user
-if [ "$cmd" = cat ] && [ "${SHIM_UNREADABLE:-}" = "${args[1]:-}" ]; then
-    echo "cat: ${args[1]}: Permission denied" >&2
+SHIM
+cat > "$SHIM_BIN/visudo" <<'SHIM'
+#!/usr/bin/env bash
+if [ "${SHIM_VIA_SUDO:-}" != yes ]; then
+    [ "${SHIM_PRIVILEGED:-}" = transaction ] || exit 99
+    printf 'visudo %s\n' "$*" >> "$SHIM_LOG"
+fi
+if [ "${1:-}" = -cf ]; then exit "${SHIM_CANDIDATE_RC:-0}"; fi
+[ ! -f "$SHIM_STATE" ] || . "$SHIM_STATE"
+if [ "${BROKEN_CHAIN:-0}" = 1 ] && [ ! -f "$SHIM_SUDOERS_DIR/${SHIM_ID_UN}-nopasswd" ]; then
+    cat "$FIXTURES/chain-canonical-syntax-error.txt"
     exit 1
 fi
-exec "${args[@]}"
+if [ -n "${SHIM_CHAIN:-}" ]; then
+    sed "s#/etc/sudoers\.d#${SHIM_SUDOERS_DIR:?}#g" "$SHIM_CHAIN"
+else
+    echo "/etc/sudoers: parsed OK"
+    [ "${SHIM_DIR_IGNORED:-0}" = 0 ] || exit "${SHIM_CHAIN_RC:-0}"
+    for f in "${SHIM_SUDOERS_DIR:?}"/*; do
+        [ -f "$f" ] || continue
+        case "${f##*/}" in *.*|*~) continue ;; esac
+        echo "$f: parsed OK"
+    done
+fi
+exit "${SHIM_CHAIN_RC:-0}"
 SHIM
+cat > "$SHIM_BIN/file-operation" <<'SHIM'
+#!/usr/bin/env bash
+cmd="${0##*/}"
+if [ -n "${SHIM_PRIVILEGED:-}" ]; then
+    if [ "$cmd" != cmp ]; then printf '%s %s\n' "$cmd" "$*" >> "$SHIM_LOG"; fi
+    case "$*" in *' /etc/'*|*' /private/etc/'*) exit 99 ;; esac
+    case "$cmd" in
+        cmp) [ "${SHIM_UNREADABLE:-}" != "${2:-}" ] || exit 2 ;;
+        cp) [ "${SHIM_BACKUP_FAIL:-}" != "${2:-}" ] || exit 1 ;;
+        mv)
+            if [[ "${2:-}" == */candidate ]]; then
+                [ "${SHIM_MOVE_FAIL:-0}" = 0 ] || exit 1
+                if [ "${SHIM_ONLY_MANAGED_AUTH:-0}" = 1 ]; then touch "${SHIM_STATE}.narrowed"; fi
+            fi ;;
+        rm)
+            if [[ "${2%/*}" == "$SHIM_SUDOERS_DIR" ]]; then
+                [ "${SHIM_RM_FAIL:-0}" = 0 ] || exit 1
+                [ "${SHIM_RM_FAIL_PATH:-}" != "${2:-}" ] || exit 1
+                if [ "${SHIM_BREAK_AFTER_RM:-0}" = 1 ]; then echo 'BROKEN_CHAIN=1' > "$SHIM_STATE"; fi
+            fi ;;
+    esac
+fi
+PATH="$SHIM_SYSTEM_PATH" exec "$cmd" "$@"
+SHIM
+for op in cmp cp mv rm; do ln -s file-operation "$SHIM_BIN/$op"; done
 cat > "$SHIM_BIN/id" <<'SHIM'
 #!/usr/bin/env bash
 if [ "$*" = "-un" ] && [ -n "${SHIM_ID_UN:-}" ]; then echo "$SHIM_ID_UN"; exit 0; fi
 exec /usr/bin/id "$@"
 SHIM
-chmod +x "$SHIM_BIN/sudo" "$SHIM_BIN/id"
+chmod +x "$SHIM_BIN/sudo" "$SHIM_BIN/id" "$SHIM_BIN/visudo" "$SHIM_BIN/file-operation"
 
 # ---------------------------------------------------------------------------
 # Harness
@@ -180,7 +195,7 @@ chmod +x "$SHIM_BIN/sudo" "$SHIM_BIN/id"
 ENV_SET=()          # extra NAME=VAL pairs for the next run
 OUT=""; RC=0
 
-reset_tree() { rm -rf "$SD"; mkdir -p "$SD"; rm -f "$STATE"; }
+reset_tree() { rm -rf "$SD"; mkdir -p "$SD"; rm -f "$STATE" "${STATE}.narrowed"; }
 reset_env() { ENV_SET=(); }
 
 # fence <md> <regex on the fence's first line>: the fence's text, with
@@ -195,16 +210,15 @@ fence() {
 F_HELPERS="$(fence "$SUDO_MD" '^ *# repo-sudo helpers ')"
 F_STATE="$(fence "$SUDO_MD" '^ *# repo-sudo state ')"
 F_STATUS="$(fence "$SUDO_MD" '^ *# repo-sudo status ')"
-F_REMOVE_SHOW="$(fence "$SUDO_MD" '^ *# repo-sudo remove [(]1/2[)] ')"
-F_REMOVE="$(fence "$SUDO_MD" '^ *# repo-sudo remove [(]2/2[)] ')"
-F_INSTALL="$(fence "$SUDO_MD" '^ *# repo-sudo install ')"
+F_PREVIEW="$(fence "$SUDO_MD" '^ *# repo-sudo preview ')"
+F_TRANSACTION="$(fence "$SUDO_MD" '^ *# repo-sudo transaction ')"
 F_POSTURE="$(fence "$HOST_MD" '^ *# host-optimize sudo posture ')"
 
 # run_bash <bash text>: run it with the shims in front, record OUT and RC
 run_bash() {
     : > "$LOG"
     OUT="$(cd "$SCRATCH" && env SHIM_LOG="$LOG" SHIM_STATE="$STATE" FIXTURES="$FIX" \
-        SHIM_SUDOERS_DIR="$SD" PATH="$SHIM_BIN:$PATH" \
+        SHIM_SUDOERS_DIR="$SD" SHIM_SYSTEM_PATH="$PATH" PATH="$SHIM_BIN:$PATH" \
         ${ENV_SET[@]+"${ENV_SET[@]}"} bash -c "$1" 2>&1)"
     RC=$?
 }
@@ -219,7 +233,7 @@ log_has() { grep -qF -- "$1" "$LOG"; }
 log_matches() { grep -qE -- "$1" "$LOG"; }
 log_line_of() { grep -nE -- "$1" "$LOG" | head -1 | cut -d: -f1; }
 # any write, delete, candidate validation, cache invalidation or authentication
-log_has_write() { grep -qE '(^| )(cp|mv|rm|chmod|tee|install) |visudo -cf |^-k|^-v' "$LOG"; }
+log_has_write() { grep -qE '^(cp|mv|rm|chmod|tee|install) |visudo -cf |^-v' "$LOG"; }
 # tmp paths named in the log must not survive a fence
 tmp_files_left() {
     local p
@@ -266,7 +280,7 @@ echo "1. Every fence the suite drives exists in the document and parses"
 # Extraction is by a comment tag on each fence's first line. A renamed or
 # deleted tag must fail HERE, loudly, rather than leave a later section
 # asserting against an empty string.
-for name in F_HELPERS F_STATE F_STATUS F_REMOVE_SHOW F_REMOVE F_INSTALL F_POSTURE; do
+for name in F_HELPERS F_STATE F_STATUS F_PREVIEW F_TRANSACTION F_POSTURE; do
     eval "text=\${$name}"
     if [[ -n "$text" ]]; then
         ok "$name is extracted from its markdown"
@@ -436,12 +450,12 @@ expect_effect "scoped grant on an admin host" listing-scoped passwd verified
 expect_effect "scoped grant, unwrapped pipe form" listing-scoped-pipe passwd verified
 expect_effect "scoped grant beside unrelated NOPASSWD rules and an expanded alias" listing-scoped-unrelated passwd verified
 expect_effect "sticky tags in an earlier entry" listing-mixed-tags none verified
-expect_effect "later PASSWD rule takes pkill out of ALL" listing-overridden overridden passwd
-expect_effect "later PASSWD rule takes pkill out of a scoped grant" listing-scoped-narrowed passwd passwd
-expect_effect "later rule with arguments: not verifiable, so ambiguous" listing-ambiguous-args passwd ambiguous
+expect_effect "later PASSWD rule takes pkill out of ALL" listing-overridden overridden partial
+expect_effect "later PASSWD rule takes pkill out of a scoped grant" listing-scoped-narrowed passwd partial
+expect_effect "later rule with arguments: not verifiable, so ambiguous" listing-ambiguous-args passwd partial
 expect_effect "hand-edited NOPASSWD: ALL, !/bin/sh" listing-negated overridden broader
 expect_effect "legacy ALL and canonical scoped both in effect" listing-both-paths verified broader
-expect_effect "include listed first: the main file's later PASSWD rule wins" listing-include-first overridden passwd
+expect_effect "include listed first: the main file's later PASSWD rule wins" listing-include-first overridden partial
 expect_effect "PASSWD-only policy with a WARM credential" listing-passwd-only-warm passwd passwd
 expect_effect "no privilege at all" listing-none none none
 expect_effect "listing refused cold under a PASSWD-only policy" listing-passwd-cold unknown unknown
@@ -449,13 +463,29 @@ expect_effect "listing refused cold: inert dotted legacy file, PASSWD-only rule"
 expect_effect "listing refused under Defaults listpw=always although ALL is passwordless" listing-listpw-always unknown unknown
 expect_effect "long (-ll) output is not the format the interpreter reads: unknown, never verified" listing-all-long unknown unknown
 
+POLICY="$SCRATCH/synthetic-listing.txt"
+printf '%s\n' '    (ALL) NOPASSWD: ALL' '    (root) PASSWD: /usr/bin/true' \
+    '    (root) NOPASSWD: /usr/bin/true' > "$POLICY"
+reset_env; ENV_SET+=("SHIM_LISTING=$POLICY")
+hf 'repo_sudo_effect all; printf "%s\n" "$REPO_EFFECT"'
+assert_eq "a later exact passwordless rule restores universal access" "verified" "$OUT"
+printf '%s\n' '    (ALL, !root) NOPASSWD: ALL' > "$POLICY"
+hf 'repo_sudo_effect all; printf "%s\n" "$REPO_EFFECT"'
+assert_eq "a run-as exclusion of root precludes verification" "none" "$OUT"
+printf '%s\n' '    (ALL, !#0, root) NOPASSWD: ALL' > "$POLICY"
+hf 'repo_sudo_effect all; printf "%s\n" "$REPO_EFFECT"'
+assert_eq "a later run-as inclusion restores root applicability" "verified" "$OUT"
+printf '%s\n' '    (root : wheel) NOPASSWD: ALL' > "$POLICY"
+hf 'repo_sudo_effect all; printf "%s\n" "$REPO_EFFECT"'
+assert_eq "uncertain root group applicability is reported as ambiguous" "ambiguous" "$OUT"
+
 # the verdicts carry the rule responsible
 reset_env; listing listing-overridden
 hf 'repo_sudo_effect all && printf "%s\n" "$REPO_EFFECT_DETAIL"'
 assert_contains "overridden names the later rule" "$OUT" "PASSWD: /usr/bin/pkill"
 reset_env; listing listing-scoped-narrowed
 hf 'repo_sudo_effect scoped && printf "%s\n" "$REPO_EFFECT_DETAIL"'
-assert_eq "a narrowed scoped grant names the command that lost passwordless sudo" "/usr/bin/pkill" "$OUT"
+assert_eq "a narrowed scoped grant names the command that lost passwordless sudo" "/usr/bin/pkill (passwd)" "$OUT"
 reset_env; listing listing-both-paths
 hf 'repo_sudo_effect scoped && printf "%s\n" "$REPO_EFFECT_DETAIL"'
 assert_contains "broader names the NOPASSWD: ALL entry" "$OUT" "(ALL) NOPASSWD: ALL"
@@ -472,7 +502,7 @@ assert_eq "captured: the inert dotted legacy file leaves sudo asking for a passw
 # the effect check is the listing and nothing else
 reset_env; listing listing-all
 hf 'repo_sudo_effect all'
-assert_eq "it is a single sudo -n -l" "1" "$(grep -c '^-n -l$' "$LOG")"
+assert_eq "it is a single sudo -k -n -l" "1" "$(grep -c '^-k -n -l$' "$LOG")"
 if log_has_write || log_matches '^(true|-k -n true)$'; then
     no "no cold probe, no command and no write is run for a verdict" "$(cat "$LOG")"
 else
@@ -510,8 +540,8 @@ if log_has PROMPT; then
 else
     ok "status never needs a prompt"
 fi
-if grep -qv '^-n ' "$LOG"; then
-    no "every sudo in status is non-interactive" "$(grep -v '^-n ' "$LOG")"
+if grep -qv '^-k -n ' "$LOG"; then
+    no "every sudo in status is non-interactive" "$(grep -v '^-k -n ' "$LOG")"
 else
     ok "every sudo in status is non-interactive"
 fi
@@ -553,30 +583,40 @@ assert_contains "…at the legacy path, and read by sudo" "$OUT" "alice-nopasswd
 echo ""
 echo "7. Install: fresh, scoped, collision pair"
 # ---------------------------------------------------------------------------
-install() {   # [-- env set by caller]: helpers + install fence in one call
+preview() {
     run_bash "$F_HELPERS
-$F_INSTALL"
+MODE=$1
+$F_PREVIEW"
 }
+apply_preview() {
+    local token
+    preview "$1"
+    [ "$RC" -eq 0 ] || return 0
+    token="$(sed -n 's/^Confirmation token: //p' <<< "$OUT")"
+    [ -n "$token" ] || return 0
+    run_bash "$F_TRANSACTION
+$F_HELPERS
+MODE=$1 CONFIRMED='$token' repo_sudo_apply"
+}
+install() { apply_preview install; }
+remove() { apply_preview remove; }
 reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-all
 install
 assert_eq "fresh ALL install exits 0" "0" "$RC"
 assert_eq "the canonical file holds header, owner marker and the exact grant" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
 assert_eq "installed mode 0440" "440" "$(file_mode "$SD/repo-sudo-$ALICE_HEX")"
-if [ "$(log_line_of '^visudo -cf ')" -lt "$(log_line_of '^cp ')" ]; then
-    ok "the candidate is validated before it is copied"
+if [ "$(log_line_of '^visudo -cf ')" -lt "$(log_line_of '^mv ')" ]; then
+    ok "the candidate is validated before it is moved"
 else
-    no "the candidate is validated before it is copied" "$(cat "$LOG")"
+    no "the candidate is validated before it is moved" "$(cat "$LOG")"
 fi
-if [ "$(log_line_of '^cp ')" -lt "$(log_line_of '^visudo -c$')" ]; then
-    ok "the full-chain inclusion check runs after the copy"
+if [ "$(log_line_of '^mv ')" -lt "$(log_line_of '^visudo -c$')" ]; then
+    ok "the full-chain inclusion check runs after the move"
 else
-    no "the full-chain inclusion check runs after the copy" "$(cat "$LOG")"
+    no "the full-chain inclusion check runs after the move" "$(cat "$LOG")"
 fi
-if [ "$(log_line_of '^-n -l$')" -lt "$(log_line_of '^-k -n true$')" ]; then
-    ok "for ALL the cold probe runs after the effect check"
-else
-    no "for ALL the cold probe runs after the effect check" "$(cat "$LOG")"
-fi
+assert_eq "verification queries the confirmed login inside the authorized process" "1" \
+    "$(grep -c '^-n -l -U alice$' "$LOG")"
 if [ -n "$(tmp_files_left)" ]; then
     no "the mktemp candidate is removed" "$(tmp_files_left)"
 else
@@ -589,7 +629,7 @@ reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SCOPE=scoped"); listing lis
 install
 assert_eq "fresh scoped install exits 0" "0" "$RC"
 assert_eq "the scoped file holds the unchanged allowlist" "$(canonical_scoped alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
-if log_has "-k" || log_has "launchctl" || log_has "pkill" || log_has "spctl" || log_has "renice"; then
+if log_matches '(^| )(launchctl|pkill|spctl|renice|true)( |$)'; then
     no "a scoped install runs no command probe" "$(cat "$LOG")"
 else
     ok "a scoped install runs no command probe — only the listing proves it"
@@ -598,7 +638,7 @@ fi
 reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SCOPE=scoped"); listing listing-scoped
 install
 assert_eq "a same-scope rerun exits 0" "0" "$RC"
-if log_matches '^(cp|visudo -cf) '; then
+if log_matches '^(mv|visudo -cf) '; then
     no "a same-scope rerun writes nothing" "$(cat "$LOG")"
 else
     ok "a same-scope rerun writes nothing"
@@ -615,8 +655,7 @@ assert_eq "two distinct files exist" "2" "$(count_files '*')"
 assert_eq "first.last's file" "$(canonical_all first.last "$DOT_HEX")" "$(content_of "$SD/repo-sudo-$DOT_HEX")"
 assert_eq "first_last's file" "$(canonical_scoped first_last "$UNDER_HEX")" "$(content_of "$SD/repo-sudo-$UNDER_HEX")"
 reset_env; ENV_SET+=("SHIM_ID_UN=first.last"); listing listing-all
-run_bash "$F_HELPERS
-$F_REMOVE"
+remove
 assert_eq "first.last removes its own grant" "0" "$RC"
 assert_eq "removing first.last leaves first_last's file untouched" "$(canonical_scoped first_last "$UNDER_HEX")" "$(content_of "$SD/repo-sudo-$UNDER_HEX")"
 reset_env; ENV_SET+=("SHIM_ID_UN=first_last"); listing listing-scoped
@@ -636,7 +675,7 @@ install
 assert_eq "repairing an inert same-scope legacy file exits 0" "0" "$RC"
 assert_eq "the canonical file is written" "$(canonical_all first.last "$DOT_HEX")" "$(content_of "$SD/repo-sudo-$DOT_HEX")"
 assert_eq "the owned legacy file is retired" "0" "$(count_files 'first.last-nopasswd')"
-if [ "$(log_line_of '^visudo -c$')" -lt "$(log_line_of '^rm -f ')" ]; then
+if [ "$(log_line_of '^visudo -c$')" -lt "$(log_line_of '^rm -f .*first.last-nopasswd$')" ]; then
     ok "the legacy file is removed only after the chain lists its replacement"
 else
     no "the legacy file is removed only after the chain lists its replacement" "$(cat "$LOG")"
@@ -660,7 +699,7 @@ reset_tree; put "alice-nopasswd" "$(legacy_all alice)"; put "repo-sudo-$ALICE_HE
 reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SCOPE=scoped"); listing listing-scoped
 install
 assert_eq "retiring a legacy file beside a verified canonical one exits 0" "0" "$RC"
-if log_matches '^(cp|visudo -cf) '; then
+if log_matches '^(mv|visudo -cf) '; then
     no "no rewrite when the canonical file already carries the scope" "$(cat "$LOG")"
 else
     ok "no rewrite when the canonical file already carries the scope"
@@ -675,8 +714,8 @@ refusal() {   # <label> [content [extra env]]
     if [ -n "${3:-}" ]; then ENV_SET+=("$3"); fi
     install
     assert_eq "$1: exits non-zero" "1" "$RC"
-    assert_contains "$1: says it refuses" "$OUT" "refusing to write"
-    if log_matches '^(cp|visudo -cf) '; then no "$1: writes nothing" "$(cat "$LOG")"; else ok "$1: writes nothing"; fi
+    assert_contains "$1: says it refuses" "$OUT" "refusing to"
+    if log_matches '^(mv|visudo -cf) '; then no "$1: writes nothing" "$(cat "$LOG")"; else ok "$1: writes nothing"; fi
     if [ -n "${2:-}" ]; then
         assert_eq "$1: the file is preserved" "$2" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
     fi
@@ -708,11 +747,6 @@ assert_eq "a listing without the NOPASSWD rule fails the install" "1" "$RC"
 assert_contains "…reporting passwd as the reason" "$OUT" "passwd"
 assert_eq "…and the fresh file is removed" "" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
 
-reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_TRUE_RC=1"); listing listing-all
-install
-assert_eq "a cold probe that fails after a verified ALL grant rolls back" "1" "$RC"
-assert_eq "…removing the file" "" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
-
 reset_tree; put "repo-sudo-$ALICE_HEX" "$(canonical_scoped alice "$ALICE_HEX")"
 reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
 install
@@ -732,23 +766,23 @@ reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_CANDIDATE_RC=1"); list
 install
 assert_eq "a candidate that fails visudo -cf exits non-zero" "1" "$RC"
 assert_contains "…and says nothing was installed" "$OUT" "nothing installed"
-if log_matches '^cp '; then no "a failed candidate is never copied" "$(cat "$LOG")"; else ok "a failed candidate is never copied"; fi
+if log_matches '^mv '; then no "a failed candidate is never copied" "$(cat "$LOG")"; else ok "a failed candidate is never copied"; fi
 assert_eq "the scratch file is cleaned up" "" "$(tmp_files_left)"
 
 reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SCOPE=bogus"); listing listing-all
 install
 assert_eq "an unknown SCOPE is refused before anything is written" "1" "$RC"
 assert_contains "…by name" "$OUT" "SCOPE must be all or scoped"
-if log_matches '^cp '; then no "an unknown SCOPE writes nothing" "$(cat "$LOG")"; else ok "an unknown SCOPE writes nothing"; fi
+if log_matches '^mv '; then no "an unknown SCOPE writes nothing" "$(cat "$LOG")"; else ok "an unknown SCOPE writes nothing"; fi
 
-reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_SUDO_V_RC=1"); listing listing-all
+reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_TRANSACTION_RC=1"); listing listing-all
 install
 assert_eq "an authentication that cannot happen exits non-zero before any change" "1" "$RC"
-if log_matches '^cp '; then no "no authentication, no write" "$(cat "$LOG")"; else ok "no authentication, no write"; fi
+if log_matches '^mv '; then no "no authentication, no write" "$(cat "$LOG")"; else ok "no authentication, no write"; fi
 
-reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_CP_FAIL=1"); listing listing-all
+reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_MOVE_FAIL=1"); listing listing-all
 install
-assert_eq "a failed copy exits non-zero" "1" "$RC"
+assert_eq "a failed candidate move exits non-zero" "1" "$RC"
 assert_contains "…through the rollback path" "$OUT" "could not write"
 assert_eq "the scratch file is still cleaned up" "" "$(tmp_files_left)"
 
@@ -758,24 +792,78 @@ assert_eq "a failed effect check whose rollback also fails exits non-zero" "1" "
 assert_contains "…and reports the rollback failure" "$OUT" "ROLLBACK FAILED"
 assert_eq "…truthfully: the file is still there" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
 
+reset_tree; put "repo-sudo-$ALICE_HEX" "$(canonical_all alice "$ALICE_HEX")"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SCOPE=scoped" "SHIM_ONLY_MANAGED_AUTH=1"); listing listing-passwd-only-warm
+install
+assert_eq "narrowing the only ALL grant rolls back after a failed policy check" "1" "$RC"
+assert_eq "rollback restores the ALL grant byte for byte" "0" "$(cmp -s "$SD/repo-sudo-$ALICE_HEX" <(canonical_all alice "$ALICE_HEX"); echo "$?")"
+assert_contains "the built-in verifier and rollback keep their original authorization" "$OUT" "previous policy restored"
+assert_eq "only one root transaction was authorized" "1" "$(grep -c '^sudo transaction$' "$LOG")"
+listing listing-scoped
+install
+assert_eq "narrowing the only ALL grant succeeds when the scope verifies" "0" "$RC"
+assert_eq "the scoped replacement is exact" "0" "$(cmp -s "$SD/repo-sudo-$ALICE_HEX" <(canonical_scoped alice "$ALICE_HEX"); echo "$?")"
+
+for name in "repo-sudo-$ALICE_HEX" alice-nopasswd; do
+    reset_tree
+    put "repo-sudo-$ALICE_HEX" "$(canonical_all alice "$ALICE_HEX")"
+    put alice-nopasswd "$(legacy_all alice)"
+    reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SCOPE=scoped" "SHIM_BACKUP_FAIL=$SD/$name"); listing listing-scoped
+    install
+    assert_eq "failed $name backup aborts before updating policy" "1" "$RC"
+    assert_contains "failed backup names the affected path" "$OUT" "could not back up $SD/$name"
+    assert_eq "canonical grant is byte-for-byte unchanged" "0" "$(cmp -s "$SD/repo-sudo-$ALICE_HEX" <(canonical_all alice "$ALICE_HEX"); echo "$?")"
+    assert_eq "legacy grant is byte-for-byte unchanged" "0" "$(cmp -s "$SD/alice-nopasswd" <(legacy_all alice); echo "$?")"
+done
+reset_tree
+canonical_all alice "$ALICE_HEX" > "$SD/repo-sudo-$ALICE_HEX"
+printf '\n' >> "$SD/repo-sudo-$ALICE_HEX"
+assert_eq "an extra trailing newline is not owned" "foreign" "$(state_of alice canonical)"
+printf '%s' "$(canonical_all alice "$ALICE_HEX")" > "$SD/repo-sudo-$ALICE_HEX"
+assert_eq "a missing newline is not owned" "foreign" "$(state_of alice canonical)"
+
+reset_tree; put first.last-nopasswd "$(legacy_all first.last)"
+reset_env; ENV_SET+=("SHIM_ID_UN=first.last" "SHIM_RM_FAIL_PATH=$SD/first.last-nopasswd"); listing listing-all
+install
+assert_eq "a failed legacy retirement aborts repair" "1" "$RC"
+assert_contains "the repair names the failed deletion" "$OUT" "could not remove $SD/first.last-nopasswd"
+assert_eq "the unverified new grant was rolled back" "0" "$(count_files "repo-sudo-$DOT_HEX")"
+assert_eq "the legacy file remains exact" "0" "$(cmp -s "$SD/first.last-nopasswd" <(legacy_all first.last); echo "$?")"
+
+reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_ACCESS_RC=1" "SHIM_AUTH_INSPECTION=1"); listing listing-all
+preview install
+assert_eq "unknown inspection cannot produce a mutation plan" "1" "$RC"
+assert_not_contains "no confirmation token is printed for unknown files" "$OUT" "Confirmation token:"
+ENV_SET+=("INSPECT=authenticated")
+preview install
+assert_eq "authenticated inspection produces a plan without writing policy" "0" "$RC"
+assert_contains "the plan includes both observed absence states" "$OUT" "install:$ALICE_HEX:all:absent:absent"
+TOKEN="$(sed -n 's/^Confirmation token: //p' <<< "$OUT")"
+put alice-nopasswd "$(legacy_all alice)"
+run_bash "$F_TRANSACTION
+$F_HELPERS
+CONFIRMED='$TOKEN' repo_sudo_apply"
+assert_eq "a newly discovered owned legacy file requires fresh confirmation" "1" "$RC"
+assert_contains "the stale preview is reported" "$OUT" "preview no longer matches"
+assert_eq "no canonical file was written" "0" "$(count_files "repo-sudo-$ALICE_HEX")"
+assert_eq "the previously unknown legacy file is preserved" "1" "$(count_files alice-nopasswd)"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "10. Removal: only verified managed files, and it says what remains"
 # ---------------------------------------------------------------------------
 reset_tree; put "repo-sudo-$ALICE_HEX" "$(canonical_all alice "$ALICE_HEX")"
 reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_STRICT_PROMPT=1")
-run_bash "$F_HELPERS
-$F_REMOVE_SHOW"
+preview remove
 assert_contains "remove (1/2) shows the owned file" "$OUT" "owned-all"
 assert_contains "…with its contents" "$OUT" "alice ALL=(ALL) NOPASSWD: ALL"
-if log_has PROMPT || grep -qv '^-n ' "$LOG"; then
+if log_has PROMPT || grep -qv '^-k -n ' "$LOG"; then
     no "remove (1/2) is read-only and non-interactive" "$(cat "$LOG")"
 else
     ok "remove (1/2) is read-only and non-interactive"
 fi
 reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-passwd-only-warm
-run_bash "$F_HELPERS
-$F_REMOVE"
+remove
 assert_eq "remove (2/2) exits 0" "0" "$RC"
 assert_eq "the owned file is gone" "0" "$(count_files '*')"
 assert_contains "the chain is re-validated" "$OUT" "parsed OK"
@@ -784,18 +872,25 @@ assert_contains "…here: a PASSWD rule" "$OUT" "passwd"
 
 reset_tree; put "alice-nopasswd" "not ours"; put "repo-sudo-$ALICE_HEX" "$(canonical_scoped alice "$ALICE_HEX")"
 reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-scoped
-run_bash "$F_HELPERS
-$F_REMOVE"
+remove
 assert_eq "removal with a foreign legacy file exits 0" "0" "$RC"
 assert_eq "the foreign file is left in place" "not ours" "$(content_of "$SD/alice-nopasswd")"
 assert_contains "…and said so" "$OUT" "left in place"
 assert_eq "the owned canonical file is removed" "0" "$(count_files "repo-sudo-$ALICE_HEX")"
 
 reset_tree; reset_env; ENV_SET+=("SHIM_ID_UN=alice")
-run_bash "$F_HELPERS
-$F_REMOVE"
+remove
 assert_eq "nothing to remove exits 0" "0" "$RC"
 assert_contains "…and says so" "$OUT" "nothing managed by /repo:sudo to remove"
+
+put "repo-sudo-$ALICE_HEX" "$(canonical_all alice "$ALICE_HEX")"
+put alice-nopasswd "$(legacy_all alice)"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_RM_FAIL_PATH=$SD/alice-nopasswd")
+remove
+assert_eq "failed second deletion returns nonzero" "1" "$RC"
+assert_contains "removal reports the exact failed path" "$OUT" "could not remove $SD/alice-nopasswd"
+assert_eq "partial removal restores the first file" "1" "$(count_files "repo-sudo-$ALICE_HEX")"
+assert_eq "partial removal preserves the second file" "1" "$(count_files alice-nopasswd)"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -811,7 +906,7 @@ posture
 assert_eq "the posture check exits 0" "0" "$RC"
 assert_contains "it recognizes the canonical path" "$OUT" "repo-sudo-$ALICE_HEX"
 assert_contains "and reports ALL as verified" "$OUT" "all:    verified"
-if log_has_write || log_has PROMPT || grep -qv '^-n ' "$LOG"; then
+if log_has_write || log_has PROMPT || grep -qv '^-k -n ' "$LOG"; then
     no "the posture check is read-only and non-interactive" "$(cat "$LOG")"
 else
     ok "the posture check is read-only and non-interactive"
@@ -837,6 +932,10 @@ posture
 assert_contains "a cold session without a passwordless rule reports unknown" "$OUT" "unknown"
 assert_not_contains "the posture fence has no command probe of its own" "$F_POSTURE" "sudo -n true"
 assert_contains "…it reuses the /repo:sudo helpers for the same semantics" "$F_POSTURE" "repo_sudo_effect_report"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_STRICT_PROMPT=1"); listing listing-scoped-narrowed
+posture
+assert_contains "posture reports partial scoped access" "$OUT" "scoped: partial"
+assert_contains "posture identifies the incomplete command" "$OUT" "/usr/bin/pkill (passwd)"
 assert_contains "host-optimize still delegates remediation to /repo:sudo" "$(cat "$HOST_MD")" 'delegated to `/repo:sudo`'
 
 # ---------------------------------------------------------------------------
