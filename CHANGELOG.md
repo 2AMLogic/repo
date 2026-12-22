@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.47 (2026-12-22)
+## 0.29.48 (2026-12-22)
 
 - **`/repo:reset` now stashes non-ignored untracked files alongside tracked work (#1459).** Both working-tree checks include untracked paths even when Git is configured to hide them. Before stashing, reset reports any ignored file that a restored tracked path could overwrite, or any assumed-unchanged path whose local edits Git could omit, and leaves the original work in place. A failed or incomplete stash stops the reset before pruning or switching branches. Stash review shows staged changes, working-tree changes and saved untracked files separately, including paths present in more than one group. If inspection fails, reset keeps the stash and stops before offering Drop.
+
+## 0.29.47 (2026-12-22)
 
 - **`/repo:release` finds a TOML-capable `python3` for a Cargo workspace bump in a zsh session (#1483).** The built-in `cargo-workspace` arm listed the interpreters on `PATH` with `type -aP`, a bash-only option. Under zsh the lookup failed with `type: bad option: -P` and the bump stopped with `Cargo workspace bump requires a python3 on PATH with tomllib or tomli`, although a suitable `python3` was on `PATH`; `Cargo.toml` was left unchanged. The enumeration now runs in a child `bash`, which searches the same `PATH`, so either shell takes the first `python3` that imports `tomllib` or `tomli`. `commands/repo/tests/test-release-cargo-workspace.sh` runs the published arm under bash and, when installed, zsh: a valid bump past an unsuitable first `python3`, and a stop before any file, lockfile, commit or tag change when no candidate has a TOML parser. 44 assertions; 5 fail against the original arm.
 
