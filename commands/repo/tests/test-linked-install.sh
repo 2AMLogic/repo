@@ -690,6 +690,55 @@ fi
 assert_eq "no copy-mode install-metadata.json is reachable in the consumer" "" "$(find "$CA/.claude" "$CA/.agents" -maxdepth 4 -name install-metadata.json 2>/dev/null)"
 [[ "$FAIL" -eq "$L5_FAIL" ]] && L5=yes
 
+# Exercise the installed /repo:update-tools recipe with the same receipt across
+# a host activation and an outage. Save the recipe while the channel is readable.
+echo ""
+echo "-- /repo:update-tools reports the active linked channel (repo#1424) --"
+host_install "$ROOT" --activate "$VER" --channel canary
+UPDATE_CONSUMER="$SCRATCH/consumer-update-tools"; new_target "$UPDATE_CONSUMER"
+link_install "$UPDATE_CONSUMER" --link=canary --root "$ROOT" -y
+UPDATE_RECEIPT="$UPDATE_CONSUMER/.repo/install-metadata.json"
+cp "$UPDATE_RECEIPT" "$SCRATCH/original-receipt.json"
+UPDATE_PROBE="$SCRATCH/linked-report.sh"
+# shellcheck disable=SC2016 # The backticks match literal Markdown fences.
+awk '/^\*\*Linked Repo Skills\./ {linked=1}
+     linked && /^```bash$/ {code=1; next}
+     code && /^```$/ {exit}
+     code {print}' \
+    "$UPDATE_CONSUMER/.claude/commands/repo/update-tools.md" >"$UPDATE_PROBE"
+linked_report() { (cd "$1" && bash -euo pipefail "$UPDATE_PROBE") || echo 'report failed'; }
+status_cell="linked (channel canary, consumer minimum $VER) — update on the channel host"
+assert_eq "the linked row reports the channel, its active version and the consumer minimum" \
+    "| repo-skills | $VER | — | $status_cell |" "$(linked_report "$UPDATE_CONSUMER")"
+host_install "$ROOT" --activate 9.9.9 --channel canary
+assert_eq "the active version follows a host activation with the original minimum" \
+    "| repo-skills | 9.9.9 | — | $status_cell |" "$(linked_report "$UPDATE_CONSUMER")"
+mv "$ROOT/repo/canary" "$ROOT/repo/canary.off"
+assert_eq "an unavailable channel still produces one linked row naming the unreadable path" \
+    "| repo-skills | unavailable ($ROOT/repo/canary/VERSION) | — | $status_cell |" "$(linked_report "$UPDATE_CONSUMER")"
+mv "$ROOT/repo/canary.off" "$ROOT/repo/canary"
+assert_eq "the linked receipt stays byte-identical across the checks" "0" \
+    "$(cmp -s "$UPDATE_RECEIPT" "$SCRATCH/original-receipt.json"; echo $?)"
+assert_eq "a copy install falls through to ordinary receipt discovery" "" "$(linked_report "$CP_LOG")"
+# The same recipe under a link root whose name carries a pipe (repo#1445): the
+# lookup stays literal, and the unavailable row escapes the path it shows so
+# the report keeps its four columns.
+PIPE_ROOT="$SCRATCH/host|canary"; new_root "$PIPE_ROOT"
+host_install "$PIPE_ROOT" --channel canary
+PIPE_CONSUMER="$SCRATCH/consumer-pipe-root"; new_target "$PIPE_CONSUMER"
+link_install "$PIPE_CONSUMER" --link=canary --root "$PIPE_ROOT" -y
+assert_eq "the linked receipt records the pipe-named link root literally" "$PIPE_ROOT" \
+    "$(jq -r .link_root "$PIPE_CONSUMER/.repo/install-metadata.json")"
+assert_eq "the active version is read through a link root whose name carries a pipe" \
+    "| repo-skills | $VER | — | $status_cell |" "$(linked_report "$PIPE_CONSUMER")"
+mv "$PIPE_ROOT/repo/canary/VERSION" "$SCRATCH/pipe-VERSION.off"
+assert_eq "a missing channel VERSION under a pipe-named root prints one row with the path escaped" \
+    "| repo-skills | unavailable ($SCRATCH/host\\|canary/repo/canary/VERSION) | — | $status_cell |" \
+    "$(linked_report "$PIPE_CONSUMER")"
+assert_eq "the installed command stays readable with only the channel VERSION missing" "0" \
+    "$([[ -r "$PIPE_CONSUMER/.claude/commands/repo/update-tools.md" ]] && echo 0 || echo 1)"
+mv "$SCRATCH/pipe-VERSION.off" "$PIPE_ROOT/repo/canary/VERSION"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- L6: fail closed on a missing link root and on an old channel --"
@@ -827,6 +876,173 @@ printf -v expected_repair 'install.sh --host --root %q --channel stable' "$QUOTE
 assert_contains "the repair command quotes the path as a shell argument" "$quoted_msg" "$expected_repair"
 
 [[ "$FAIL" -eq "$L6_FAIL" ]] && L6=yes
+
+# ---------------------------------------------------------------------------
+# /repo:handoff's step-0 preflight against the wiring install.sh --link writes
+# (repo#1417). The published 1b, 2a, 2b, 2L and 3L are lifted from
+# commands/repo/handoff.md, so this runs what an operator's agent reads.
+echo ""
+echo "-- /repo:handoff step-0 preflight on installer-produced linked wiring (repo#1417) --"
+HANDOFF_MD="$REPO_ROOT/commands/repo/handoff.md"
+# shellcheck source=lib/handoff-preflight.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/handoff-preflight.sh"
+PF_1B="$(handoff_lift_1b "$HANDOFF_MD")"; PF_2A="$(handoff_lift_2a "$HANDOFF_MD")"; PF_2B="$(handoff_lift_2b "$HANDOFF_MD")"
+PF_2L="$(handoff_lift_2l "$HANDOFF_MD")"; PF_3L="$(handoff_lift_3l "$HANDOFF_MD")"
+if [[ -n "$PF_1B" && -n "$PF_2A" && -n "$PF_2B" && -n "$PF_2L" && -n "$PF_3L" ]]; then
+    ok "the published 1b, 2a, 2b, 2L and 3L are all extractable from handoff.md"
+else
+    no "the published 1b, 2a, 2b, 2L and 3L are all extractable from handoff.md" "1b:${#PF_1B} 2a:${#PF_2A} 2b:${#PF_2B} 2L:${#PF_2L} 3L:${#PF_3L}"
+fi
+TAB=$'\t'
+pf_mode() { (cd "$1" && bash -c "$PF_1B"$'\n''printf "%s\t%s\n" "$LINKED" "$D"'); }
+pf_2l() { jq -e -r --arg d "$1" --arg re 'session-start-handoff\.sh' "$PF_2L" "$2/.claude/settings.json"; }  # <dispatch-path> <consumer>
+pf_3l() { D="$1" bash -c "$PF_3L"; }
+pf_copy() { jq -e --arg c '${CLAUDE_PROJECT_DIR}/.claude/skills/repo/hooks/session-start-handoff.sh' --arg abs "$1/.claude/skills/repo/hooks/session-start-handoff.sh" "$2" "$1/.claude/settings.json"; }  # <consumer> <2a|2b program>
+pf_foreign_ok() { local p="${2//\$\{CLAUDE_PROJECT_DIR\}/$1}"; p="${p//\"/}"; test -x "$p"; }  # the check-3 rule for a foreign command
+pf_ss_count() {  # <consumer> <needle> — SessionStart commands mentioning <needle> (the PreToolUse dispatcher is not one)
+    jq --arg n "$2" '[.hooks.SessionStart[]? | .hooks[]? | .command // "" | select(contains($n))] | length' "$1/.claude/settings.json"
+}
+
+if [[ -n "$PF_1B" && -n "$PF_2A" && -n "$PF_2B" && -n "$PF_2L" && -n "$PF_3L" ]]; then
+    DS="$ROOT/repo/stable/hooks/dispatch.sh"
+    assert_eq "1b recognises an installer-produced linked consumer and derives the dispatcher path" "true${TAB}$DS" "$(pf_mode "$CA")"
+    out="$(pf_2l "$DS" "$CA")"; rc=$?
+    assert_eq "2L accepts the dispatcher install.sh --link wired, on both matchers" "0" "$rc"
+    assert_eq "2L lists the managed dispatcher for startup and resume" "startup${TAB}managed${TAB}$DS
+resume${TAB}managed${TAB}$DS
+true" "$out"
+    pf_copy "$CA" "$PF_2A" >/dev/null 2>&1
+    assert_eq "the reported defect: the copy-mode 2a is false on that same healthy install" "1" "$?"
+    pf_copy "$CA" "$PF_2B" >/dev/null 2>&1
+    assert_eq "the reported defect: the copy-mode 2b is false on that same healthy install" "1" "$?"
+    pf_3l "$DS"
+    assert_eq "3L passes on a healthy channel: dispatcher and handoff script executable" "0" "$?"
+    chmod -x "$ROOT/repo/stable/skills/repo/hooks/session-start-handoff.sh"
+    pf_3l "$DS"
+    assert_eq "3L blocks when the handoff script the dispatcher delegates to is not executable" "1" "$?"
+    pf_2l "$DS" "$CA" >/dev/null 2>&1
+    assert_eq "...while the wiring check still passes: the failure is the payload, not the consumer" "0" "$?"
+    chmod +x "$ROOT/repo/stable/skills/repo/hooks/session-start-handoff.sh"
+    chmod -x "$ROOT/repo/stable/hooks/dispatch.sh"
+    pf_3l "$DS"
+    assert_eq "3L blocks when the dispatcher is not executable" "1" "$?"
+    chmod +x "$ROOT/repo/stable/hooks/dispatch.sh"
+    mv "$ROOT/repo/stable" "$ROOT/repo/stable.off"
+    pf_3l "$DS"
+    assert_eq "3L blocks when the channel is missing from the link root" "1" "$?"
+    pf_2l "$DS" "$CA" >/dev/null 2>&1
+    assert_eq "...and the wiring check alone would have passed: step 0 needs 3L" "0" "$?"
+    START_OUT="$(jq -nc --arg w "$CA" '{cwd:$w, source:"startup"}' | CLAUDE_PROJECT_DIR="$CA" bash -c "$(wired_cmd "$CA" SessionStart startup)" 2>&1)"; START_RC=$?
+    printf -v pf_repair 'install.sh --host --root %q --channel stable' "$ROOT"
+    assert_eq "with the channel missing, the wired command itself still fails closed (exit 2)" "2" "$START_RC"
+    assert_contains "its message names the link root the preflight reads from the receipt" "$START_OUT" "$(jq -r .link_root "$CA/.repo/install-metadata.json")"
+    assert_contains "its message carries the host repair the linked table names" "$START_OUT" "$pf_repair"
+    mv "$ROOT/repo/stable.off" "$ROOT/repo/stable"
+    pf_3l "$DS"
+    assert_eq "fixture restored: 3L passes again" "0" "$?"
+
+    # The quoted-root fixture L6 left linked: its installer-produced SessionStart
+    # command carries the shell-quoted root, and 1b and 2L read both from the receipt.
+    QUOTED_D="$(jq -r '.link_root + "/repo/" + .channel + "/hooks/dispatch.sh"' "$QUOTED_CONSUMER/.repo/install-metadata.json")"
+    assert_eq "1b derives the dispatcher under a link root that needs shell quoting" "true${TAB}$QUOTED_D" "$(pf_mode "$QUOTED_CONSUMER")"
+    pf_2l "$QUOTED_D" "$QUOTED_CONSUMER" >/dev/null 2>&1
+    assert_eq "2L accepts the installer-produced SessionStart command under a shell-quoted root" "0" "$?"
+    pf_3l "$QUOTED_D"
+    assert_eq "3L blocks there: L6 left that fixture's channel offline, so its dispatcher is missing" "1" "$?"
+
+    # A custom channel: the receipt's channel decides which dispatcher is a reader.
+    PF_CANARY="$SCRATCH/consumer-preflight-canary"; new_target "$PF_CANARY"
+    link_install "$PF_CANARY" --link=canary --root "$ROOT" -y
+    assert_eq "--link=canary for the preflight fixture exits 0" "0" "$LINK_RC"
+    DC="$ROOT/repo/canary/hooks/dispatch.sh"
+    assert_eq "1b derives the canary dispatcher from the receipt" "true${TAB}$DC" "$(pf_mode "$PF_CANARY")"
+    pf_2l "$DC" "$PF_CANARY" >/dev/null 2>&1
+    assert_eq "2L accepts the canary dispatcher" "0" "$?"
+    pf_2l "$DS" "$PF_CANARY" >/dev/null 2>&1
+    assert_eq "2L rejects the stable dispatcher for a consumer recorded on canary" "1" "$?"
+
+    # Partial wiring is rejected, and the documented re-link repairs it.
+    PF_PARTIAL="$SCRATCH/consumer-preflight-partial"; new_target "$PF_PARTIAL"
+    link_install "$PF_PARTIAL" --link --root "$ROOT" -y
+    jq 'del(.hooks.SessionStart[] | select(.matcher == "resume"))' "$PF_PARTIAL/.claude/settings.json" >"$PF_PARTIAL/.claude/settings.json.tmp"
+    mv "$PF_PARTIAL/.claude/settings.json.tmp" "$PF_PARTIAL/.claude/settings.json"
+    out="$(pf_2l "$DS" "$PF_PARTIAL")"; rc=$?
+    assert_eq "2L rejects a linked consumer whose resume dispatcher was removed" "1" "$rc"
+    assert_eq "...naming the matcher that still has a reader" "startup${TAB}managed${TAB}$DS
+false" "$out"
+    pf_relink="$(jq -r '"install.sh --link --root " + .link_root + " --channel " + .channel' "$PF_PARTIAL/.repo/install-metadata.json")"
+    link_install "$PF_PARTIAL" --link --root "$ROOT" --channel stable -y
+    assert_eq "the documented re-link (--link --root <root> --channel <channel>) exits 0" "0" "$LINK_RC"
+    assert_contains "the receipt's values spell the re-link the table documents" "install.sh --link --root $ROOT --channel stable" "$pf_relink"
+    pf_2l "$DS" "$PF_PARTIAL" >/dev/null 2>&1
+    assert_eq "...and 2L passes after it" "0" "$?"
+
+    # Coexistence per event: the installer defers to a foreign handoff hook under
+    # one matcher and wires the dispatcher under the other; both must be readers.
+    PF_MIX="$SCRATCH/consumer-preflight-mixed"; new_target "$PF_MIX"
+    mkdir -p "$PF_MIX/.claude/hooks"
+    printf '#!/bin/sh\nexit 0\n' >"$PF_MIX/.claude/hooks/session-start-handoff.sh"; chmod +x "$PF_MIX/.claude/hooks/session-start-handoff.sh"
+    PF_FOREIGN='"${CLAUDE_PROJECT_DIR}/.claude/hooks/session-start-handoff.sh"'
+    jq -n --arg c "$PF_FOREIGN" '{hooks:{SessionStart:[{matcher:"startup",hooks:[{type:"command",command:$c}]}]}}' >"$PF_MIX/.claude/settings.json"
+    link_install "$PF_MIX" --link --root "$ROOT" -y
+    assert_eq "--link over a consumer with a foreign handoff hook on one matcher exits 0" "0" "$LINK_RC"
+    out="$(pf_2l "$DS" "$PF_MIX")"; rc=$?
+    assert_eq "2L passes on the installer-supported mix of a foreign hook and a dispatcher" "0" "$rc"
+    assert_eq "2L names the reader each matcher actually uses" "startup${TAB}foreign${TAB}$PF_FOREIGN
+resume${TAB}managed${TAB}$DS
+true" "$out"
+    assert_eq "the installer wired the dispatcher only under the matcher the foreign hook left free" "1" "$(pf_ss_count "$PF_MIX" "dispatch.sh")"
+    pf_3l "$DS"
+    assert_eq "3L: the managed half of the mix is executable" "0" "$?"
+    pf_foreign_ok "$PF_MIX" "$PF_FOREIGN"
+    assert_eq "3L: the foreign half of the mix is executable" "0" "$?"
+    chmod -x "$PF_MIX/.claude/hooks/session-start-handoff.sh"
+    pf_foreign_ok "$PF_MIX" "$PF_FOREIGN"
+    assert_eq "3L: the mix fails when the foreign reader is not executable, dispatcher or not" "1" "$?"
+    chmod +x "$PF_MIX/.claude/hooks/session-start-handoff.sh"
+
+    # A foreign hook under a pattern covering both matchers: no dispatcher at all.
+    PF_ALL="$SCRATCH/consumer-preflight-foreign-both"; new_target "$PF_ALL"
+    mkdir -p "$PF_ALL/.claude/hooks"
+    printf '#!/bin/sh\nexit 0\n' >"$PF_ALL/.claude/hooks/session-start-handoff.sh"; chmod +x "$PF_ALL/.claude/hooks/session-start-handoff.sh"
+    jq -n --arg c "$PF_FOREIGN" '{hooks:{SessionStart:[{matcher:"startup|resume",hooks:[{type:"command",command:$c}]}]}}' >"$PF_ALL/.claude/settings.json"
+    link_install "$PF_ALL" --link --root "$ROOT" -y
+    assert_eq "a foreign hook under startup|resume takes both events: no SessionStart dispatcher is wired" "0" "$(pf_ss_count "$PF_ALL" "dispatch.sh")"
+    out="$(pf_2l "$DS" "$PF_ALL")"; rc=$?
+    assert_eq "2L passes with the foreign reader covering both matchers, by the installer's pattern rule" "0" "$rc"
+    assert_eq "2L lists it for each matcher" "startup${TAB}foreign${TAB}$PF_FOREIGN
+resume${TAB}foreign${TAB}$PF_FOREIGN
+true" "$out"
+
+    # A foreign hook under an unrelated matcher leaves both events to the dispatcher.
+    PF_CLEAR="$SCRATCH/consumer-preflight-foreign-clear"; new_target "$PF_CLEAR"
+    mkdir -p "$PF_CLEAR/.claude/hooks"
+    printf '#!/bin/sh\nexit 0\n' >"$PF_CLEAR/.claude/hooks/session-start-handoff.sh"; chmod +x "$PF_CLEAR/.claude/hooks/session-start-handoff.sh"
+    jq -n --arg c "$PF_FOREIGN" '{hooks:{SessionStart:[{matcher:"clear",hooks:[{type:"command",command:$c}]}]}}' >"$PF_CLEAR/.claude/settings.json"
+    link_install "$PF_CLEAR" --link --root "$ROOT" -y
+    out="$(pf_2l "$DS" "$PF_CLEAR")"; rc=$?
+    assert_eq "a foreign hook under clear only: the dispatcher is wired for both events and 2L passes" "0" "$rc"
+    assert_eq "2L lists the dispatcher, not the clear hook, as each event's reader" "startup${TAB}managed${TAB}$DS
+resume${TAB}managed${TAB}$DS
+true" "$out"
+
+    # The same preflight reaches the Codex surface: the generated repo-handoff
+    # skill is rendered from handoff.md.
+    PF_SKILL="$CA/.agents/skills/repo/repo-handoff/SKILL.md"   # a per-verb skill sits below the linked Codex parent
+    if [[ -f "$PF_SKILL" ]]; then
+        ok "the linked consumer carries a generated repo-handoff skill"
+        PF_SKILL_BODY="$(cat "$PF_SKILL")"
+        assert_contains "the generated skill carries the 1b mode block" "$PF_SKILL_BODY" "LINKED=false D=''"
+        assert_contains "the generated skill carries the 2L managed predicate" "$PF_SKILL_BODY" 'def managed($d):'
+        assert_contains "the generated skill carries the 2L SessionStart event requirement" "$PF_SKILL_BODY" 'exec \"$d\" SessionStart; else '
+        assert_contains "the generated skill carries the 3L executability line" "$PF_SKILL_BODY" 'test -x "$D" && test -x "$(dirname "$(dirname "$D")")/skills/repo/hooks/session-start-handoff.sh"'
+        assert_contains "the generated skill carries the linked repair table's host command" "$PF_SKILL_BODY" 'install.sh --host --root <link_root> --channel <channel>'
+    else
+        no "the linked consumer carries a generated repo-handoff skill" "missing $PF_SKILL"
+    fi
+else
+    skip "the published preflight checks against installer-produced wiring" "1b/2a/2b/2L/3L not all extractable from handoff.md"
+fi
 
 # A linked consumer whose .repo/ metadata is absent (links committed, .repo/ not
 # — every fresh clone of such a repo) is still linked: a copy install must not
