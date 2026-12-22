@@ -30,7 +30,10 @@
 # VERBATIM out of the published Markdown (each found by a literal line it
 # carries) and run here in the recipe's own order against disposable repos —
 # a hand transcription would keep passing while the published recipe drifted
-# back (repo#858).
+# back (repo#858). Since repo#1248 the step 4–5 blocks are published in
+# skills/repo/references/update-tools-{update,landing}.md, which the command
+# points at from the step that needs them, so the lifts read the command with
+# its guides spliced back in (lib/followups-surface.sh).
 
 set -uo pipefail
 
@@ -62,6 +65,12 @@ fi
 
 SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
+
+# shellcheck source=lib/followups-surface.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/followups-surface.sh"
+UPDATE_SURFACE="$SCRATCH/update-tools-surface.md"
+build_doc_surface "$UPDATE_MD" "$REPO_ROOT/skills/repo/references" "$UPDATE_SURFACE"
+UPDATE_MD="$UPDATE_SURFACE"
 
 TOOL="demo"
 NEW="2.0.0"
@@ -96,8 +105,10 @@ lift_block() {
 
 LIFT_DETECT="$(lift_block 'default_branch_requires_pr() {')"
 LIFT_SELECT="$(lift_block 'LAND_SHAPE="tooling"')"
-LIFT_UPDATE="$(lift_block '"$LAND/<tool-root>/scripts/resync-installed.sh" --dry-run')"
-LIFT_FOOTPRINT="$(lift_block 'update-tools-pre.txt')"
+LIFT_PREVIEW="$(lift_block '"$LAND/<tool-root>/scripts/resync-installed.sh" --dry-run')"
+LIFT_APPLY="$(lift_block '# apply after the confirmation and snapshot gates')"
+LIFT_PRE="$(lift_block '> /tmp/update-tools-pre.txt')"
+LIFT_POST="$(lift_block '> /tmp/update-tools-post.txt')"
 LIFT_DEFAULT="$(lift_block '"$LAND_SHAPE" = "default"')"
 LIFT_FEATURE="$(lift_block '"$LAND_SHAPE" = "feature"')"
 LIFT_TOOLING="$(lift_block "Landed on '\$BRANCH' in \$LAND")"
@@ -122,22 +133,19 @@ subst() {
 }
 
 # compose_landing -> $CASE_DIR/landing.sh: the published blocks in the order
-# the recipe prescribes — select the checkout, snapshot it, run the updater,
+# the recipe prescribes — select the checkout, preview, snapshot it, run the updater,
 # snapshot again and stage, then the three commit blocks (each keyed on the
 # shape, so only the selected one fires). $MSG is the only line written here
 # rather than lifted: its block is a per-tool table, not landing logic.
 compose_landing() {
-    local pre post
-    # Item 1's footprint block is written as one recipe with the installer run
-    # in the middle; split it at the line that says so.
-    pre="$(printf '%s\n' "$LIFT_FOOTPRINT" | awk '/run the tool.s installer/ { exit } { print }')"
-    post="$(printf '%s\n' "$LIFT_FOOTPRINT" | awk '/run the tool.s installer/ { skip = 1; next } skip { print }')"
     {
         subst "$LIFT_DETECT"
         subst "$LIFT_SELECT"
-        subst "$pre"
-        subst "$LIFT_UPDATE"
-        subst "$post"
+        subst "$LIFT_PREVIEW"
+        # The fixture represents an operator who confirmed the preview.
+        subst "$LIFT_PRE"
+        subst "$LIFT_APPLY"
+        subst "$LIFT_POST"
         printf 'MSG=%s\n' "'$MSG'"
         subst "$LIFT_DEFAULT"
         subst "$LIFT_FEATURE"
@@ -351,8 +359,12 @@ assert_matches "the checkout-selection block was lifted" "$LIFT_SELECT" 'LAND_SH
 assert_contains "the managed arm asks the helper for JSON" "$LIFT_SELECT" 'worktree.sh --json "$ISSUE_NUMBER" "$WANT_BRANCH"'
 assert_contains "the managed arm reads worktreePath from that JSON" "$LIFT_SELECT" "jq -r '.worktreePath // empty'"
 assert_contains "the branch lookup asks the worktree, never the requested name" "$LIFT_SELECT" 'BRANCH="$(git -C "$WT" symbolic-ref --short HEAD)"'
-assert_matches "the update block was lifted" "$LIFT_UPDATE" '"\$LAND/<tool-root>/scripts/resync-installed.sh" --dry-run'
-assert_matches "the footprint block was lifted" "$LIFT_FOOTPRINT" 'git -C "\$LAND" status --porcelain'
+assert_matches "the preview block was lifted" "$LIFT_PREVIEW" '"\$LAND/<tool-root>/scripts/resync-installed.sh" --dry-run'
+assert_eq "the preview block contains only the dry-run invocation" "1" \
+    "$(grep -cF '"$LAND/<tool-root>/scripts/resync-installed.sh"' <<< "$LIFT_PREVIEW")"
+assert_matches "the separate apply block was lifted" "$LIFT_APPLY" '"\$LAND/<tool-root>/scripts/resync-installed.sh"[[:space:]]+# apply'
+assert_matches "the pre-update snapshot block was lifted" "$LIFT_PRE" 'git -C "\$LAND" status --porcelain.*update-tools-pre.txt'
+assert_matches "the post-update snapshot block was lifted" "$LIFT_POST" 'git -C "\$LAND" status --porcelain.*update-tools-post.txt'
 assert_matches "the default-shape commit block was lifted" "$LIFT_DEFAULT" '"\$LAND_SHAPE" = "default"'
 assert_matches "the feature-shape commit block was lifted" "$LIFT_FEATURE" '"\$LAND_SHAPE" = "feature"'
 assert_matches "the tooling-shape commit block was lifted" "$LIFT_TOOLING" '"\$LAND_SHAPE" = "tooling"'
@@ -545,10 +557,10 @@ assert_eq "no block gates the worktree arm on being on the default branch any mo
     "$(grep -nE '^[[:space:]]*if \[ "\$CUR" = "\$DEFAULT" \] && default_branch_requires_pr; then' <<< "$MD" || true)"
 assert_contains "item 2's cross-check runs in the landing checkout" "$MD" 'git -C "$LAND" diff --stat --cached'
 assert_contains "the update block enters the landing checkout before the cwd-based resync rows" \
-    "$LIFT_UPDATE" 'cd "$LAND"'
-assert_contains "the installer rows take the landing checkout as their target" "$LIFT_UPDATE" 'install-anvil.sh "$LAND"'
+    "$LIFT_PREVIEW" 'cd "$LAND"'
+assert_contains "the installer rows take the landing checkout as their target" "$LIFT_APPLY" 'install-anvil.sh "$LAND"'
 assert_contains "the squad row takes the landing checkout as its target" \
-    "$LIFT_UPDATE" 'bash <SQUAD_HOME>/current/install.sh [--no-codex] [--no-link] "$LAND"'
+    "$LIFT_APPLY" 'bash <SQUAD_HOME>/current/install.sh [--no-codex] [--no-link] "$LAND"'
 assert_contains "the dry-run capture runs in the landing checkout" \
     "$MD" '( cd "$LAND" && "$LAND/.loom/scripts/resync-installed.sh" --dry-run )'
 
