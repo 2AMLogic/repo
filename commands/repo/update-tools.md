@@ -72,7 +72,7 @@ if jq -e '.mode == "linked"' "$receipt" >/dev/null 2>&1; then
   minimum=$(jq -r '.min_version // "unspecified"' "$receipt")
   version_file=$(jq -er '.link_root + "/repo/" + .channel + "/VERSION"' "$receipt")
   if ! active=$(cat "$version_file" 2>/dev/null) || [ -z "$active" ]; then
-    active="unavailable ($version_file)"
+    active="unavailable (${version_file//|/\\|})"
   fi
   printf '| repo-skills | %s | — | linked (channel %s, consumer minimum %s) — update on the channel host |\n' \
     "$active" "$channel" "$minimum"
@@ -81,7 +81,9 @@ fi
 
 If the probe emits a row, include it once in step 3 and continue discovery
 with the other tools. This completes the Repo Skills check even when the
-channel is unavailable. A linked receipt has no source clone or sidecar.
+channel is unavailable: the row then names the unreadable path with its pipes
+escaped for the Markdown cell, while the lookup itself uses the literal path.
+A linked receipt has no source clone or sidecar.
 
 **Deduplicate `.agents/skills/<tool>/` mirrors — one install, one row.** The
 sweep also returns `.agents/skills/<tool>/install-metadata.json` wherever a
