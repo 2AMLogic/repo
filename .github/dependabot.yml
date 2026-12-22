@@ -15,18 +15,3 @@ updates:
       github-actions:
         patterns: ["*"]
         update-types: ["major", "minor", "patch"]
-  - package-ecosystem: "docker"
-    directories:
-      - "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "06:00"
-      timezone: "America/Los_Angeles"
-    cooldown:
-      default-days: 14
-    labels: ["dependencies"]
-    groups:
-      docker-minor-patch:
-        patterns: ["*"]
-        update-types: ["minor", "patch"]
