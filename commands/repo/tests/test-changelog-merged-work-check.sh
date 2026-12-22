@@ -319,7 +319,7 @@ assert_eq "only the new commit and its diff are gathered" "$EXPECTED" "$(cat "$S
 assert_contains "coverage reports the new PR" "$OUT" "UNLOGGED: fix: finish example (#102)"
 assert_not_contains "coverage excludes the released PR" "$OUT" "#101"
 
-# An unborn HEAD makes Git's release range unreadable.
+# An unborn HEAD prevents Git from selecting a reachable tag.
 build_repo "unreadable-range"
 OUT="$(cd "$REPO" && bash "$SCRATCH/coverage.sh" 2>&1)"
 assert_eq "an unreadable range remains advisory" "0" "$?"
@@ -424,6 +424,13 @@ for shell in "${SHELLS[@]}"; do
     assert_eq "$shell: a delegating git shim changes nothing" "$TWO_FINDINGS" "$(run_shimmed "$REPO" "$shell")"
 done
 
+tagged_repo "case9-backslash" "Some unrelated entry (#200)."
+git -C "$REPO" commit --allow-empty -qm "fix: first pending change (#12)"
+git -C "$REPO" commit --allow-empty -qm 'fix: handle C:\cache (#13)'
+expect_both "literal backslashes preserve the complete subject and separate findings" "$REPO" \
+    '  UNLOGGED: fix: handle C:\cache (#13)
+  UNLOGGED: fix: first pending change (#12)'
+
 echo ""
 echo "-- case 10: a commit citing #12 and #13 is flagged when only #120 is logged --"
 tagged_repo "case10" "Some unrelated entry (#120)."
@@ -463,10 +470,15 @@ expect_both "a tag at HEAD leaves an empty range, which is covered" "$REPO" "$CO
 
 echo ""
 echo "-- case 12: a read Git refuses is advisory and withholds the all-covered line --"
-# An unborn HEAD fails the range read before any commit is examined.
+# An unborn HEAD fails reachable-tag selection before any commit is examined.
 build_repo "unborn"
-expect_advisory_failure "an unreadable range" "$REPO" "" "$RANGE_WARNING"
+expect_advisory_failure "an unborn HEAD" "$REPO" "" "$RANGE_WARNING"
 expect_advisory_failure "an unreadable tag" "$SCRATCH/case10" "git for-each-ref *" "$RANGE_WARNING"
+# Refuse range enumeration after successful tag selection. Require the shim's
+# diagnostic as well as the block's warning so an earlier failure cannot pass.
+expect_advisory_failure "an unreadable tagged range" "$SCRATCH/case10" "git log --format=%H *" \
+    "fixture git shim: refusing git log --format=%H refs/tags/v0.1.0..HEAD --
+$RANGE_WARNING"
 
 # A subject or body Git will not hand over: the commit it belongs to is
 # neither flagged nor reported as covered.
@@ -500,7 +512,7 @@ assert_contains "release.md scopes the filter to feat/fix/security by default" \
 assert_contains "release.md reuses the Unreleased fold's #N dedup key" \
     "$MD" "grep -oE '#[0-9]+' | tr -d '#' | sort -u"
 assert_contains "release.md's finding line is tagged UNLOGGED" \
-    "$MD" 'echo "  UNLOGGED: $subject"'
+    "$MD" "printf '  UNLOGGED: %s\n' \"\$subject\""
 assert_contains "release.md skips commits with no #N to cross-reference" \
     "$MD" '[ -n "$nums" ] || continue   # no #N anywhere'
 assert_contains "release.md reads the commit list one SHA per line" \

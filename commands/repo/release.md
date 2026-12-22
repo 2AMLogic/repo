@@ -215,7 +215,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
          grep -Eq "#${n}([^0-9]|\$)" CHANGELOG.md && { logged=1; break; }
        done <<< "$nums"
        [ "$logged" = 1 ] && continue
-       echo "  UNLOGGED: $subject"; FOUND=1
+       printf '  UNLOGGED: %s\n' "$subject"; FOUND=1
      done <<< "$commits"
      if [ "$READ_FAILED" = 1 ]; then
        echo "warning: changelog coverage could not be completed because Git could not read every commit in the release range" >&2
