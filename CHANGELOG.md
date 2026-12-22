@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.47 (2026-12-22)
+## 0.29.48 (2026-12-22)
 
 - **`/repo:release` takes the previous release from the tags reachable from the checkout (#1462).** The changelog gate in Phase 1.5, the release log and diff in Phase 3 and the changelog coverage check in Phase 5 sorted every tag in the repository, so a higher tag on an unmerged branch set the baseline: the log listed commits an earlier tag had already released, the diff showed the branch's files as deleted, and the gate demanded a changelog heading for a version the default branch never shipped. All three now sort only the tags merged into HEAD, and a checkout with no reachable tag takes the first-release path. Phase 5 verifies the release tag by looking `v$NEW` up directly and requiring it to point at HEAD, whichever bump tool created it, instead of printing the highest tag of all. New suite `commands/repo/tests/test-release-reachable-tag.sh` runs the published blocks against a two-branch fixture.
+
+## 0.29.47 (2026-12-22)
 
 - **`/repo:release` finds a TOML-capable `python3` for a Cargo workspace bump in a zsh session (#1483).** The built-in `cargo-workspace` arm listed the interpreters on `PATH` with `type -aP`, a bash-only option. Under zsh the lookup failed with `type: bad option: -P` and the bump stopped with `Cargo workspace bump requires a python3 on PATH with tomllib or tomli`, although a suitable `python3` was on `PATH`; `Cargo.toml` was left unchanged. The enumeration now runs in a child `bash`, which searches the same `PATH`, so either shell takes the first `python3` that imports `tomllib` or `tomli`. `commands/repo/tests/test-release-cargo-workspace.sh` runs the published arm under bash and, when installed, zsh: a valid bump past an unsuitable first `python3`, and a stop before any file, lockfile, commit or tag change when no candidate has a TOML parser. 44 assertions; 5 fail against the original arm.
 
