@@ -467,8 +467,9 @@ check_configured_changelog() {
     assert_contains "$label: diagnostic identifies the changed notes" "$APPLY_OUT" "approved CHANGELOG.md"
 }
 
-check_commit_hook_changelog() {
-    local tool="$1" bin="$2" label="$3" hook
+check_commit_hook_release_files() {
+    local tool="$1" bin="$2" label="$3" hook file approved original
+    local -a version_files
     build_tool_fixture "$tool" "$label-hook-changelog"
     hook="$(git -C "$REL" config core.hooksPath)/pre-commit"
     cat > "$hook" <<'HOOK'
@@ -487,6 +488,30 @@ HOOK
     assert_eq "$label: the step after the block is never reached" 0 "$NEXT_STEP_REACHED"
     assert_eq "$label: the hook-modified commit has no tag" "" "$(all_tags)"
     assert_contains "$label: diagnostic identifies the commit to inspect" "$APPLY_OUT" "$(head_commit)"
+
+    case "$tool" in
+        cargo-release) version_files=(Cargo.toml Cargo.lock) ;;
+        bumpversion) version_files=(VERSION setup.cfg) ;;
+        bump2version) version_files=(VERSION .bumpversion.cfg) ;;
+    esac
+    for file in "${version_files[@]}"; do
+        build_tool_fixture "$tool" "$label-hook-$file"
+        original="$(git -C "$REL" show "HEAD:$file")"
+        approved="$(cat "$REL/CHANGELOG.md")"
+        hook="$(git -C "$REL" config core.hooksPath)/pre-commit"
+        printf '#!/bin/sh\ngit --literal-pathspecs restore --source=HEAD --staged -- "%s"\n' "$file" > "$hook"
+        chmod +x "$hook"
+        run_published_apply "$tool" "$bin" 1.0.1
+        assert_eq "$label: hook restored $file in the commit" "$original" "$(git -C "$REL" show "HEAD:$file")"
+        assert_contains "$label: working $file still has the bump" "$(cat "$REL/$file")" "1.0.1"
+        assert_eq "$label: committed changelog still matches approved notes" "$approved" "$(git -C "$REL" show HEAD:CHANGELOG.md)"
+        assert_eq "$label $file: hook mismatch stops the release" non-zero "$(apply_rc_class)"
+        assert_eq "$label $file: the step after the block is never reached" 0 "$NEXT_STEP_REACHED"
+        assert_eq "$label $file: the hook-modified commit has no tag" "" "$(all_tags)"
+        assert_eq "$label $file: local commit remains for inspection" 1 "$(git -C "$REL" rev-list --count "$BASE..HEAD")"
+        assert_contains "$label $file: diagnostic identifies the changed path" "$APPLY_OUT" "$file"
+        assert_contains "$label $file: diagnostic identifies the commit to inspect" "$APPLY_OUT" "$(head_commit)"
+    done
 }
 
 # Exercise the tool's legacy list, recursive glob and labelled file sections.
@@ -790,7 +815,7 @@ for tool in bumpversion bump2version; do
 
     check_first_release "$tool" "$STUB" "stub-$tool" "$files"
     check_configured_changelog "$tool" "$STUB" "stub-$tool" "$cfg"
-    check_commit_hook_changelog "$tool" "$STUB" "stub-$tool"
+    check_commit_hook_release_files "$tool" "$STUB" "stub-$tool"
     check_bump_signing "$tool" "$STUB" "stub-$tool" "$cfg"
     check_bump_tag_policy "$tool" "$STUB" "stub-$tool" "$cfg" "$files"
     check_edit_during_bump "$tool" "$files"
@@ -850,7 +875,7 @@ else
     assert_eq "cargo-release: the tool was not told to publish" "no" "$(invoked_with --publish)"
 
     check_first_release cargo-release "$STUB" stub-cargo "CHANGELOG.md Cargo.lock Cargo.toml"
-    check_commit_hook_changelog cargo-release "$STUB" stub-cargo
+    check_commit_hook_release_files cargo-release "$STUB" stub-cargo
     check_cargo_config "$STUB" stub-cargo
     check_edit_during_bump cargo-release "CHANGELOG.md Cargo.lock Cargo.toml"
     check_unrelated_edits cargo-release "$STUB" stub-cargo
@@ -927,7 +952,7 @@ for tool in cargo-release bumpversion bump2version; do
     assert_release "real $tool" "$files"
     check_first_release "$tool" "$real_bin" "real-$tool" "$files"
     check_unrelated_edits "$tool" "$real_bin" "real-$tool"
-    check_commit_hook_changelog "$tool" "$real_bin" "real-$tool"
+    check_commit_hook_release_files "$tool" "$real_bin" "real-$tool"
     check_existing_tag "$tool" "$real_bin" "real-$tool"
     if [[ "$tool" == cargo-release ]]; then
         check_cargo_config "$real_bin" real-cargo

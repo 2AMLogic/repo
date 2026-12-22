@@ -133,7 +133,7 @@ Phase 5 writes the approved entry to `CHANGELOG.md` before bumping versions. On 
 - **Tag policy.** Phase 6 pushes the single repository tag `v$NEW`. Before bumping, check each selected Cargo package's effective `tag`, `tag-name` and explicitly configured `tag-prefix`, and both Python tools' effective `tag_name`. An omitted Cargo prefix uses the repository-wide release tag convention. If Cargo disables tags or any explicit naming policy cannot be resolved to `v$NEW`, use the project's release procedure. The Python arms retain the command's explicit tagging choice.
 - **Cargo bump and read-back.** `cargo release version "$NEW" --execute --no-confirm` updates the manifests and lockfile. Read the selected packages' top-level versions from fresh Cargo metadata, matching by manifest path because a package ID changes with its version. Each must equal the confirmed version. Include a manifest only when its package version, inherited workspace version, or path dependency requirement changed for a bumped crate. Independent workspace members keep their staged and working copies. If a required manifest also has other changed TOML settings, or a release file was staged during the bump, stop for review. If Cargo created the workspace's first `Cargo.lock`, include it in the release commit when Git's ignore rules permit it.
 - **Python bump tools.** `bumpversion <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag` (likewise `bump2version`) updates the configured files. The read-back checks `current_version` in `.bumpversion.cfg`, or in `setup.cfg` when that file is absent. Both LF and CRLF configs are supported. Before bumping, use Python 3 to read the effective configuration with the tool's INI rules (including interpolation in `setup.cfg`). A nonempty `sign_tags` setting or a signing option in `commit_args` requires the project's release procedure; stop before changing versions. In bump2version 1.0.1, even `sign_tags = false` is a nonempty string and requests signing. With `--allow-dirty` alone, the tool's own commit could omit the approved changelog.
-- **Commit and tag.** Before any of the three bumps, check the exact local ref `refs/tags/v$NEW`; an existing tag stops the release even if that tag is unreachable from HEAD. Recheck the index and working tree. If any path besides the approved `CHANGELOG.md` has staged, unstaged or nonignored untracked changes, report those paths and stop before running the tool. Commit the changelog (including a newly created one) with the changed Cargo release manifests and lockfile or the Python tool’s tracked config and configured version files. Pass those same paths to `git commit --only` so an unrelated file staged during the bump stays out of the tag. Record the approved changelog’s Git blob ID before running the tool. If the staged changelog differs after the bump, stop before committing. Check the changelog in the resulting commit against the same blob ID before tagging that exact commit. If a commit hook replaced the notes, leave the local commit for inspection and stop before tagging or pushing. An unsuccessful read-back or commit stops the release before tagging. Phase 6 pushes the commit and tag together.
+- **Commit and tag.** Before any of the three bumps, check the exact local ref `refs/tags/v$NEW`; an existing tag stops the release even if that tag is unreachable from HEAD. Recheck the index and working tree. If any path besides the approved `CHANGELOG.md` has staged, unstaged or nonignored untracked changes, report those paths and stop before running the tool. Commit the changelog (including a newly created one) with the changed Cargo release manifests and lockfile or the Python tool’s tracked config and configured version files. Pass those same paths to `git commit --only` so an unrelated file staged during the bump stays out of the tag. Record the approved changelog’s Git blob ID before running the tool. If the staged changelog differs after the bump, stop before committing. Record the staged tree and compare every release path in the resulting commit with that tree before tagging the exact commit. If a hook changes release notes, version files or lockfiles, list the differing paths, leave the local commit for inspection and stop before tagging or pushing. An unsuccessful read-back or commit stops the release before tagging. Phase 6 pushes the commit and tag together.
 
 `commands/repo/tests/test-release-selfcommit-arms.sh` runs the published arms against first-release and tracked-changelog fixtures.
 
@@ -152,7 +152,8 @@ release_check_tag() {
   fi
 }
 release_commit() (
-  local changes release_paths got approved_changelog release_head
+  local changes release_paths got approved_changelog staged_tree release_head release_path
+  local -a paths=()
   release_check_tag || return 1
   changes=$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none -- ':/' ':(exclude,literal)CHANGELOG.md') || return 1
   if [ -n "$changes" ]; then
@@ -172,10 +173,14 @@ release_commit() (
     echo "ERROR: the bump changed the approved CHANGELOG.md. Review the staged changes before retrying." >&2
     return 1
   fi
+  staged_tree=$(git write-tree) || return 1
+  while IFS= read -r -d '' release_path; do
+    paths+=("$release_path")
+  done < "$release_paths"
   git --literal-pathspecs commit --only --pathspec-from-file="$release_paths" --pathspec-file-nul -m "chore: release v$NEW" || return 1
   release_head=$(git rev-parse --verify 'HEAD^{commit}') || return 1
-  if [ "$(git rev-parse --verify --quiet "$release_head:CHANGELOG.md")" != "$approved_changelog" ]; then
-    echo "ERROR: the committed CHANGELOG.md differs from the approved notes. Inspect $release_head before tagging or pushing." >&2
+  if ! git --literal-pathspecs diff --exit-code --name-only --no-ext-diff --no-textconv --ignore-submodules=none "$staged_tree" "$release_head" -- "${paths[@]}"; then
+    echo "ERROR: release file verification failed. Inspect local commit $release_head before tagging or pushing." >&2
     return 1
   fi
   git tag -a "v$NEW" -m "v$NEW" "$release_head"
