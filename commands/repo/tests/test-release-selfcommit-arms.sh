@@ -110,6 +110,7 @@ start_fixture() {
     REL="$SCRATCH/$1/project"
     mkdir -p "$REL"
     git_fixture_init "$REL" -b main
+    printf 'Project overview.\n' > "$REL/README.md"
     identify "$REL"
     if [[ "${2:-tracked}" == first-release ]]; then return; fi
     printf '# Changelog\n\n## 1.0.0 (2026-01-01)\n\n- First release.\n' > "$REL/CHANGELOG.md"
@@ -382,17 +383,87 @@ assert_release() {
     assert_eq "$1: the working tree is clean" "" "$(porcelain)"
 }
 
+build_tool_fixture() {
+    case "$1" in
+        cargo-release) build_cargo_fixture "$2" "${3:-tracked}" ;;
+        bumpversion)   build_bump_fixture "$2" setup.cfg "${3:-tracked}" ;;
+        bump2version)  build_bump_fixture "$2" .bumpversion.cfg "${3:-tracked}" ;;
+    esac
+}
+
 # Exercise the same first-release path with the stand-ins and installed tools.
 check_first_release() {
     local tool="$1" bin="$2" label="$3" files="$4"
-    case "$tool" in
-        cargo-release) build_cargo_fixture "$label-first" first-release ;;
-        bumpversion)   build_bump_fixture "$label-first" setup.cfg first-release ;;
-        bump2version)  build_bump_fixture "$label-first" .bumpversion.cfg first-release ;;
-    esac
+    build_tool_fixture "$tool" "$label-first" first-release
     assert_eq "$label: step 1 bootstrapped the changelog" "?? CHANGELOG.md" "$(porcelain)"
     run_published_apply "$tool" "$bin" 1.0.1
     assert_release "$label first release" "$files"
+}
+
+check_unrelated_edits() {
+    local tool="$1" bin="$2" label="$3" mode before index
+    for mode in staged unstaged; do
+        build_tool_fixture "$tool" "$label-$mode"
+        printf 'Draft edit.\n' >> "$REL/README.md"
+        if [[ "$mode" == staged ]]; then git -C "$REL" add -- README.md || exit 1; fi
+        before="$(porcelain)"
+        index="$(git -C "$REL" write-tree)"
+        run_published_apply "$tool" "$bin" 1.0.1
+        assert_no_release "$label $mode README"
+        assert_eq "$label $mode: same staged content" "$index" "$(git -C "$REL" write-tree)"
+        assert_eq "$label $mode: same working tree changes, version files untouched" "$before" "$(porcelain)"
+        assert_contains "$label $mode: draft preserved" "$(cat "$REL/README.md")" "Draft edit."
+        assert_contains "$label $mode: approved entry preserved" "$(cat "$REL/CHANGELOG.md")" "$APPROVED_ENTRY"
+        assert_contains "$label $mode: diagnostic identifies unrelated path" "$APPLY_OUT" "README.md"
+        if [[ "$bin" == "$STUB" ]]; then
+            assert_eq "$label $mode: tool was never invoked" "" "$STUB_ARGS"
+        fi
+    done
+}
+
+# Simulate another writer during the bump. Even a staged file must stay out
+# of the tag, with the index and worktree versions preserved separately.
+check_edit_during_bump() {
+    local tool="$1" wrapper="$SCRATCH/late-$1" files="$2" label="$1 edit during bump"
+    build_tool_fixture "$tool" "late-$tool"
+    mkdir -p "$wrapper"
+    cat > "$wrapper/$tool" <<'WRAPPER'
+#!/bin/sh
+if [ "$1" = patch ] || [ "$2" = version ]; then
+    printf 'Staged draft.\n' > README.md && git add -- README.md || exit 1
+    printf 'Working draft.\n' > README.md || exit 1
+fi
+exec "$STUB_TOOL" "$@"
+WRAPPER
+    chmod +x "$wrapper/$tool"
+    STUB_TOOL="$STUB/$tool" run_published_apply "$tool" "$wrapper" 1.0.1
+    assert_eq "$label: release succeeded" zero "$(apply_rc_class)"
+    assert_eq "$label: tag points to release commit" "$(head_commit)" "$(tag_commit v1.0.1)"
+    assert_eq "$label: commit holds exactly the release files" "$files" "$(commit_files)"
+    assert_eq "$label: tag contains original README" "Project overview." "$(git -C "$REL" show v1.0.1:README.md)"
+    assert_eq "$label: staged draft preserved" "Staged draft." "$(git -C "$REL" show :README.md)"
+    assert_eq "$label: unstaged draft preserved" "Working draft." "$(cat "$REL/README.md")"
+}
+
+# Exercise the tool's legacy list, recursive glob and labelled file sections.
+check_configured_version_files() {
+    local tool="$1" bin="$2" cfg="$3" files="$4"
+    build_bump_fixture "real-$tool-configured-files" "$cfg" tracked 'files = legacy'
+    mkdir -p "$REL/versions/sub"
+    printf '1.0.0\n' > "$REL/legacy"
+    printf '1.0.0\n' > "$REL/versions/sub/pkg.ver"
+    printf '1.0.0\n' > "$REL/ver [a]"
+    ln -s 'ver [a]' "$REL/current version"
+    printf '\n[bumpversion:file (alias):current version]\n\n[bumpversion:glob:versions/**/*.ver]\n' >> "$REL/$cfg"
+    git -C "$REL" add -- "$cfg" legacy versions ':(literal)ver [a]' 'current version' || exit 1
+    git -C "$REL" commit -qm "track additional version files" || exit 1
+    BASE="$(head_commit)"
+    run_published_apply "$tool" "$bin" 1.0.1
+    assert_release "$tool configured paths" "$files"
+    local file
+    for file in legacy 'ver [a]' versions/sub/pkg.ver; do
+        assert_eq "$tool: tagged $file contains the bump" "1.0.1" "$(git -C "$REL" show "v1.0.1:$file")"
+    done
 }
 
 # The generic commit/tag step must never bypass a tool's signing policy.
@@ -432,11 +503,7 @@ check_bump_tag_policy() {
 # occupies the exact ref that Phase 5 will create.
 check_existing_tag() {
     local tool="$1" bin="$2" label="$3" sibling tag_oid
-    case "$tool" in
-        cargo-release) build_cargo_fixture "$label-existing-tag" ;;
-        bumpversion)   build_bump_fixture "$label-existing-tag" setup.cfg ;;
-        bump2version)  build_bump_fixture "$label-existing-tag" .bumpversion.cfg ;;
-    esac
+    build_tool_fixture "$tool" "$label-existing-tag"
     sibling="$(git -C "$REL" commit-tree "$BASE^{tree}" -p "$BASE" -m sibling)" || exit 1
     git -C "$REL" branch sibling "$sibling" || exit 1
     git -C "$REL" tag -a v1.0.1 "$sibling" -m existing || exit 1
@@ -590,7 +657,7 @@ echo "-- case 0: the published apply block was lifted intact --"
 LIFTED="$(cat "$PUBLISHED_APPLY_BLOCK")"
 assert_matches "lifted block is not empty" "$LIFTED" '.'
 assert_contains "lifted block is Phase 5's tool dispatch" "$LIFTED" 'case "$VERSION_TOOL" in'
-assert_contains "lifted block defines release_commit" "$LIFTED" 'release_commit() {'
+assert_contains "lifted block defines release_commit" "$LIFTED" 'release_commit() ('
 FILLED="$SCRATCH/published-phase5-apply-filled.sh"
 sed "s/<level>/patch/g" "$PUBLISHED_APPLY_BLOCK" > "$FILLED"
 if bash -n "$FILLED" 2>"$SCRATCH/syntax.err"; then
@@ -632,6 +699,8 @@ for tool in bumpversion bump2version; do
     check_first_release "$tool" "$STUB" "stub-$tool" "$files"
     check_bump_signing "$tool" "$STUB" "stub-$tool" "$cfg"
     check_bump_tag_policy "$tool" "$STUB" "stub-$tool" "$cfg" "$files"
+    check_edit_during_bump "$tool" "$files"
+    check_unrelated_edits "$tool" "$STUB" "stub-$tool"
     check_existing_tag "$tool" "$STUB" "stub-$tool"
 
     echo ""
@@ -688,6 +757,8 @@ else
 
     check_first_release cargo-release "$STUB" stub-cargo "CHANGELOG.md Cargo.lock Cargo.toml"
     check_cargo_config "$STUB" stub-cargo
+    check_edit_during_bump cargo-release "CHANGELOG.md Cargo.lock Cargo.toml"
+    check_unrelated_edits cargo-release "$STUB" stub-cargo
     check_existing_tag cargo-release "$STUB" stub-cargo
     check_new_cargo_lock "$STUB" stub-cargo
     build_workspace_fixture stub-partial all
@@ -759,11 +830,15 @@ for tool in cargo-release bumpversion bump2version; do
     fi
     assert_release "real $tool" "$files"
     check_first_release "$tool" "$real_bin" "real-$tool" "$files"
+    check_unrelated_edits "$tool" "$real_bin" "real-$tool"
     check_existing_tag "$tool" "$real_bin" "real-$tool"
     if [[ "$tool" == cargo-release ]]; then
         check_cargo_config "$real_bin" real-cargo
         check_new_cargo_lock "$real_bin" real-cargo
     else
+        if [[ "$cfg" == setup.cfg ]]; then extra_files="CHANGELOG.md VERSION legacy setup.cfg ver [a] versions/sub/pkg.ver"
+        else extra_files=".bumpversion.cfg CHANGELOG.md VERSION legacy ver [a] versions/sub/pkg.ver"; fi
+        check_configured_version_files "$tool" "$real_bin" "$cfg" "$extra_files"
         check_bump_signing "$tool" "$real_bin" "real-$tool" "$cfg"
         check_bump_tag_policy "$tool" "$real_bin" "real-$tool" "$cfg" "$files"
     fi
@@ -778,18 +853,16 @@ REF="$(cat "$RELEASE_REFERENCE_MD")"
 
 assert_contains "release.md: cargo-release runs only the version step, told the confirmed version" \
     "$MD" '["cargo", "release", "version", sys.argv[1], "--execute", "--no-confirm"]'
-assert_contains "release.md: bumpversion bumps the files only, told the confirmed version" \
-    "$MD" 'bumpversion <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version'
-assert_contains "release.md: bump2version bumps the files only, told the confirmed version" \
-    "$MD" 'bump2version <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version'
+assert_contains "release.md: both Python tools use the shared bump" \
+    "$MD" 'bumpversion|bump2version) release_commit bumpversion_bump'
+assert_contains "release.md: the chosen tool bumps files only, told the confirmed version" \
+    "$MD" '"$VERSION_TOOL" <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag'
 assert_not_contains "release.md no longer runs cargo-release's self-committing, self-pushing release" \
     "$MD" 'cargo release <level> --execute --no-publish'
 assert_not_contains "release.md no longer lets bumpversion commit and tag by itself" \
     "$MD" 'bumpversion <level> --tag --commit'
 assert_not_contains "release.md no longer lets bump2version commit and tag by itself" \
     "$MD" 'bump2version <level> --tag --commit'
-assert_contains "release.md stages the tracked changes before the release commit" \
-    "$MD" 'git add -- CHANGELOG.md && git add -u && git commit -m "chore: release v$NEW" && git tag -a "v$NEW" -m "v$NEW"'
 assert_contains "release.md says not to commit or tag again after these arms" \
     "$MD" 'do not commit or tag again after them'
 

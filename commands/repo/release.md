@@ -231,20 +231,25 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
        [ "$rc" = 1 ] || { echo "ERROR: cannot check release tag v$NEW" >&2; return 1; }
      fi
    }
-   # Stage the approved changelog even when Phase 4 created it for the first release.
-   release_commit() {
-     local got
+   release_commit() (
+     local changes release_paths got
+     release_check_tag || return 1
+     changes=$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none -- ':/' ':(exclude,literal)CHANGELOG.md') || return 1
+     if [ -n "$changes" ]; then
+       printf 'ERROR: only the approved CHANGELOG.md edit is expected before bumping. Resolve these changes first:\n%s\n' "$changes" >&2
+       return 1
+     fi
+     [ -f CHANGELOG.md ] || { echo "ERROR: the approved CHANGELOG.md is missing" >&2; return 1; }
+     release_paths=$(mktemp) || return 1
+     trap 'rm -f -- "$release_paths"' EXIT
+     printf 'CHANGELOG.md\0' > "$release_paths" || return 1
+     # The tool-specific bump appends its version paths to this NUL-delimited file.
      got=$("$@") || return 1
      [ "$got" = "$NEW" ] || { echo "ERROR: release bump: version reads '${got:-nothing}', expected '$NEW'" >&2; return 1; }
-     if [ "$VERSION_TOOL" = cargo-release ]; then
-       local manifest workspace new_lock
-       manifest=$(cargo locate-project --workspace --message-format plain) || return 1
-       workspace=${manifest%/*}/
-       new_lock=$(git -C "$workspace" ls-files --others --exclude-standard -- Cargo.lock) || return 1
-       if [ -n "$new_lock" ]; then git -C "$workspace" add -- Cargo.lock || return 1; fi
-     fi
-     git add -- CHANGELOG.md && git add -u && git commit -m "chore: release v$NEW" && git tag -a "v$NEW" -m "v$NEW"
-   }
+     git --literal-pathspecs add --pathspec-from-file="$release_paths" --pathspec-file-nul &&
+       git --literal-pathspecs commit --only --pathspec-from-file="$release_paths" --pathspec-file-nul -m "chore: release v$NEW" &&
+       git tag -a "v$NEW" -m "v$NEW"
+   )
    cargo_bump_versions() {
      # Some systems put an older python3 ahead of one with the standard TOML parser.
      local python
@@ -253,7 +258,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
        python=
      done < <(bash -c 'type -aP python3')
      [ -n "$python" ] || { echo "ERROR: cargo-release configuration requires Python 3.11+ on PATH as python3" >&2; return 1; }
-     "$python" - "$NEW" <<'CARGO_PY'
+     "$python" - "$NEW" "$release_paths" <<'CARGO_PY'
    import json
    import re
    from functools import cache
@@ -323,12 +328,21 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
        sys.exit("ERROR: cargo-release selected no packages")
    subprocess.run(["cargo", "release", "version", sys.argv[1], "--execute", "--no-confirm"], check=True, stdout=sys.stderr)
    versions = {p["manifest_path"]: p["version"] for p in metadata()["packages"]}
+   # The bump can also update the workspace version and dependent members' manifests.
+   root = Path(before["workspace_root"])
+   with open(sys.argv[2], "ab") as paths:
+       subprocess.run(["git", "--literal-pathspecs", "ls-files", "-z", "--cached", "--others",
+                       "--exclude-standard", "--", root / "Cargo.lock", root / "Cargo.toml", *versions],
+                      stdout=paths, check=True)
    print(" ".join(sorted({versions[path] for path in selected})))
    CARGO_PY
    }
-   bumpversion_check_policy() {
-     python3 - "$NEW" <<'BUMP_PY' || { echo "ERROR: cannot apply the configured bumpversion signing or tag policy. Use the project's release procedure." >&2; return 1; }
+   bumpversion_bump() {
+     python3 - "$NEW" >> "$release_paths" <<'BUMP_PY' || { echo "ERROR: cannot prepare the configured bumpversion release. Use the project's release procedure." >&2; return 1; }
    import configparser
+   import glob
+   import re
+   import subprocess
    from pathlib import Path
    import sys
 
@@ -352,16 +366,27 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    tag_name = config.get("bumpversion", "tag_name", fallback="v{new_version}")
    if tag_name.replace("{new_version}", sys.argv[1]) != "v" + sys.argv[1]:
        sys.exit(f"ERROR: {path} configures an incompatible tag_name.")
+   # Both command names use bump2version's file/glob sections (with optional labels)
+   # and its older space-separated "files" setting.
+   files = [path]
+   files.extend(name for name in config.get("bumpversion", "files", fallback="").split(" ") if name)
+   for section in config.sections():
+       target = re.fullmatch(r"bumpversion:(file|glob)(?:\s*\([^):]+\)?)?:(.+)", section)
+       if target:
+           kind, filename = target.groups()
+           files.extend(glob.glob(filename, recursive=True) if kind == "glob" else [filename])
+   # The tool opens each file for writing, following symlinks to the version content.
+   tracked_targets = [Path(filename).resolve() for filename in files]
+   subprocess.run(["git", "--literal-pathspecs", "ls-files", "-z", "--", *tracked_targets], check=True)
    BUMP_PY
-   }
-   bumpversion_version() {
+     "$VERSION_TOOL" <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag >&2 || return 1
      local cfg=.bumpversion.cfg
      [ -f "$cfg" ] || cfg=setup.cfg
      sed -n -e $'s/\r$//' -e '/^[[:space:]]*\[[[:space:]]*bumpversion[[:space:]]*\]/,/^\[/s/^[[:space:]]*current_version[[:space:]]*=[[:space:]]*//p' "$cfg" | head -1
    }
    case "$VERSION_TOOL" in
      version.sh)        ./scripts/version.sh bump <level> --tag ;;
-     cargo-release)     release_check_tag && release_commit cargo_bump_versions || exit 1 ;;
+     cargo-release)     release_commit cargo_bump_versions || exit 1 ;;
      cargo-set-version) cargo set-version --bump <level> --workspace && cargo update --workspace ;;
      cargo-workspace)
        toml_python=
@@ -424,8 +449,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    PY
        cargo update --workspace || exit 1
        ;;
-     bumpversion)       release_check_tag && bumpversion_check_policy && bumpversion <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version || exit 1 ;;
-     bump2version)      release_check_tag && bumpversion_check_policy && bump2version <level> --new-version "$NEW" --allow-dirty --no-commit --no-tag && release_commit bumpversion_version || exit 1 ;;
+     bumpversion|bump2version) release_commit bumpversion_bump || exit 1 ;;
      poetry)            poetry version <level> ;;
      pyproject)         python3 -c 'import re,sys;p="pyproject.toml";t=open(p).read();n=re.subn(r"(?ms)(^\[project\][^\n]*\n(?:(?!^\[)[^\n]*\n)*?version[ \t]*=[ \t]*)([\"\x27])[^\"\x27\n]*\2",lambda m:m.group(1)+m.group(2)+sys.argv[1]+m.group(2),t,count=1);sys.exit("ERROR: no [project].version found in pyproject.toml") if n[1]==0 else open(p,"w").write(n[0])' "$NEW" && if [ -f uv.lock ] && command -v uv >/dev/null 2>&1; then uv lock; fi ;;
      npm)               npm version <level> -m "chore: bump version to %s" ;;
