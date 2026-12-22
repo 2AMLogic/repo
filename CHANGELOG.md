@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.57 (2026-12-22)
+
 - **`/repo:sudo` names its drop-in so sudo reads it, and fails the install when sudo does not (#1465).** New installs go to `/etc/sudoers.d/repo-sudo-<hex-login>` (the login bytes in hexadecimal) instead of `<user>-nopasswd`: sudo silently ignores a `sudoers.d` file whose name contains a `.`, so a dotted login such as `first.last` got a drop-in that granted nothing while `visudo -cf` and `visudo -c` both passed. The grant is now proven from sudo's own policy listing (`sudo -n -l`, last matching rule wins) after `visudo -c` lists the file — never from `sudo -n true`, which passes on a cached password. Files are recognized by exact content (header, owner marker, single grant); an owned legacy file is repaired at the canonical path and retired once its replacement is verified, and any failed check restores the previous policy. `--status` writes nothing and prompts for nothing, `--remove` deletes only verified managed files, and `/repo:host-optimize`'s posture check reads both paths with the same scope-aware semantics.
 
 ## 0.29.56 (2026-12-22)
