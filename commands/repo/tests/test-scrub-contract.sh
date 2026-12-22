@@ -290,7 +290,6 @@ echo "10. Guard deferral claim (repo#168) is no longer unconditional"
 
 README_TXT="$(cat "$README_MD")"
 SKILL_TXT="$(cat "$SKILL_MD")"
-GUARD_CONFIG_TXT="$(cat "$GUARD_CONFIG_MD")"
 assert_not_contains "README no longer claims Loom defers to this copy" "$README_TXT" \
     "Loom and other tooling defer to this copy rather than shipping their own"
 assert_not_contains "SKILL.md no longer claims unconditional deferral" "$SKILL_TXT" \
@@ -330,8 +329,9 @@ DISPATCHER_PROBES=(
     '--arg|--argjson'
     'gh-comment-body-literal-at'
 )
-assert_selection_doc() {  # <label> <text>
-    local label="$1" txt="$2" probe
+assert_selection_doc() {  # <file> <section heading prefix>
+    local label="${1##*/}" txt claim probe
+    txt="$(awk -v heading="$2" '/^## / { selected = index($0, heading) == 1 } selected' "$1")"
     assert_contains "$label requires a readable copy that passes all four probes" "$txt" \
         "only when the installed copy is readable and passes all four probes"
     assert_contains "$label conditions the fallback on a readable vendored copy" "$txt" \
@@ -343,8 +343,8 @@ assert_selection_doc() {  # <label> <text>
         assert_contains "$label names the dispatcher probe $probe" "$txt" "$probe"
     done
 }
-assert_selection_doc "README.md" "$README_TXT"
-assert_selection_doc "guard-config.md" "$GUARD_CONFIG_TXT"
+assert_selection_doc "$README_MD" '## Destructive-command protection'
+assert_selection_doc "$GUARD_CONFIG_MD" '## Loom guard deferral & parity'
 
 # The probe list above describes the dispatcher's own selection condition, so
 # exercise that condition instead of trusting a single marker: a canonical copy
