@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.56 (2026-12-22)
+## 0.29.57 (2026-12-22)
 
 - **`/repo:release` includes the approved changelog in cargo-release, bumpversion and bump2version release tags (#1449).** Phase 5 checks for unrelated edits before bumping. It verifies the new versions and tags one commit containing the approved changelog and the version files, including on a first release. The Cargo arm checks the release branch and the selected workspace packages and stops before the bump if a package requires a pre-release hook or replacements or disables tagging. All three arms stop before bumping when the project configures release signing or incompatible tag naming through its tool, or when the exact release tag already exists locally. Phase 6 retains control of the push.
+
+## 0.29.56 (2026-12-22)
 
 - **`/repo:release` commits the approved changelog together with an npm version bump (#1440).** Phase 5 inserts the approved entry into the tracked `CHANGELOG.md` and then ran `npm version <level>` in its default, self-committing mode, which refuses a dirty tree: npm exited 1 with `Git working directory not clean.`, `package.json` kept the old version and no tag was created, so an npm release stopped on its own changelog edit. The `npm` arm now bumps with `--no-git-tag-version` and makes the release commit itself. `CHANGELOG.md`, `package.json` and any tracked `package-lock.json` or `npm-shrinkwrap.json` go into one `chore: release vX.Y.Z` commit, and the annotated tag is created only after `package.json` reads the version confirmed in Phase 3 and the committed release files match the staged versions. A tracked npm lockfile must carry the confirmed version at the root and in its root package entry when present. If a Git hook changes one of those files during the commit, Phase 5 leaves the local commit for inspection and stops before tagging or pushing. A failed npm bump, or a bump that lands on another version, stops with nothing committed and no tag. If a lifecycle script changes or removes the approved changelog, the release stops for operator review before committing or tagging. Other files that an npm `version` script stages still join the release commit. An npm `postversion` script now runs before the release commit and tag exist, where a self-committing `npm version` ran it after them; `release-reference.md` describes the branch. New suite `commands/repo/tests/test-release-npm-commit.sh` runs the published Phase 5 block against real npm in scratch projects.
 
