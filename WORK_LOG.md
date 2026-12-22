@@ -13,6 +13,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-22
 
+- **PR #1451**: fix(release): commit the approved changelog with the npm version bump
+- **Issue #1440** (closed): Include the approved changelog in npm release commits
 - **PR #1503**: fix(release): merged-work coverage flags unlogged PRs under zsh
 - **PR #1485**: fix(optimize-ci): count complete job lists in runner-minute estimates
 - **Issue #1502** (closed): Release coverage can report missing changelog entries as covered in zsh
