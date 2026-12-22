@@ -136,7 +136,7 @@ command's exit code alone cannot tell a saved tree from an untouched one:
 
 ```bash
 # Stash restores paths from HEAD and the index. Before the push, inspect
-# paths removed from HEAD and on-disk paths that obstruct the current index.
+# paths removed from HEAD, on-disk obstructions, and assume-unchanged flags.
 if ! (
   root=$(git rev-parse --show-toplevel) || exit 1
   cd -- "$root" || exit 1
@@ -169,6 +169,18 @@ if ! (
         exit 1
       fi
     fi
+  done || exit 1
+
+  # Lowercase tags from ls-files -v indicate assume-unchanged. Git can
+  # restore these files from HEAD without recording their local contents.
+  git ls-files -v -z |
+  while IFS= read -r -d '' index_entry; do
+    case "$index_entry" in
+      [abcdefghijklmnopqrstuvwxyz]\ *)
+        printf 'ERROR: cannot verify stash safety for assumed-unchanged path:\n%s\n' "${index_entry:2}" >&2
+        exit 1
+        ;;
+    esac
   done
 ); then
   echo "ERROR: cannot safely stash this tree; stopping before the stash push." >&2
@@ -205,7 +217,10 @@ untracked nested repository, say), or abort. Never work around it with
 `ERROR:` line is the proof: every path in the inventory is now in the new
 `stash@{0}`, which step 2 reviews like any other, and the ignored files are
 still on disk. If a tracked path would overwrite ignored work, the preflight
-reports the collision before creating a stash.
+reports the collision before creating a stash. It also refuses to stash when
+a tracked path has the assume-unchanged flag: Git's status and stash may omit
+local edits to that path, and restoring HEAD can overwrite those edits.
+Ask the operator to inspect the named path and decide how to proceed.
 
 NEVER discard changes. `git checkout --`, `git reset --hard`, and `git clean`
 on tracked modifications are off the table unless the user explicitly asks.

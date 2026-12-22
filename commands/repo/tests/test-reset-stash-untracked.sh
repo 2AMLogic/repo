@@ -473,6 +473,38 @@ cp "$CASE_DIR/original" "$REPO/tracked.txt/draft.log"
 printf 'another change to stash\n' >> "$REPO/older.txt"
 assert_collision_refused "assume-unchanged file replaced by directory" tracked.txt/draft.log tracked.txt/draft.log
 
+# Git can omit an in-place edit to an assumed-unchanged file from the stash
+# and still restore that file from HEAD when it saves an untracked draft.
+build_repo assume-unchanged-edit
+git -C "$REPO" update-index --assume-unchanged tracked.txt
+printf 'local edit hidden by the index flag\n' > "$CASE_DIR/original"
+cp "$CASE_DIR/original" "$REPO/tracked.txt"
+printf 'untracked draft\n' > "$CASE_DIR/draft"
+cp "$CASE_DIR/draft" "$REPO/draft.md"
+assert_eq "assumed-unchanged edit is hidden from status" "?? draft.md" "$(porcelain)"
+STASHES_BEFORE="$(git -C "$REPO" stash list --format='%H %gs')"
+FLAG_BEFORE="$(git -C "$REPO" ls-files -v -- tracked.txt)"
+assert_eq "fixture has the assume-unchanged flag" "h tracked.txt" "$FLAG_BEFORE"
+compose "wip: hidden edit and draft"
+run_gate
+assert_matches "assumed-unchanged edit stops the stash" "$RUN_RC" '^[1-9][0-9]*$'
+assert_contains "the refusal identifies the assumed-unchanged path" "$RUN_OUT" "tracked.txt"
+assert_contains "the refusal explains the index flag" "$RUN_OUT" "assumed-unchanged"
+if cmp -s "$CASE_DIR/original" "$REPO/tracked.txt"; then
+    ok "hidden tracked bytes survive"
+else
+    no "hidden tracked bytes survive" "tracked.txt was removed or overwritten"
+fi
+assert_eq "the index flag is preserved" "$FLAG_BEFORE" "$(git -C "$REPO" ls-files -v -- tracked.txt)"
+if cmp -s "$CASE_DIR/draft" "$REPO/draft.md"; then
+    ok "the untracked draft survives"
+else
+    no "the untracked draft survives" "draft.md was removed or overwritten"
+fi
+assert_eq "the stash list stays unchanged" "$STASHES_BEFORE" "$(git -C "$REPO" stash list --format='%H %gs')"
+assert_eq "the branch switch is never reached" "no" "$(reached GATE_PASSED)"
+assert_eq "HEAD stays on the working branch" "feature/dirty" "$(on_branch)"
+
 build_repo ignored-embedded-repo
 rm "$REPO/tracked.txt"
 git_fixture_init "$REPO/tracked.txt"
