@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- `/repo:update-tools` escapes pipes in the unavailable linked `VERSION` path (#1445). A link root named with a pipe no longer splits the report row into five cells: the Status cell keeps the channel, the consumer minimum and the host-update guidance, and the lookup still uses the literal path.
+
 ## 0.29.45 (2026-12-22)
 
-- `/repo:update-tools` escapes pipes in the unavailable linked `VERSION` path (#1445). A link root named with a pipe no longer splits the report row into five cells: the Status cell keeps the channel, the consumer minimum and the host-update guidance, and the lookup still uses the literal path.
+- The `/repo:scrub --forks` sweep exits `2` when a required content lookup fails. Its text and JSON reports identify each affected fork and path and retain confirmed findings from the same sweep (#1430).
 
 ## 0.29.44 (2026-12-21)
 
