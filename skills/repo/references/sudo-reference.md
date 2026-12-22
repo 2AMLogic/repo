@@ -35,9 +35,10 @@ REPO_SUDO_HEADER='# Installed by /repo:sudo (2AMLogic/repo) — see .claude/comm
 # the Codex form wrote from v0.25.0 on: there the command name in the header
 # line was rewritten to "$repo-sudo" inside double quotes, and the shell
 # expanded an unset $repo, leaving "-sudo".
-REPO_SUDO_LEGACY_HEADERS='# Installed by /repo:sudo (rjwalters/repo) — see .claude/commands/repo/sudo.md
+REPO_SUDO_LEGACY_OWNER=rjwalters
+REPO_SUDO_LEGACY_HEADERS="# Installed by /repo:sudo (${REPO_SUDO_LEGACY_OWNER}/repo) — see .claude/commands/repo/sudo.md
 # Installed by -sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md
-# Installed by -sudo (rjwalters/repo) — see .claude/commands/repo/sudo.md'
+# Installed by -sudo (${REPO_SUDO_LEGACY_OWNER}/repo) — see .claude/commands/repo/sudo.md"
 REPO_SUDO_DIR=/etc/sudoers.d
 REPO_SUDO_NOTHING='nothing managed by /repo:sudo to remove'
 REPO_SUDO_SCOPED='/bin/launchctl, /usr/bin/pkill, /usr/sbin/spctl, /usr/bin/renice'

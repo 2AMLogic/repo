@@ -409,9 +409,10 @@ assert_eq "the inert dotted legacy file is still recognized as ours" "owned-all"
 # a released writer line — section 13 derives them from that line and from the
 # Codex renderer. Under one of them, with the exact grant, the file is ours and
 # its state says which header it carries; nothing looser is.
-HDR_H1='# Installed by /repo:sudo (rjwalters/repo) — see .claude/commands/repo/sudo.md'
+LEGACY_OWNER=rjwalters
+HDR_H1="# Installed by /repo:sudo (${LEGACY_OWNER}/repo) — see .claude/commands/repo/sudo.md"
 HDR_H2='# Installed by -sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md'
-HDR_H3='# Installed by -sudo (rjwalters/repo) — see .claude/commands/repo/sudo.md'
+HDR_H3="# Installed by -sudo (${LEGACY_OWNER}/repo) — see .claude/commands/repo/sudo.md"
 earlier_all() { printf '%s\n%s ALL=(ALL) NOPASSWD: ALL\n' "$1" "$2"; }   # <header> <login>
 earlier_scoped() { printf '%s\n%s ALL=(ALL) NOPASSWD: %s\n' "$1" "$2" "$SCOPED"; }
 H=0
@@ -1239,8 +1240,8 @@ echo ""
 echo "13. Files an earlier release wrote: derived headers, status, removal, repair"
 # ---------------------------------------------------------------------------
 # Provenance of the three earlier headers. Before repo#1465 the command wrote
-# its header with `echo "# Installed by /repo:sudo (<slug>) — …"`, and the slug
-# was rjwalters/repo up to v0.26.9. The Codex form of a command is its body
+# its header with `echo "# Installed by /repo:sudo (<slug>) — …"`, using the
+# former owner through v0.26.9. The Codex form of a command is its body
 # with /repo:<verb> rewritten to $repo-<verb> (lib/codex-skill.sh): inside
 # those double quotes, with no shell variable `repo`, the line wrote "-sudo".
 # The released writer line is run here as each surface ran it, through the
@@ -1250,7 +1251,7 @@ codex_form() {   # <command.md>: the Codex skill the installer renders from it
 }
 mkdir -p "$SCRATCH/released"
 DERIVED=""
-for slug in 2AMLogic/repo rjwalters/repo; do
+for slug in 2AMLogic/repo "${LEGACY_OWNER}/repo"; do
     printf '%s\n' '---' 'name: "sudo"' 'description: "the header line earlier releases shipped"' '---' '' \
         '```bash' "echo \"# Installed by /repo:sudo ($slug) — see .claude/commands/repo/sudo.md\"" '```' \
         > "$SCRATCH/released/sudo.md"
