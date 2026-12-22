@@ -92,7 +92,7 @@ python3 .claude/skills/repo/scripts/repo-optimize-ci.py report --json
 - **Run history** over the last 30 days (`--days`, `--runs` to widen): runner
   minutes per workflow and per job (sampled from the jobs API), which PR runs
   changed only documentation files (from each PR's file list), which PR runs
-  kept running after a newer push to the same branch, and which `push` runs
+  kept running after a newer push to the same PR, and which `push` runs
   duplicated a `pull_request` run of the same commit. If Actions history is
   unreadable or empty, `history.state` is `not measured` and every finding
   still appears, just unranked by minutes — this never fails the command.
@@ -108,6 +108,22 @@ python3 .claude/skills/repo/scripts/repo-optimize-ci.py report --json
   none could be classified, its `unfiltered-pr-workflow` estimate is
   `not measured` (`estMinutesSaved: null`) with the reason on the evidence
   line, never `0`.
+
+  A PR run is tied to its PR by a single attached PR number. Multiple
+  distinct attached numbers leave the run ambiguous. GitHub can empty the
+  array once a PR merges and its branch is deleted, so the helper then reads
+  every page of PRs for the run's head (filtering by head owner and branch
+  when available). The helper excludes PRs opened after the run was created.
+  PRs already closed or merged before the run are also excluded unless the
+  audited workflow explicitly enables the `closed` activity for the run's PR
+  event, since closure itself can trigger a run. The head repositories must
+  match, and the run's head commit must be the PR's head or one of its commits
+  (read from `pulls/N/commits`). Exactly one PR must fit. An incomplete PR listing
+  or a candidate that cannot be ruled out leaves the run untied. Several forks
+  can share a branch name. Untied or ambiguous runs are left out of both
+  estimates, and the `missing-concurrency` evidence line says how many were
+  left out. When every PR run of a workflow is left out, both PR estimates are
+  `not measured`.
 
 Default-branch evidence (`history.defaultBranchRuns`, per workflow) and the
 `heavy-default-branch-suite` threshold are defined in "Default-branch
@@ -180,15 +196,33 @@ Check each finding against the repo before it goes in the report:
   a required check; say what you compared. A name with literal text before
   its first expression still matches on that prefix alone — confirm those by
   eye as well.
+- **Unreadable triggers.** The helper cannot resolve a YAML anchor, alias or
+  tag in `on:` — `pull_request: &p {paths-ignore: [...]}`, `on: &o
+  {pull_request: {...}}`, an alias standing for either, or an anchored event
+  or filter key such as `&f paths-ignore:` — so it cannot see
+  whether a workflow-level PR filter is there. Such a workflow gets
+  `unverified-required-check-paths` saying the trigger configuration could not
+  be read. A readable PR event in a mixed list can still be reported as
+  unfiltered. Its recommendation stays at job level until the unread event
+  names are verified. Settle this one from the file, not from
+  `gh pr checks` (a PR cannot show a filter that did not run): read the `on:`
+  block yourself, and if a PR trigger carries a `paths:`/`paths-ignore:` filter
+  and a job is a required check, report the critical case. A workflow the
+  helper cannot parse at all (`unparseable-workflow`, as with an anchor on its
+  own line before the filter's block) asks for the same check by hand. The
+  `duplicate-push-pr` finding is withheld the same way: a `push` trigger whose
+  configuration the helper could not read (`push: &p {branches: [...]}`, an
+  alias to one) is never reported as running on every branch, so read its
+  filter by hand before recommending `on.push.branches`; a readable `push:`
+  with no filter beside a PR trigger is still reported.
 
 ## 3. Choose the fix shape
 
 ### Path filtering — the required-check rule is absolute
 
-A workflow-level `on.pull_request.paths` / `paths-ignore` filter skips the
-**whole workflow**, and a skipped workflow reports **no status at all**. If any
-of its jobs is a required status check, every PR that touches none of those
-paths is blocked forever waiting for a status that will never arrive.
+When a workflow-level `on.pull_request.paths` / `paths-ignore` filter skips the
+**whole workflow**, it reports **no status**. Any required check that workflow
+provides stays pending and blocks the PR.
 
 So: **never recommend workflow-level `paths:` on a workflow that contains a
 required check — or when required checks could not be (fully) read, or a job
@@ -375,7 +409,7 @@ Run history: 100 completed runs since 2026-08-30; PR file lists for 25/25 PRs
  2. [medium] e2e.yml — unfiltered-pr-workflow (~412 min saved)
     evidence: 14/40 classified PR runs touched only documentation files
  3. [medium] e2e.yml — missing-concurrency (~96 min saved)
-    evidence: 9 PR run(s) kept running after a newer push to the same branch
+    evidence: 9 PR run(s) kept running after a newer push to the same PR
  4. [high] build.yml / test — cache-key-never-hits (not measured)
 Verified and dropped: ci.yml unfiltered-pr-workflow — tests/readme.sh reads README.md
 ```
