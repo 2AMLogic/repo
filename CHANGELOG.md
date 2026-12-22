@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.43 (2026-12-21)
+
+- `/repo:scrub` fork sweeps now find files such as `docs/item#1.txt` on default branches such as `release/a&b`. Findings show the original filename (#1486).
+
 ## 0.29.42 (2026-12-21)
 
 - `/repo:update-tools` reports the active Repo Skills version, channel and consumer minimum for linked installs (#1424). If the channel is unavailable, the same row names the unreadable VERSION path. Updates and repairs belong on the channel host.
