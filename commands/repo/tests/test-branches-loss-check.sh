@@ -111,7 +111,7 @@ REPO=""
 # number and merge date the report tag needs. Echoes "<count> <number> <date>".
 # PR_LOOKUP_MODE: none -> no merged PR | merged -> one merged PR, recorded at
 # PR_MERGED_HEAD | fail -> non-zero exit (gh missing / unauthenticated /
-# rate-limited / offline).
+# rate-limited / offline) | blank / malformed -> exit 0 without a count.
 #
 # PR_MERGED_HEAD is the forge's side of the answer (repo#1442): the commit the
 # PR's head pointed to when it merged. The forge fixes it at merge time and a
@@ -129,8 +129,10 @@ pr_merged_lookup() {  # <branch> <tip>
             else
                 echo "0  "
             fi ;;
-        fail)   return 7 ;;
-        *)      echo "0  " ;;
+        blank)     return 0 ;;
+        malformed) echo "not a count line" ;;
+        fail)      return 7 ;;
+        *)         echo "0  " ;;
     esac
 }
 
@@ -251,7 +253,10 @@ classify_at_tips() {
     #    for nothing here: the lookup answers 0 and the branch goes on to 4b.
     if lookup=$(pr_merged_lookup "$branch" "$tip" 2>/dev/null); then
         read -r n num date <<<"$lookup"
-        if [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 )); then
+        if [[ ! "$n" =~ ^[0-9]+$ ]]; then
+            echo "KEEP|unverifiable: forge lookup unparseable"; return
+        fi
+        if (( n >= 1 )); then
             echo "SAFE|landed (squash), merged PR #${num} (${date})"; return
         fi
     else
@@ -851,6 +856,13 @@ PR_LOOKUP_MODE="fail"
 assert_eq "forge lookup unavailable -> KEEP (not SAFE)" "KEEP" "$(loss_check feature/pr-merged)"
 assert_eq "its tag says unverifiable, not landed" \
     "unverifiable: forge lookup failed" "$(loss_tag feature/pr-merged)"
+# A merged commit-pulls answer would mark this branch SAFE if arm 4 fell through.
+COMMIT_LOOKUP_MODE="merged"
+for PR_LOOKUP_MODE in blank malformed; do
+    assert_eq "$PR_LOOKUP_MODE same-name lookup stops before commit-pulls" \
+        "KEEP|unverifiable: forge lookup unparseable" "$(classify feature/unpushed)"
+done
+COMMIT_LOOKUP_MODE="none"
 PR_LOOKUP_MODE="none"
 assert_eq "no merged PR found -> UNSAFE" "UNSAFE" "$(loss_check feature/pr-merged)"
 assert_contains "its tag says unique work, distinct from any landed tag" \
