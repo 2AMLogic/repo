@@ -680,7 +680,7 @@ assert_contains "all.md's --ask resolution for diverged-on-default reuses reset.
 
 RESET="$(flatten "$RESET_MD")"
 assert_contains "reset.md stops on a non-zero git status instead of reading it as clean" \
-    "$RESET" 'If `git status --porcelain` **exits non-zero**, stop and report the error'
+    "$RESET" 'If `git status --porcelain --untracked-files=all` **exits non-zero**, stop and report the error'
 assert_contains "reset.md names the two halves" \
     "$RESET" '## Two halves'
 assert_contains "reset.md maps the reversible half to steps 1 and 4" \

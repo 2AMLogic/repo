@@ -550,6 +550,11 @@ add_suite "test-early-sync-switch.sh" \
     "bash" 15 "early sync-and-switch gate" \
     "-- early sync-and-switch eligibility (delegated suite) --"
 
+add_suite "test-reset-stash-untracked.sh" \
+    "$REPO_TOP/commands/repo/tests/test-reset-stash-untracked.sh" \
+    "bash" 4 "reset.md stash recipe incl. untracked" \
+    "-- reset.md stash covers untracked work (delegated suite) --"
+
 add_suite "test-tidy-keep-tiers.sh" \
     "$REPO_TOP/commands/repo/tests/test-tidy-keep-tiers.sh" \
     "bash" 3 "tidy KEEP sub-cases" \

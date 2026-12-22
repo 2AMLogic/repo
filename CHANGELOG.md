@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- **`/repo:release` includes the approved changelog in cargo-release, bumpversion and bump2version release tags (#1449).** Phase 5 stages the changelog even on a first release, verifies the bumped versions, and creates one commit and an annotated tag. The Cargo arm checks the selected workspace packages and stops before the bump if a package requires a pre-release hook or replacements. Phase 6 retains control of the push.
+
 ## 0.29.50 (2026-12-22)
 
-- **`/repo:release` includes the approved changelog in cargo-release, bumpversion and bump2version release tags (#1449).** Phase 5 stages the changelog even on a first release, verifies the bumped versions, and creates one commit and an annotated tag. The Cargo arm checks the selected workspace packages and stops before the bump if a package requires a pre-release hook or replacements. Phase 6 retains control of the push.
+- **`/repo:reset` now stashes non-ignored untracked files alongside tracked work (#1459).** Both working-tree checks include untracked paths even when Git is configured to hide them. Before stashing, reset reports any ignored file that a restored tracked path could overwrite, or any assumed-unchanged path whose local edits Git could omit, and leaves the original work in place. A failed or incomplete stash stops the reset before pruning or switching branches. Stash review shows staged changes, working-tree changes and saved untracked files separately, including paths present in more than one group. If inspection fails, reset keeps the stash and stops before offering Drop.
 
 ## 0.29.49 (2026-12-22)
 
