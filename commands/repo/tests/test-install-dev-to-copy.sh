@@ -96,7 +96,7 @@ run_install() {
         echo "FATAL: refusing to run the installer from $src — not a scratch copy" >&2
         exit 1
     fi
-    INSTALL_OUT="$( cd "$tgt" && HOME="$FAKE_HOME" bash "$src/install.sh" -y "$@" "$tgt" 2>&1 </dev/null )"
+    INSTALL_OUT="$( cd "$tgt" && umask 027 && HOME="$FAKE_HOME" bash "$src/install.sh" -y "$@" "$tgt" 2>&1 </dev/null )"
     INSTALL_RC=$?
 }
 
@@ -215,6 +215,13 @@ assert_eq "the switched consumer's payload equals a fresh copy install's" \
 assert_contains "the metadata reads \"dev\": false" \
     "$(cat "$TGT/.claude/skills/repo/install-metadata.json")" '"dev": false'
 
+COPIED_SKILL="$TGT/.claude/skills/repo/SKILL.md"
+COPIED_HOOK="$TGT/.claude/skills/repo/hooks/guard-destructive.sh"
+assert_eq "the rendered skill honors umask 027" "640" \
+    "$(stat -c '%a' "$COPIED_SKILL" 2>/dev/null || stat -f '%Lp' "$COPIED_SKILL")"
+assert_eq "the rendered guard honors umask 027 and is executable" "750" \
+    "$(stat -c '%a' "$COPIED_HOOK" 2>/dev/null || stat -f '%Lp' "$COPIED_HOOK")"
+
 if [[ -x "$TGT/.claude/skills/repo/hooks/guard-destructive.sh" ]]; then
     ok "the installed guard is executable"
 else
@@ -247,7 +254,52 @@ assert_not_contains "nothing is reported as a replaced link the second time" "$I
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "-- a destination link to a missing file is replaced, not written through --"
+echo "-- a failed copy install preserves the original dev skill and cleans up --"
+BROKEN="$SCRATCH/src-broken"
+FAILED_TARGET="$SCRATCH/failed switch"
+new_source "$BROKEN"
+new_target "$FAILED_TARGET"
+run_install "$SRC" "$FAILED_TARGET" --dev
+assert_eq "control: a dev install from the working source exits 0" "0" "$INSTALL_RC"
+DEV_SKILL="$FAILED_TARGET/.claude/skills/repo/SKILL.md"
+DEV_SKILL_DIR_BEFORE="$(tree_fingerprint "${DEV_SKILL%/*}")"
+
+BROKEN_SKILL="$BROKEN/skills/repo/SKILL.md"
+mv "$BROKEN_SKILL" "$BROKEN_SKILL.saved"
+run_install "$BROKEN" "$FAILED_TARGET"
+assert_eq "a copy install with a missing skill source exits 1" "1" "$INSTALL_RC"
+assert_eq "a render failure leaves the skill symlink and no staging file" \
+    "$DEV_SKILL_DIR_BEFORE" "$(tree_fingerprint "${DEV_SKILL%/*}")"
+if cmp -s "$DEV_SKILL" "$SRC/skills/repo/SKILL.md"; then
+    ok "the original skill is still readable after a render failure"
+else
+    no "the original skill is still readable after a render failure"
+fi
+
+mv "$BROKEN_SKILL.saved" "$BROKEN_SKILL"
+run_install "$SRC" "$FAILED_TARGET" --dev
+assert_eq "control: the dev skill is in place before the validation test" \
+    "$SRC/skills/repo/SKILL.md" "$(readlink "$DEV_SKILL")"
+DEV_SKILL_DIR_BEFORE="$(tree_fingerprint "${DEV_SKILL%/*}")"
+# REPO_NAME is substituted after REPO_OWNER, leaving the injected token for
+# validation to catch in the staged copy.
+git -C "$FAILED_TARGET" remote add origin 'https://example.test/owner/{{REPO_OWNER}}.git'
+printf '\n{{REPO_NAME}}\n' >>"$BROKEN_SKILL"
+run_install "$BROKEN" "$FAILED_TARGET"
+assert_eq "a copy install with a leaked placeholder exits 1" "1" "$INSTALL_RC"
+assert_contains "the installer reports a placeholder in the skill" \
+    "$INSTALL_OUT" "Unsubstituted template placeholder(s) in .claude/skills/repo/SKILL.md"
+assert_eq "a validation failure leaves the skill symlink and no staging file" \
+    "$DEV_SKILL_DIR_BEFORE" "$(tree_fingerprint "${DEV_SKILL%/*}")"
+if cmp -s "$DEV_SKILL" "$SRC/skills/repo/SKILL.md"; then
+    ok "the original skill is still readable after a validation failure"
+else
+    no "the original skill is still readable after a validation failure"
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- destination links to missing files and directories are replaced --"
 # The link's target does not exist, but its directory does: a redirect onto the
 # link would CREATE the file there, outside the consumer.
 # Its own source copy, so this case stands or falls without the ones above.
@@ -259,14 +311,21 @@ mkdir -p "$OUTSIDE"
 new_target "$DANGLE"
 mkdir -p "$DANGLE/.claude/commands/repo"
 ln -s "$OUTSIDE/help.md" "$DANGLE/.claude/commands/repo/help.md"
+ln -s "$OUTSIDE" "$DANGLE/.claude/commands/repo/scrub.md"
 run_install "$SRC2" "$DANGLE"
-assert_eq "the copy install over a dangling link exits 0" "0" "$INSTALL_RC"
+assert_eq "the copy install over a dangling link and a directory link exits 0" "0" "$INSTALL_RC"
 assert_eq "nothing was written at the link's target" "" "$(ls -A "$OUTSIDE")"
 DANGLE_DST="$DANGLE/.claude/commands/repo/help.md"
 if [[ -f "$DANGLE_DST" && ! -L "$DANGLE_DST" && -s "$DANGLE_DST" ]]; then
     ok "the dangling link is now a regular, non-empty file"
 else
     no "the dangling link is now a regular, non-empty file"
+fi
+DIR_LINK_DST="$DANGLE/.claude/commands/repo/scrub.md"
+if [[ -f "$DIR_LINK_DST" && ! -L "$DIR_LINK_DST" && -s "$DIR_LINK_DST" ]]; then
+    ok "the directory link is now a regular, non-empty file"
+else
+    no "the directory link is now a regular, non-empty file"
 fi
 
 # ---------------------------------------------------------------------------

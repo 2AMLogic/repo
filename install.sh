@@ -1645,7 +1645,23 @@ done <<<"$_retired_output"
 # on which writer ran is the bug this list exists to fix (repo#511).
 INSTALL_FILE_SKIPPED=false
 INSTALL_FILE_LINK_NOTED=false
-install_file() {  # <source-abs> <dest-abs> <label>
+# Keep the old link usable until its replacement has been fully prepared.
+replace_payload_link() (  # <source-abs> <dest-abs> <label> [mode]
+  local staged
+  staged="$(mktemp "${2%/*}/.repo-payload.XXXXXX")" || error "could not stage a rendered copy of $3"
+  trap 'rm -f -- "$staged"' EXIT
+  render <"$1" >"$staged" || error "could not render $3"
+  assert_no_placeholders "$staged" "$3"
+  # With no 'who' in the symbolic mode, chmod honors the install umask.
+  chmod "${4:-=rw}" "$staged" || error "could not set permissions on the rendered copy of $3"
+  # Replace the destination itself even when its link points to a directory.
+  case "$OSTYPE" in
+    darwin*|*bsd*) /bin/mv -fh -- "$staged" "$2" ;;
+    *) mv -fT -- "$staged" "$2" ;;
+  esac || error "could not replace the symlink $3 with a rendered copy"
+)
+
+install_file() {  # <source-abs> <dest-abs> <label> [mode for a staged replacement]
   local rel="${2#"$TARGET"/}" _d
   INSTALL_FILE_SKIPPED=false
   # Copy mode must never write THROUGH a link: a symlinked parent between the
@@ -1669,23 +1685,14 @@ install_file() {  # <source-abs> <dest-abs> <label>
   fi
   if [[ "$DEV" == true ]]; then
     ln -sf "$1" "$2"
-  else
-    # Copy mode must not write through a destination that is ITSELF a link
-    # either (repo#1436). A --dev install leaves every payload file a symlink
-    # to its source, and `>"$2"` follows a link: it truncates the SOURCE file
-    # before render reads it, emptying the source clone and, through the same
-    # links, the guard of every other consumer dev-linked to it. Take the link
-    # out first — rm removes the link, never what it points at — so the
-    # redirect creates a regular file inside the target and the source is only
-    # read. This is the dev → copy switch, the mirror of `ln -sf` above
-    # replacing a copied file with a link.
-    if [[ -L "$2" ]]; then
-      if [[ "$INSTALL_FILE_LINK_NOTED" != true ]]; then
-        INSTALL_FILE_LINK_NOTED=true
-        info "Replacing symlinked payload files (a --dev install?) with rendered copies — what they point at is only read"
-      fi
-      rm -f -- "$2" || error "could not replace the symlink $rel with a rendered copy"
+  elif [[ -L "$2" ]]; then
+    # Redirecting to a dev symlink would truncate its source (repo#1436).
+    if [[ "$INSTALL_FILE_LINK_NOTED" != true ]]; then
+      INSTALL_FILE_LINK_NOTED=true
+      info "Replacing symlinked payload files (a --dev install?) with rendered copies — what they point at is only read"
     fi
+    replace_payload_link "$@"
+  else
     render <"$1" >"$2"
     assert_no_placeholders "$2" "$3"
   fi
@@ -2067,7 +2074,7 @@ fi
 mkdir -p "$TARGET/.claude/skills/repo/hooks"
 if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
   install_file "$SOURCE_ROOT/hooks/repo/guard-destructive.sh" \
-    "$TARGET/.claude/skills/repo/hooks/guard-destructive.sh" "hooks/repo/guard-destructive.sh"
+    "$TARGET/.claude/skills/repo/hooks/guard-destructive.sh" "hooks/repo/guard-destructive.sh" =rwx
   chmod +x "$TARGET/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null || true
   success_installed ".claude/skills/repo/hooks/guard-destructive.sh"
   merge_settings_hook
@@ -2106,7 +2113,7 @@ fi
 # so there is nothing to gate behind a confirm and behaviour is identical with
 # and without --yes.
 install_file "$SOURCE_ROOT/hooks/repo/session-start-handoff.sh" \
-  "$TARGET/.claude/skills/repo/hooks/session-start-handoff.sh" "hooks/repo/session-start-handoff.sh"
+  "$TARGET/.claude/skills/repo/hooks/session-start-handoff.sh" "hooks/repo/session-start-handoff.sh" =rwx
 chmod +x "$TARGET/.claude/skills/repo/hooks/session-start-handoff.sh" 2>/dev/null || true
 success_installed ".claude/skills/repo/hooks/session-start-handoff.sh"
 merge_settings_sessionstart_hook
@@ -2118,13 +2125,13 @@ mkdir -p "$TARGET/.claude/skills/repo/scripts"
 # commands/repo/scrub.md all document it as installed to
 # .claude/skills/repo/scripts/, so it must actually ship there (repo#298).
 install_file "$SOURCE_ROOT/scripts/repo/repo-scrub-forks.sh" \
-  "$TARGET/.claude/skills/repo/scripts/repo-scrub-forks.sh" "scripts/repo/repo-scrub-forks.sh"
+  "$TARGET/.claude/skills/repo/scripts/repo-scrub-forks.sh" "scripts/repo/repo-scrub-forks.sh" =rwx
 chmod +x "$TARGET/.claude/skills/repo/scripts/repo-scrub-forks.sh" 2>/dev/null || true
 success_installed ".claude/skills/repo/scripts/repo-scrub-forks.sh"
 
 # Organization-policy deployment runs from a client without a source checkout.
 install_file "$SOURCE_ROOT/scripts/repo/repo-org-policy.py" \
-  "$TARGET/.claude/skills/repo/scripts/repo-org-policy.py" "scripts/repo/repo-org-policy.py"
+  "$TARGET/.claude/skills/repo/scripts/repo-org-policy.py" "scripts/repo/repo-org-policy.py" =rwx
 chmod +x "$TARGET/.claude/skills/repo/scripts/repo-org-policy.py" 2>/dev/null || true
 success_installed ".claude/skills/repo/scripts/repo-org-policy.py"
 
@@ -2132,7 +2139,7 @@ success_installed ".claude/skills/repo/scripts/repo-org-policy.py"
 # lookup, run-history evidence). Same colocation + chmod rationale as the
 # helpers above: the command file invokes it from .claude/skills/repo/scripts/.
 install_file "$SOURCE_ROOT/scripts/repo/repo-optimize-ci.py" \
-  "$TARGET/.claude/skills/repo/scripts/repo-optimize-ci.py" "scripts/repo/repo-optimize-ci.py"
+  "$TARGET/.claude/skills/repo/scripts/repo-optimize-ci.py" "scripts/repo/repo-optimize-ci.py" =rwx
 chmod +x "$TARGET/.claude/skills/repo/scripts/repo-optimize-ci.py" 2>/dev/null || true
 success_installed ".claude/skills/repo/scripts/repo-optimize-ci.py"
 
@@ -2143,7 +2150,7 @@ success_installed ".claude/skills/repo/scripts/repo-optimize-ci.py"
 # invocation driven from outside. Installing it is what makes the consumer
 # self-sufficient, so it ships on every install, dev mode included.
 install_file "$SOURCE_ROOT/scripts/repo/resync-installed.sh" \
-  "$TARGET/.claude/skills/repo/scripts/resync-installed.sh" "scripts/repo/resync-installed.sh"
+  "$TARGET/.claude/skills/repo/scripts/resync-installed.sh" "scripts/repo/resync-installed.sh" =rwx
 chmod +x "$TARGET/.claude/skills/repo/scripts/resync-installed.sh" 2>/dev/null || true
 success_installed ".claude/skills/repo/scripts/resync-installed.sh"
 
