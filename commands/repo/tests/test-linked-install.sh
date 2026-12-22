@@ -720,6 +720,24 @@ mv "$ROOT/repo/canary.off" "$ROOT/repo/canary"
 assert_eq "the linked receipt stays byte-identical across the checks" "0" \
     "$(cmp -s "$UPDATE_RECEIPT" "$SCRATCH/original-receipt.json"; echo $?)"
 assert_eq "a copy install falls through to ordinary receipt discovery" "" "$(linked_report "$CP_LOG")"
+# The same recipe under a link root whose name carries a pipe (repo#1445): the
+# lookup stays literal, and the unavailable row escapes the path it shows so
+# the report keeps its four columns.
+PIPE_ROOT="$SCRATCH/host|canary"; new_root "$PIPE_ROOT"
+host_install "$PIPE_ROOT" --channel canary
+PIPE_CONSUMER="$SCRATCH/consumer-pipe-root"; new_target "$PIPE_CONSUMER"
+link_install "$PIPE_CONSUMER" --link=canary --root "$PIPE_ROOT" -y
+assert_eq "the linked receipt records the pipe-named link root literally" "$PIPE_ROOT" \
+    "$(jq -r .link_root "$PIPE_CONSUMER/.repo/install-metadata.json")"
+assert_eq "the active version is read through a link root whose name carries a pipe" \
+    "| repo-skills | $VER | — | $status_cell |" "$(linked_report "$PIPE_CONSUMER")"
+mv "$PIPE_ROOT/repo/canary/VERSION" "$SCRATCH/pipe-VERSION.off"
+assert_eq "a missing channel VERSION under a pipe-named root prints one row with the path escaped" \
+    "| repo-skills | unavailable ($SCRATCH/host\\|canary/repo/canary/VERSION) | — | $status_cell |" \
+    "$(linked_report "$PIPE_CONSUMER")"
+assert_eq "the installed command stays readable with only the channel VERSION missing" "0" \
+    "$([[ -r "$PIPE_CONSUMER/.claude/commands/repo/update-tools.md" ]] && echo 0 || echo 1)"
+mv "$SCRATCH/pipe-VERSION.off" "$PIPE_ROOT/repo/canary/VERSION"
 
 # ---------------------------------------------------------------------------
 echo ""
