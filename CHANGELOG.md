@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.46 (2026-12-22)
+
+- `/repo:optimize-ci` counts jobs across every page of a sampled Actions run (#1444). The workflow and default-branch reports share the result and exclude runs with incomplete job lists from measured costs. When no complete sample remains, they use the existing wall-time fallback.
+
 ## 0.29.45 (2026-12-22)
 
 - The `/repo:scrub --forks` sweep exits `2` when a required content lookup fails. Its text and JSON reports identify each affected fork and path and retain confirmed findings from the same sweep (#1430).
