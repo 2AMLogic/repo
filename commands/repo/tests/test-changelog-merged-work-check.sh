@@ -13,6 +13,12 @@
 # what this suite implements. `pnpm test` delegates to this file via
 # hooks/repo/tests/run.sh.
 #
+# The block is pasted into whatever shell runs the release, so the cases at
+# the end run it under bash and under `zsh -f` (repo#1502). Bash word-splits
+# an unquoted scalar and zsh does not: `for sha in $commits` handed zsh one
+# argument holding every SHA, Git rejected it, the unchecked read looked like
+# a filtered-out commit, and the check reported every PR covered.
+#
 # WHY THIS FILE EXISTS (repo#229): Phase 1.5's CHANGELOG completeness gate
 # checks one direction only — for each of the last ~5 SHIPPED tags, does
 # CHANGELOG.md have a matching version header? It does not check the reverse:
@@ -64,10 +70,16 @@ extract_phase_block() {
 
 extract_phase_block 3 > "$SCRATCH/gather.sh"
 extract_phase_block 5 > "$SCRATCH/coverage.sh"
-check_merged_work_coverage() (
+run_coverage_block() {   # <shell>
+    case "$1" in
+        bash) bash "$SCRATCH/coverage.sh" ;;
+        zsh)  "$ZSH_BIN" -f "$SCRATCH/coverage.sh" ;;
+    esac
+}
+check_merged_work_coverage() (   # <repo> [shell, default bash]
     cd "$1" || exit 1
     bash "$SCRATCH/gather.sh" > "$SCRATCH/gathered" || exit 1
-    bash "$SCRATCH/coverage.sh"
+    run_coverage_block "${2:-bash}"
 )
 COVERED="ok: every in-scope merged PR is referenced in this release's CHANGELOG entry"
 
@@ -95,6 +107,17 @@ commit_all() {   # <message>
 echo "release.md merged-work coverage check test suite"
 echo "=================================================="
 echo ""
+
+# The coverage block runs in bash and, when installed, `zsh -f` — the same
+# discovery and skip as test-release-cargo-workspace.sh. Cases 1-8 stay
+# bash-only; every case from 9 on runs once per shell.
+ZSH_BIN=""
+SHELLS=(bash)
+if ZSH_BIN="$(command -v zsh)"; then
+    SHELLS+=(zsh)
+else
+    skip "zsh: every two-shell case below" "zsh is not installed"
+fi
 
 # ---------------------------------------------------------------------------
 echo "-- case 1: a merged fix: PR absent from the draft is flagged --"
@@ -305,6 +328,163 @@ assert_not_contains "an unreadable range does not report clean coverage" "$OUT" 
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- cases 9-12: the lifted block under bash and zsh -f (repo#1502) --"
+# ---------------------------------------------------------------------------
+# Bash word-splits an unquoted scalar and zsh does not. Iterating
+# `for sha in $commits` handed zsh one argument holding both SHAs, and
+# `for n in $nums` one pattern holding both numbers, which grep read as the
+# bare prefix `#12`: either fixture printed the all-covered line over an
+# unlogged PR. The block now reads both lists line by line and checks every
+# Git read, so a read it could not make is reported instead of reading as a
+# commit outside the filter.
+
+SHIM_BIN="$SCRATCH/shim-bin"
+STDERR_FILE="$SCRATCH/stderr"
+RANGE_WARNING="warning: changelog coverage could not be checked because Git could not read the release range"
+COMMIT_WARNING="warning: changelog coverage could not read commit"
+COMPLETE_WARNING="warning: changelog coverage could not be completed because Git could not read every commit in the release range"
+
+# tagged_repo <name> <draft bullet>: a base commit tagged v0.1.0 and an
+# uncommitted draft 0.2.0 entry holding <draft bullet>, the shape of the two
+# reported fixtures.
+tagged_repo() {   # <name> <draft bullet>
+    build_repo "$1"
+    cat > "$REPO/CHANGELOG.md" <<'EOF'
+# Changelog
+
+## 0.1.0 (2026-08-01)
+
+Initial cut.
+EOF
+    commit_all "M0: base"
+    git -C "$REPO" tag v0.1.0
+    printf '\n## 0.2.0 (2026-08-10)\n\n- %s\n' "$2" >> "$REPO/CHANGELOG.md"
+}
+
+# expect_both <label> <repo> <expected stdout>: the gather block in bash, then
+# the coverage block once per shell; exit 0 and exactly <expected stdout>.
+expect_both() {   # <label> <repo> <expected stdout>
+    local shell out rc
+    for shell in "${SHELLS[@]}"; do
+        out="$(check_merged_work_coverage "$2" "$shell")"; rc=$?
+        assert_eq "$shell: $1 (exit status)" "0" "$rc"
+        assert_eq "$shell: $1" "$3" "$out"
+    done
+}
+
+# write_git_shim <glob over "git $*">: a `git` first on PATH that fails the
+# one invocation whose joined arguments match and delegates the rest.
+write_git_shim() {   # <glob over "git $*">
+    local real_git
+    real_git="$(command -v git)"
+    mkdir -p "$SHIM_BIN"
+    cat > "$SHIM_BIN/git" <<SHIM
+#!/usr/bin/env bash
+refused='$1'
+case "git \$*" in
+    \$refused) echo "fixture git shim: refusing git \$*" >&2; exit 128 ;;
+esac
+exec "$real_git" "\$@"
+SHIM
+    chmod +x "$SHIM_BIN/git"
+}
+
+run_shimmed() (   # <repo> <shell> [<refused git call>]
+    cd "$1" || exit 1
+    write_git_shim "${3:-git shim-never-matches *}"
+    PATH="$SHIM_BIN:$PATH" run_coverage_block "$2"
+)
+
+# expect_advisory_failure <label> <repo> <refused git call> <expected warning>
+# [<expected stdout>]: the coverage block alone with the shim on PATH, once
+# per shell. A read Git refuses must stay advisory — exit 0, the warning on
+# stderr, no all-covered line — whether or not another commit is flagged.
+expect_advisory_failure() {   # <label> <repo> <refused git call> <expected warning> [<expected stdout>]
+    local shell out rc
+    for shell in "${SHELLS[@]}"; do
+        out="$(run_shimmed "$2" "$shell" "$3" 2>"$STDERR_FILE")"; rc=$?
+        assert_eq "$shell: $1 (exit status)" "0" "$rc"
+        assert_contains "$shell: $1 (warning)" "$(cat "$STDERR_FILE")" "$4"
+        assert_eq "$shell: $1 (findings, no all-covered line)" "${5:-}" "$out"
+    done
+}
+
+echo ""
+echo "-- case 9: two unreferenced commits yield two findings in either shell --"
+tagged_repo "case9" "Some unrelated entry (#200)."
+git -C "$REPO" commit --allow-empty -qm "fix: first pending change (#12)"
+git -C "$REPO" commit --allow-empty -qm "fix: second pending change (#13)"
+TWO_FINDINGS="  UNLOGGED: fix: second pending change (#13)
+  UNLOGGED: fix: first pending change (#12)"
+expect_both "two unreferenced commits are both flagged, newest first" "$REPO" "$TWO_FINDINGS"
+
+# The failure cases below inject Git errors through a shim, so a shim that
+# refuses nothing must leave this answer untouched.
+for shell in "${SHELLS[@]}"; do
+    assert_eq "$shell: a delegating git shim changes nothing" "$TWO_FINDINGS" "$(run_shimmed "$REPO" "$shell")"
+done
+
+echo ""
+echo "-- case 10: a commit citing #12 and #13 is flagged when only #120 is logged --"
+tagged_repo "case10" "Some unrelated entry (#120)."
+git -C "$REPO" commit --allow-empty -qm "fix: another change (#12) (#13)"
+expect_both "a #120 entry covers neither #12 nor #13" "$REPO" "  UNLOGGED: fix: another change (#12) (#13)"
+
+echo ""
+echo "-- case 11: positive controls read the same in either shell --"
+tagged_repo "case11-logged-12" "Some unrelated entry (#12)."
+git -C "$REPO" commit --allow-empty -qm "fix: another change (#12) (#13)"
+expect_both "an exact #12 entry covers a commit citing #12 and #13" "$REPO" "$COVERED"
+
+tagged_repo "case11-logged-13" "Some unrelated entry (#13)."
+git -C "$REPO" commit --allow-empty -qm "fix: another change (#12) (#13)"
+expect_both "an exact #13 entry covers a commit citing #12 and #13" "$REPO" "$COVERED"
+
+tagged_repo "case11-body" "Closes the tracked gap (#188)."
+git -C "$REPO" commit --allow-empty -qm "$(printf 'fix: port write confinement (#192)\n\nCloses #188')"
+expect_both "a body-cited number that is logged covers the commit" "$REPO" "$COVERED"
+
+tagged_repo "case11-filtered" "Some unrelated entry (#200)."
+git -C "$REPO" commit --allow-empty -qm "fix: local cleanup with no tracked PR reference"
+git -C "$REPO" commit --allow-empty -qm "docs: update WORK_LOG (#172)"
+git -C "$REPO" commit --allow-empty -qm "chore: bump a dependency (#173)"
+git -C "$REPO" commit --allow-empty -qm "test: add coverage for the parser (#175)"
+git -C "$REPO" commit --allow-empty -qm "build(deps): bump ubuntu from 24.04 to 26.04 (#176)"
+expect_both "a numberless fix: and filtered subjects produce no finding" "$REPO" "$COVERED"
+
+build_repo "case11-history"
+printf '# Changelog\n' > "$REPO/CHANGELOG.md"
+commit_all "feat: initial import (#101)"
+printf 'hello\n' > "$REPO/greeting.txt"
+commit_all "docs: add example"
+expect_both "a first release flags its root PR" "$REPO" "  UNLOGGED: feat: initial import (#101)"
+git -C "$REPO" tag v1.0.0
+expect_both "a tag at HEAD leaves an empty range, which is covered" "$REPO" "$COVERED"
+
+echo ""
+echo "-- case 12: a read Git refuses is advisory and withholds the all-covered line --"
+# An unborn HEAD fails the range read before any commit is examined.
+build_repo "unborn"
+expect_advisory_failure "an unreadable range" "$REPO" "" "$RANGE_WARNING"
+expect_advisory_failure "an unreadable tag" "$SCRATCH/case10" "git for-each-ref *" "$RANGE_WARNING"
+
+# A subject or body Git will not hand over: the commit it belongs to is
+# neither flagged nor reported as covered.
+case10_sha="$(git -C "$SCRATCH/case10" rev-parse HEAD)"
+UNREAD_COMMIT_WARNINGS="$COMMIT_WARNING $case10_sha
+$COMPLETE_WARNING"
+expect_advisory_failure "an unreadable subject" "$SCRATCH/case10" "git log -1 --format=%s *" "$UNREAD_COMMIT_WARNINGS"
+expect_advisory_failure "an unreadable body" "$SCRATCH/case10" "git log -1 --format=%B *" "$UNREAD_COMMIT_WARNINGS"
+
+# A refused read beside a real finding: the finding is still reported, and
+# the all-covered line still stays back.
+case9_head="$(git -C "$SCRATCH/case9" rev-parse HEAD)"
+expect_advisory_failure "an unreadable commit beside a finding" "$SCRATCH/case9" \
+    "git log -1 --format=%s $case9_head" "$COMMIT_WARNING $case9_head
+$COMPLETE_WARNING" "  UNLOGGED: fix: first pending change (#12)"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "-- doc drift: release.md still specifies what this suite implements --"
 # ---------------------------------------------------------------------------
 MD="$(cat "$RELEASE_MD")"
@@ -323,6 +503,16 @@ assert_contains "release.md's finding line is tagged UNLOGGED" \
     "$MD" 'echo "  UNLOGGED: $subject"'
 assert_contains "release.md skips commits with no #N to cross-reference" \
     "$MD" '[ -n "$nums" ] || continue   # no #N anywhere'
+assert_contains "release.md reads the commit list one SHA per line" \
+    "$MD" 'while IFS= read -r sha'
+assert_contains "release.md feeds the commit loop with a quoted here-string" \
+    "$MD" 'done <<< "$commits"'
+assert_contains "release.md reads the issue numbers one number per line" \
+    "$MD" 'while IFS= read -r n'
+assert_contains "release.md feeds the number loop with a quoted here-string" \
+    "$MD" 'done <<< "$nums"'
+assert_contains "release.md reports a commit Git would not read" \
+    "$MD" 'changelog coverage could not read commit $sha'
 assert_contains "release.md names the motivating #182 EC2-key-pair regression" \
     "$MD" "#182"
 assert_contains "release.md names the motivating #171 fleet-teardown regression" \
