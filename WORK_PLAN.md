@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T14:54:45Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T16:53:12Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -22,7 +22,9 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#1474**: fix(resync): report and repair a copied hook that lost its execute bit *(held: champion merge-risk hold)*
 - **#1476**: fix(resync): keep a stale Codex skill dir that holds consumer files *(held: champion merge-risk hold)*
 - **#1480**: fix: read the branch, not a same-named tag, in the prune loss check *(held: champion merge-risk hold)*
+- **#1510**: fix(guard): resolve the rm command word behind compound keywords *(held: champion merge-risk hold)*
 - **#1514**: fix: match the copy installer pointer preview to apply *(held: champion merge-risk hold)*
+- **#1522**: fix(install): list only enabled symlinks in linked CLAUDE.md *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -74,13 +76,13 @@ Issues currently being built (`loom:building`).
 - **#1470**: Use the branch ref when local prune checks encounter a same-named tag
 - **#1507**: rm-scope guard does not see an rm inside a case body or behind a compound keyword
 - **#1512**: Copy installer preview says CLAUDE.md is skipped when commands are tracked and skills are ignored
+- **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
-- **#1508**: fix: name /repo:sudo's drop-in so sudo reads it and verify the grant
 
 ## Approved (Awaiting Merge)
 
@@ -100,8 +102,10 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#1474**: fix(resync): report and repair a copied hook that lost its execute bit — closes #1460 *(held: champion merge-risk hold)*
 - **#1476**: fix(resync): keep a stale Codex skill dir that holds consumer files — closes #1458 *(held: champion merge-risk hold)*
 - **#1480**: fix: read the branch, not a same-named tag, in the prune loss check — closes #1470 *(held: champion merge-risk hold)*
+- **#1510**: fix(guard): resolve the rm command word behind compound keywords — closes #1507 *(held: champion merge-risk hold)*
 - **#1514**: fix: match the copy installer pointer preview to apply — closes #1512 *(held: champion merge-risk hold)*
 - **#1518**: docs(guard): record the line-continuation limit of the primary-checkout resolver — closes #1415
+- **#1522**: fix(install): list only enabled symlinks in linked CLAUDE.md — closes #1521 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -162,10 +166,10 @@ Issues carrying `loom:curated`.
 - **#1470**: Use the branch ref when local prune checks encounter a same-named tag *(curated)*
 - **#1507**: rm-scope guard does not see an rm inside a case body or behind a compound keyword *(curated)*
 - **#1512**: Copy installer preview says CLAUDE.md is skipped when commands are tracked and skills are ignored *(curated)*
+- **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#1423**: Remove the docker entry from .github/dependabot.yml: no Dockerfile since #766, the weekly job fails every Monday *(hermit)* *(held)*
 - **#1427**: Remove the per-PR VERSION bump and CHANGELOG cut: 101 of 165 bump commits since 2026-11-09 re-bumped a version another PR took first *(hermit)* *(held)*
 - **#1432**: Remove the pnpm and Node setup from the Linux CI job: pnpm is never called and the hand-pinned Node is two security releases behind *(hermit)* *(held)*
 - **#1471**: Remove the 19 uncalled helpers from the guard test harness: the scope suites they were ported for were closed as superseded *(hermit)* *(held)*
@@ -178,15 +182,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 15 |
+| Operator merge-risk holds | 17 |
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 20 |
-| Held, no other bucket | 27 |
-| PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 16 |
-| Curated | 55 |
-| Architect / Hermit proposals | 4 |
+| In Progress (`loom:building`) | 21 |
+| Held, no other bucket | 28 |
+| PRs awaiting review | 1 |
+| Approved PRs awaiting merge | 18 |
+| Curated | 56 |
+| Architect / Hermit proposals | 3 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
