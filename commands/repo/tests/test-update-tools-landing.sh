@@ -30,7 +30,10 @@
 # VERBATIM out of the published Markdown (each found by a literal line it
 # carries) and run here in the recipe's own order against disposable repos —
 # a hand transcription would keep passing while the published recipe drifted
-# back (repo#858).
+# back (repo#858). Since repo#1248 the step 4–5 blocks are published in
+# skills/repo/references/update-tools-{update,landing}.md, which the command
+# points at from the step that needs them, so the lifts read the command with
+# its guides spliced back in (lib/followups-surface.sh).
 
 set -uo pipefail
 
@@ -62,6 +65,12 @@ fi
 
 SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
+
+# shellcheck source=lib/followups-surface.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/followups-surface.sh"
+UPDATE_SURFACE="$SCRATCH/update-tools-surface.md"
+build_doc_surface "$UPDATE_MD" "$REPO_ROOT/skills/repo/references" "$UPDATE_SURFACE"
+UPDATE_MD="$UPDATE_SURFACE"
 
 TOOL="demo"
 NEW="2.0.0"

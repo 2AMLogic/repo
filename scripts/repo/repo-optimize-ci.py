@@ -1272,7 +1272,8 @@ def _default_branch_findings(wf, default_branch, has_pr):
             "  group: ${{ github.workflow }}-${{ github.ref }}\n"
             "  cancel-in-progress: false\n"
             "A deploy should also resolve the newest verified commit when it starts and refuse "
-            "a rollback (see the deploy guidance in optimize-ci.md).",
+            "a rollback (see the deploy guidance under \"Heavy default-branch suites\" in "
+            "skills/repo/references/optimize-ci-fixes.md, linked from optimize-ci.md step 3).",
             measure="default-branch-overlap"))
     for jid, conc in _concurrency_blocks(wf):
         scope = f"job `{jid}` " if jid else ""
