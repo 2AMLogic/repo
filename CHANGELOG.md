@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.61 (2026-12-22)
+
+- `install.sh --link --no-codex` lists only the two Claude symlinks in the consumer’s `CLAUDE.md`. Re-running `--link` with Codex enabled adds the Codex symlink back to the list (#1521).
+
 ## 0.29.60 (2026-12-22)
 
 - **`/repo:release` includes the approved changelog in cargo-release, bumpversion and bump2version release tags (#1449).** Phase 5 checks for unrelated edits before bumping and verifies the approved changelog before committing and compares all committed release paths with their staged contents before tagging. It verifies the new versions and tags one commit containing the approved changelog and the version files, including on a first release. The Cargo arm checks the release branch and the selected workspace packages and stops before the bump if a package requires a pre-release hook or replacements or disables tagging. All three arms stop before bumping when the project configures release signing or incompatible tag naming through its tool, or when the exact release tag already exists locally. The bumpversion and bump2version arms also stop when the project sets `commit_args`, such as `--signoff`: Phase 5 makes the release commit itself and cannot honor those options. Phase 6 retains control of the push.
