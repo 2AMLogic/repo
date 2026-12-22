@@ -1800,7 +1800,17 @@ echo -e "${YELLOW}--- rm-scope: the rm command word behind compound keywords and
 # command, which is why the leak showed here.) Every deny below carries the
 # bare form's verdict and tag.
 
-# ---- The compound shapes from the issue. ----
+# ---- The compound shapes from the issue. The first four are controls: the
+# ---- bare form, the two list operators, and the multi-line `if` whose rm
+# ---- sits on its own line. All four already denied; they must keep doing so. ----
+assert_deny_tag "rm-scope #1507: bare sudo rm -f \"\$X\" denied (control)" \
+    'sudo rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: after && sudo rm -f \"\$X\" denied (control)" \
+    'true && sudo rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: after || sudo rm -f \"\$X\" denied (control)" \
+    'true || sudo rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: multi-line if with the rm on its own line still denied (control)" \
+    $'if true; then\n    sudo rm -f "$X"\nfi' "$REPO_ROOT" rm-scope-unresolved-var
 assert_deny_tag "rm-scope #1507: if/then body sudo rm -f \"\$X\" denied" \
     'if true; then sudo rm -f "$X"; fi' "$REPO_ROOT" rm-scope-unresolved-var
 assert_deny_tag "rm-scope #1507: if head with negation sudo rm -f \"\$X\" denied" \
