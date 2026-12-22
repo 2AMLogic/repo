@@ -299,7 +299,8 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
 
     ```bash
     head_commit=$(git rev-parse HEAD) || exit 1
-    tag_commit=$(git rev-parse -q --verify "refs/tags/v$NEW^{commit}") || { echo "ERROR: release tag v$NEW does not exist" >&2; exit 1; }
+    tag_oid=$(git show-ref --verify --hash "refs/tags/v$NEW" 2>/dev/null) || { echo "ERROR: release tag v$NEW does not exist" >&2; exit 1; }
+    tag_commit=$(git rev-parse -q --verify "$tag_oid^{commit}") || { echo "ERROR: release tag v$NEW does not point to a commit" >&2; exit 1; }
     [ "$tag_commit" = "$head_commit" ] || { echo "ERROR: release tag v$NEW points at $(git rev-parse --short "$tag_commit"), not HEAD $(git rev-parse --short "$head_commit")" >&2; exit 1; }
     if [ -f CHANGELOG.md ] && grep -Eq '^##[[:space:]]+Unreleased([[:space:]]|$)' CHANGELOG.md; then
       echo "ERROR: a ## Unreleased heading survived in CHANGELOG.md" >&2; exit 1
@@ -307,7 +308,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
     echo "ok: v$NEW tags HEAD"
     ```
 
-    A failed lookup or a mismatch stops the release before Phase 6 pushes: the tag was never created, or a bump tool left it on an earlier commit. Resolve that and re-run the block.
+    If the exact tag is missing or its target does not resolve to the commit at HEAD, correct the tag and re-run the block before pushing in Phase 6.
 
 ## Phase 6 — Push & release
 

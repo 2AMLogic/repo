@@ -260,6 +260,17 @@ assert_eq "a missing release tag stops the release although other tags exist" "1
 assert_contains "the error names the missing tag" "$OUT" "ERROR: release tag v1.2.0 does not exist"
 assert_not_contains "a missing tag reports no success" "$OUT" "ok: v1.2.0 tags HEAD"
 
+git -C "$REPO" tag -a refs/tags/v1.2.0 -m "misnamed tag" || exit 1
+OUT="$( { run_verify "$REPO" 1.2.0; } 2>&1 )"; RC=$?
+assert_eq "a tag named refs/tags/v1.2.0 cannot stand in for v1.2.0" "1" "$RC"
+assert_contains "the exact release tag is reported missing" "$OUT" "ERROR: release tag v1.2.0 does not exist"
+
+git -C "$REPO" tag v1.2.0 'HEAD^{tree}' || exit 1
+OUT="$( { run_verify "$REPO" 1.2.0; } 2>&1 )"; RC=$?
+assert_eq "a release tag pointing at a tree stops the release" "1" "$RC"
+assert_contains "the error identifies the tag with no target commit" "$OUT" "ERROR: release tag v1.2.0 does not point to a commit"
+git -C "$REPO" tag -d v1.2.0 >/dev/null
+
 git -C "$REPO" tag -a v1.2.0 -m "v1.2.0"
 printf '\n## Unreleased\n\n- Pending work (#51).\n' >> "$REPO/CHANGELOG.md"
 OUT="$( { run_verify "$REPO" 1.2.0; } 2>&1 )"; RC=$?
@@ -277,8 +288,8 @@ assert_contains "release.md selects the header check's tags among those merged i
     "$MD" "--merged HEAD refs/tags"
 assert_contains "release.md says when no tag is reachable from HEAD" \
     "$MD" "(no tags reachable from HEAD — skipping gate)"
-assert_contains "release.md looks the release tag up by name" \
-    "$MD" 'git rev-parse -q --verify "refs/tags/v$NEW^{commit}"'
+assert_contains "release.md looks up the exact tag ref" \
+    "$MD" 'git show-ref --verify --hash "refs/tags/v$NEW"'
 assert_contains "release.md requires the release tag to point at HEAD" \
     "$MD" '[ "$tag_commit" = "$head_commit" ]'
 
