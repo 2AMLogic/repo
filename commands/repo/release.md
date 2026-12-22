@@ -198,17 +198,28 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    FILTER='^(feat|fix|security)(\(|:)'
    if last=$(git for-each-ref --sort=-v:refname --count=1 --format='%(refname)' --merged HEAD refs/tags) &&
       commits=$(git log --format='%H' "${last:+$last..}HEAD" --); then
-     FOUND=0
-     for sha in $commits; do
-       subject="$(git log -1 --format='%s' "$sha")"
-       echo "$subject" | grep -Eq "$FILTER" || continue
-       nums="$(git log -1 --format='%B' "$sha" | grep -oE '#[0-9]+' | tr -d '#' | sort -u)"
+     FOUND=0; READ_FAILED=0
+     while IFS= read -r sha; do
+       [ -n "$sha" ] || continue   # an empty range reads as one blank line
+       if ! subject="$(git log -1 --format='%s' "$sha")" ||
+          ! message="$(git log -1 --format='%B' "$sha")"; then
+         echo "warning: changelog coverage could not read commit $sha" >&2
+         READ_FAILED=1
+         continue
+       fi
+       printf '%s\n' "$subject" | grep -Eq "$FILTER" || continue
+       nums="$(printf '%s\n' "$message" | grep -oE '#[0-9]+' | tr -d '#' | sort -u)"
        [ -n "$nums" ] || continue   # no #N anywhere
-       logged=0; for n in $nums; do grep -Eq "#${n}([^0-9]|\$)" CHANGELOG.md && { logged=1; break; }; done
+       logged=0
+       while IFS= read -r n; do
+         grep -Eq "#${n}([^0-9]|\$)" CHANGELOG.md && { logged=1; break; }
+       done <<< "$nums"
        [ "$logged" = 1 ] && continue
-       echo "  UNLOGGED: $subject"; FOUND=1
-     done
-     if [ "$FOUND" = 0 ]; then
+       printf '  UNLOGGED: %s\n' "$subject"; FOUND=1
+     done <<< "$commits"
+     if [ "$READ_FAILED" = 1 ]; then
+       echo "warning: changelog coverage could not be completed because Git could not read every commit in the release range" >&2
+     elif [ "$FOUND" = 0 ]; then
        echo "ok: every in-scope merged PR is referenced in this release's CHANGELOG entry"
      fi
    else
@@ -216,7 +227,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
    fi
    ```
 
-   For each `UNLOGGED:` line, confirm whether to draft a bullet or leave it unlogged.
+   For each `UNLOGGED:` line, confirm whether to draft a bullet or leave it unlogged. The block reads the commit list and each commit's numbers line by line, so it needs no shell option and behaves the same in Bash and zsh. A `warning:` line means the range or a commit could not be read: that part of the release is unchecked, not covered — resolve the Git error and run the block again.
 3. **Show version-bearing files**, then bump (for non-self-committing tools, stage the bumped files + `CHANGELOG.md`, **commit** them (`git commit -m "chore: release v$NEW"`), then `git tag -a "v$NEW" -m "v$NEW"` — never tag an uncommitted bump; confirm `git show "v$NEW:<version file>"` carries `$NEW` before Phase 6 pushes; see `release-reference.md` for `pyproject`/`declared-policy` details):
 
    ```bash
