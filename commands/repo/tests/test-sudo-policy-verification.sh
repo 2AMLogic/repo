@@ -173,6 +173,8 @@ if [ -n "${SHIM_PRIVILEGED:-}" ]; then
             if [[ "${2:-}" == */candidate ]]; then
                 [ "${SHIM_MOVE_FAIL:-0}" = 0 ] || exit 1
                 if [ "${SHIM_ONLY_MANAGED_AUTH:-0}" = 1 ]; then touch "${SHIM_STATE}.narrowed"; fi
+            elif [ "${SHIM_RESTORE_FAIL:-0}" = 1 ]; then
+                exit 1   # a saved file cannot be moved back over its path
             fi ;;
         rm)
             if [[ "${2%/*}" == "$SHIM_SUDOERS_DIR" ]]; then
@@ -481,6 +483,88 @@ assert_eq "a later run-as inclusion restores root applicability" "verified" "$OU
 printf '%s\n' '    (root : wheel) NOPASSWD: ALL' > "$POLICY"
 hf 'repo_sudo_effect all; printf "%s\n" "$REPO_EFFECT"'
 assert_eq "uncertain root group applicability is reported as ambiguous" "ambiguous" "$OUT"
+
+# Path identity. sudo matches a rule to a command by file name, canonical
+# directory and file identity (match_command.c), so another spelling of the
+# same file is the same command and a different file of that name is not. A
+# scratch tree stands in for a merged /usr, where /bin is a link to /usr/bin;
+# the allowlist is re-rooted on it, so nothing depends on this host's layout
+# and nothing is written outside the scratch directory.
+ROOT="$SCRATCH/root"
+mkdir -p "$ROOT/usr/bin" "$ROOT/usr/sbin" "$ROOT/opt" "$ROOT/alt"
+ln -s usr/bin "$ROOT/bin"
+for tool in launchctl pkill renice true; do : > "$ROOT/usr/bin/$tool"; done
+: > "$ROOT/usr/sbin/spctl"
+ln -s ../usr/bin/pkill "$ROOT/opt/pkill"   # the same file, reached through another directory
+: > "$ROOT/alt/pkill"                      # another file with the same name
+ROOT_SCOPED="$ROOT/bin/launchctl, $ROOT/usr/bin/pkill, $ROOT/usr/sbin/spctl, $ROOT/usr/bin/renice"
+ROOT_GRANT="    (ALL) NOPASSWD: $ROOT_SCOPED"
+identity() {   # <scope> <listing line>...: "<verdict> <detail>" for that listing
+    local scope="$1"; shift
+    printf '%s\n' "$@" > "$POLICY"
+    reset_env; ENV_SET+=("SHIM_LISTING=$POLICY")
+    hf "REPO_SUDO_SCOPED='$ROOT_SCOPED'
+repo_sudo_effect $scope; printf '%s %s\\n' \"\$REPO_EFFECT\" \"\$REPO_EFFECT_DETAIL\""
+}
+if [[ "$ROOT" =~ ^/[a-zA-Z0-9_/.+-]+$ ]]; then
+    identity scoped "$ROOT_GRANT" "    (ALL) PASSWD: $ROOT/bin/pkill"
+    assert_eq "a later restriction under another spelling of the command takes it out of the scope" \
+        "partial $ROOT/usr/bin/pkill (passwd)" "$OUT"
+    assert_eq "…read from one listing call" "1" "$(grep -c '^-k -n -l$' "$LOG")"
+    if log_has_write; then
+        no "settling path identity writes nothing" "$(cat "$LOG")"
+    else
+        ok "settling path identity writes nothing"
+    fi
+    identity scoped "$ROOT_GRANT" "    (ALL) PASSWD: $ROOT/usr/bin/pkill" "    (ALL) NOPASSWD: $ROOT/bin/pkill"
+    assert_eq "a later restoration under another spelling puts the command back in the scope" "verified " "$OUT"
+    identity all '    (ALL) NOPASSWD: ALL' "    (ALL) PASSWD: $ROOT/usr/bin/true" "    (ALL) NOPASSWD: $ROOT/bin/true"
+    assert_eq "ALL: a later restoration under another spelling is not read as overridden" \
+        "verified (ALL) NOPASSWD: ALL" "$OUT"
+    identity all '    (ALL) NOPASSWD: ALL' "    (ALL) NOPASSWD: $ROOT/usr/bin/true" "    (ALL) PASSWD: $ROOT/bin/true"
+    assert_eq "ALL: a later restriction under another spelling overrides the earlier exact rule" \
+        "overridden (ALL) PASSWD: $ROOT/bin/true" "$OUT"
+    identity scoped "$ROOT_GRANT" "    (ALL) PASSWD: $ROOT/alt/pkill"
+    assert_eq "a different file with the same name is a different command" "verified " "$OUT"
+    identity scoped "$ROOT_GRANT" "    (ALL) PASSWD: $ROOT/opt/pkill"
+    assert_eq "one file reached through another directory is not settled: ambiguous" \
+        "partial $ROOT/usr/bin/pkill (ambiguous) (ALL) PASSWD: $ROOT/opt/pkill" "$OUT"
+    identity scoped "$ROOT_GRANT" "    (ALL) PASSWD: $ROOT/missing/pkill"
+    assert_eq "a spelling whose directory does not resolve is not settled: ambiguous" \
+        "partial $ROOT/usr/bin/pkill (ambiguous) (ALL) PASSWD: $ROOT/missing/pkill" "$OUT"
+    identity scoped "$ROOT_GRANT" "    (ALL) PASSWD: $ROOT/opt/pkill" "    (ALL) NOPASSWD: $ROOT/usr/bin/pkill"
+    assert_eq "an exact rule after the unsettled one decides again" "verified " "$OUT"
+    # the interpreter on its own, with no identity supplied, must not guess
+    printf '%s\n' "$ROOT_GRANT" "    (ALL) PASSWD: $ROOT/bin/pkill" > "$POLICY"
+    hf "awk -v scope=scoped -v allow='$ROOT_SCOPED' \"\$REPO_SUDO_AWK\" '$POLICY'"
+    assert_eq "without identity the interpreter reads another spelling as ambiguous, never as verified" \
+        "partial $ROOT/usr/bin/pkill (ambiguous) (ALL) PASSWD: $ROOT/bin/pkill" "$OUT"
+    printf '%s\n' '    (ALL) NOPASSWD: ALL' "    (ALL) PASSWD: $ROOT/usr/bin/true" "    (ALL) NOPASSWD: $ROOT/bin/true" > "$POLICY"
+    hf "awk -v scope=all -v allow='$ROOT_SCOPED' \"\$REPO_SUDO_AWK\" '$POLICY'"
+    assert_eq "…and an unsettled restoration under ALL as ambiguous, never as verified or overridden" \
+        "ambiguous (ALL) NOPASSWD: $ROOT/bin/true" "$OUT"
+
+    # the root transaction settles identity too: a scoped install whose
+    # listing takes pkill back under the other spelling is rolled back
+    reset_tree
+    printf '%s\n' "$ROOT_GRANT" "    (ALL) PASSWD: $ROOT/bin/pkill" > "$POLICY"
+    reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SCOPE=scoped" "SHIM_LISTING=$POLICY")
+    run_bash "$F_HELPERS
+REPO_SUDO_SCOPED='$ROOT_SCOPED'
+MODE=install
+$F_PREVIEW"
+    TOKEN="$(sed -n 's/^Confirmation token: //p' <<< "$OUT")"
+    run_bash "$F_TRANSACTION
+$F_HELPERS
+REPO_SUDO_SCOPED='$ROOT_SCOPED'
+MODE=install CONFIRMED='$TOKEN' repo_sudo_apply"
+    assert_eq "an install whose scope a later alternate spelling narrows exits non-zero" "1" "$RC"
+    assert_contains "…naming the command, settled inside the root transaction" "$OUT" \
+        "passwordless scoped is not in effect: partial ($ROOT/usr/bin/pkill (passwd))"
+    assert_eq "…and the unverified drop-in is removed again" "0" "$(count_files "repo-sudo-$ALICE_HEX")"
+else
+    skip "path identity over a scratch tree" "the scratch path $ROOT cannot be written as a sudoers command"
+fi
 
 # the verdicts carry the rule responsible
 reset_env; listing listing-overridden
@@ -794,6 +878,56 @@ install
 assert_eq "a failed effect check whose rollback also fails exits non-zero" "1" "$RC"
 assert_contains "…and reports the rollback failure" "$OUT" "ROLLBACK FAILED"
 assert_eq "…truthfully: the file is still there" "$(canonical_all alice "$ALICE_HEX")" "$(content_of "$SD/repo-sudo-$ALICE_HEX")"
+assert_contains "…with the step that undoes it by hand" "$OUT" "remove $SD/repo-sudo-$ALICE_HEX (this run created it)"
+assert_eq "…and the transaction lock released" "0" "$(count_files '.repo-sudo.lock')"
+
+# A rollback that cannot put the previous grant back: the saved copy is kept,
+# the lock is not, and the documented recovery ends with a transaction that
+# can start again.
+reset_tree; put "repo-sudo-$ALICE_HEX" "$(canonical_scoped alice "$ALICE_HEX")"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SHIM_RESTORE_FAIL=1"); listing listing-passwd-only-warm
+install
+assert_eq "a rollback that cannot restore the previous grant exits non-zero" "1" "$RC"
+assert_contains "…and is reported as failed" "$OUT" "ROLLBACK FAILED"
+assert_eq "one directory of saved files survives" "1" "$(count_files '.repo-sudo.txn.*')"
+SAVED="$(printf '%s\n' "$SD"/.repo-sudo.txn.*)"
+assert_contains "the report names that directory" "$OUT" "saved files are in $SAVED"
+assert_contains "…and which saved file goes back to which path" "$OUT" \
+    "restore $SAVED/canonical to $SD/repo-sudo-$ALICE_HEX"
+assert_contains "…and that the directory is removed last" "$OUT" "remove $SAVED"
+assert_eq "the saved copy is the previous grant, byte for byte" "0" \
+    "$(cmp -s "$SAVED/canonical" <(canonical_scoped alice "$ALICE_HEX"); echo "$?")"
+assert_eq "the failed transaction released its lock" "0" "$(count_files '.repo-sudo.lock')"
+# before the recovery: no new change, and the saved copy is not touched
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-all
+remove
+assert_eq "a transaction before the recovery is refused" "1" "$RC"
+assert_contains "…pointing at the saved files" "$OUT" "an earlier transaction did not finish and its saved files are still in $SAVED"
+if log_matches '^(mv|rm -f [^ ]*repo-sudo-) '; then
+    no "…without changing policy" "$(cat "$LOG")"
+else
+    ok "…without changing policy"
+fi
+assert_eq "…leaving the drop-in in place" "1" "$(count_files "repo-sudo-$ALICE_HEX")"
+assert_eq "…the saved copy intact" "0" \
+    "$(cmp -s "$SAVED/canonical" <(canonical_scoped alice "$ALICE_HEX"); echo "$?")"
+assert_eq "…and its own lock released" "0" "$(count_files '.repo-sudo.lock')"
+# the documented recovery, as the operator runs it: restore the reported
+# backup to its path, validate, remove the reported directory. (An
+# unprivileged test user cannot overwrite a 0440 file in place, so the copy
+# goes to a cleared path; root's cp -p needs no such step.)
+rm -f "$SD/repo-sudo-$ALICE_HEX"
+cp -p "$SAVED/canonical" "$SD/repo-sudo-$ALICE_HEX"
+rm -rf "$SAVED"
+assert_eq "the recovery puts the previous grant back exactly" "0" \
+    "$(cmp -s "$SD/repo-sudo-$ALICE_HEX" <(canonical_scoped alice "$ALICE_HEX"); echo "$?")"
+assert_eq "…at mode 0440" "440" "$(file_mode "$SD/repo-sudo-$ALICE_HEX")"
+reset_env; ENV_SET+=("SHIM_ID_UN=alice"); listing listing-all
+install
+assert_eq "a new transaction starts after the recovery" "0" "$RC"
+assert_contains "…and completes" "$OUT" "installed: $SD/repo-sudo-$ALICE_HEX (all)"
+assert_eq "…leaving no lock" "0" "$(count_files '.repo-sudo.lock')"
+assert_eq "…and no saved files" "0" "$(count_files '.repo-sudo.txn.*')"
 
 reset_tree; put "repo-sudo-$ALICE_HEX" "$(canonical_all alice "$ALICE_HEX")"
 reset_env; ENV_SET+=("SHIM_ID_UN=alice" "SCOPE=scoped" "SHIM_ONLY_MANAGED_AUTH=1"); listing listing-passwd-only-warm
@@ -940,6 +1074,65 @@ posture
 assert_contains "posture reports partial scoped access" "$OUT" "scoped: partial"
 assert_contains "posture identifies the incomplete command" "$OUT" "/usr/bin/pkill (passwd)"
 assert_contains "host-optimize still delegates remediation to /repo:sudo" "$(cat "$HOST_MD")" 'delegated to `/repo:sudo`'
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "12. Fixture capture: the entry point isolates itself before it changes anything"
+# ---------------------------------------------------------------------------
+# fixtures/sudo/capture.sh rewrites sudoers and creates users — inside a
+# disposable container. Started on a host it must do neither: every tool it
+# would change a machine with is a logging stand-in here, and so is the
+# container engine, so the suite sees exactly what a direct start reaches.
+CAP_BIN="$SCRATCH/capture-bin"
+CAP_LOG="$SCRATCH/capture.log"
+mkdir -p "$CAP_BIN"
+for tool in engine useradd chpasswd visudo sudo runuser cvtsudoers; do
+    printf '#!/usr/bin/env bash\nprintf "%%s %%s\\n" "%s" "$*" >> "$CAP_LOG"\n' "$tool" > "$CAP_BIN/$tool"
+    chmod +x "$CAP_BIN/$tool"
+done
+capture() {   # [args]: run capture.sh with the stand-ins in front; record OUT and RC
+    : > "$CAP_LOG"
+    OUT="$(cd "$SCRATCH" && env -u REPO_SUDO_CAPTURE -u REPO_SUDO_CAPTURE_IMAGE CAP_LOG="$CAP_LOG" \
+        PATH="$CAP_BIN:$PATH" REPO_SUDO_CAPTURE_ENGINE=engine \
+        ${ENV_SET[@]+"${ENV_SET[@]}"} bash "$FIX/capture.sh" "$@" 2>&1 </dev/null)"
+    RC=$?
+}
+reset_env
+capture
+assert_eq "a direct start hands the capture to a container and exits with its status" "0" "$RC"
+assert_eq "…as its only action: one engine call, no account or sudoers tool" "1" "$(wc -l < "$CAP_LOG" | tr -d ' ')"
+assert_contains "…a container removed on exit, without network, as its own root" "$(cat "$CAP_LOG")" \
+    "engine run --rm --network none --user 0 "
+assert_contains "…with the fixtures directory mounted read-only" "$(cat "$CAP_LOG")" " -v $FIX:/capture:ro "
+assert_contains "…running the capture stage there" "$(cat "$CAP_LOG")" " /capture/capture.sh --in-container"
+reset_env; ENV_SET+=("REPO_SUDO_CAPTURE_ENGINE=$SCRATCH/no-such-engine")
+capture
+assert_eq "without a container engine the entry point stops" "2" "$RC"
+assert_contains "…saying nothing was changed" "$OUT" "nothing was changed"
+assert_eq "…having run nothing" "" "$(cat "$CAP_LOG")"
+if [ "$(/usr/bin/id -u)" = 0 ]; then
+    # As root a regression in the refusals below would rewrite this machine.
+    skip "the capture stage refuses a direct start" "not exercised as root"
+else
+    reset_env
+    capture --in-container
+    assert_eq "the capture stage started directly is refused" "2" "$RC"
+    assert_contains "…and points at the entry point" "$OUT" "Run capture.sh with no arguments"
+    assert_eq "…before any account or sudoers tool runs" "" "$(cat "$CAP_LOG")"
+    reset_env; ENV_SET+=("REPO_SUDO_CAPTURE=disposable")
+    capture --in-container
+    assert_eq "the entry point's marker alone does not start the capture outside its root container" "2" "$RC"
+    assert_eq "…and nothing runs" "" "$(cat "$CAP_LOG")"
+fi
+CAPTURE_SRC="$(cat "$FIX/capture.sh")"
+assert_not_contains "the capture removes no directory tree it did not create" "$CAPTURE_SRC" 'rm -rf /private'
+GATE_LINE="$(grep -n 'this is not a container' "$FIX/capture.sh" | head -1 | cut -d: -f1)"
+FIRST_CHANGE="$(grep -nE '^(for u in |printf .*\| chpasswd|pol\(\) \{)' "$FIX/capture.sh" | head -1 | cut -d: -f1)"
+if [[ -n "$GATE_LINE" && -n "$FIRST_CHANGE" && "$GATE_LINE" -lt "$FIRST_CHANGE" ]]; then
+    ok "the container check precedes the first account or sudoers change in the script"
+else
+    no "the container check precedes the first account or sudoers change in the script" "gate at line ${GATE_LINE:-?}, first change at line ${FIRST_CHANGE:-?}"
+fi
 
 # ---------------------------------------------------------------------------
 echo ""

@@ -16,6 +16,10 @@ REPO_SUDO_SCOPED='/bin/launchctl, /usr/bin/pkill, /usr/sbin/spctl, /usr/bin/reni
 # Reads `sudo -l` output and prints "<verdict> <detail>" for -v scope.
 # Listing order is policy order and the LAST matching entry decides, exactly
 # as sudo evaluates a command, so an entry is judged by what comes after it.
+# sudo matches a rule to a command by file, not by spelling: -v ident (from
+# repo_sudo_identity) says which paths are one command (a=b) and which are
+# certainly two (a:b). A same-named path it says nothing about may be the
+# command, so a later rule for it reads as ambiguous.
 REPO_SUDO_AWK='
 function rootrunas(spec,    a, n, u, i, term, neg, applies) {
     split(spec, a, / *: */)
@@ -43,7 +47,7 @@ function flush(    applies) {
     }
     cur = ""
 }
-function consume(rest, applies,    n, p, i, cmd, neg, value, key, action) {
+function consume(rest, applies,    n, p, i, cmd, neg, value, key, action, at) {
     # A comma escaped inside an argument is not a command separator.
     if (rest ~ /\\,/) { uncertain["*"] = ++order; uncertainLine["*"] = cur; return }
     n = split(rest, p, /,/)
@@ -69,34 +73,61 @@ function consume(rest, applies,    n, p, i, cmd, neg, value, key, action) {
             sub(/[[:space:]]+$/, "", key)
             action = -1
         } else key = "*"
+        at = ++order
+        if (key ~ /^\//) {
+            if (key in same) key = same[key]
+            named[key] = at
+            namedLine[key] = cur
+        }
         if (action < 0 || key == "*") {
-            uncertain[key] = ++order
+            uncertain[key] = at
             uncertainLine[key] = cur
         } else {
-            last[key] = ++order
+            last[key] = at
             result[key] = value
             rule[key] = cur
         }
     }
 }
-function outcome(cmd,    key, risk) {
+function base(path) { sub(/.*\//, "", path); return path }
+function outcome(cmd,    key, risk, at, other) {
     key = (last[cmd] > last[""] ? cmd : "")
     risk = "*"
     if (uncertain[""] > uncertain[risk]) risk = ""
     if (uncertain[cmd] > uncertain[risk]) risk = cmd
-    if (uncertain[risk] > last[key]) {
-        detail = uncertainLine[risk]
-        return "ambiguous"
+    at = uncertain[risk]
+    detail = uncertainLine[risk]
+    if (cmd ~ /^\//) for (other in named) {
+        if (other != cmd && named[other] > at && base(other) == base(cmd) && !((cmd, other) in apart)) {
+            at = named[other]
+            detail = namedLine[other]
+        }
     }
+    if (at > last[key]) return "ambiguous"
     detail = rule[key]
     return (last[key] ? result[key] : "none")
 }
-BEGIN { nprobe = split(allow, probe, /, /) }
+BEGIN {
+    nprobe = split(allow, probe, /, /)
+    npair = split(ident, pair, " ")
+    for (i = 1; i <= npair; i++) {
+        if ((j = index(pair[i], "=")) > 0) same[substr(pair[i], 1, j - 1)] = substr(pair[i], j + 1)
+        else if ((j = index(pair[i], ":")) > 0) {
+            apart[substr(pair[i], 1, j - 1), substr(pair[i], j + 1)] = 1
+            apart[substr(pair[i], j + 1), substr(pair[i], 1, j - 1)] = 1
+        }
+    }
+}
 /^[[:space:]]*\(/ { flush(); cur = $(0); next }
 /^[[:space:]]*$/  { flush(); next }
 cur != ""         { cur = cur " " $(0) }
 END {
     flush()
+    if (scope == "paths") {
+        for (i = 1; i <= nprobe; i++) named[probe[i]] = 0
+        for (cmd in named) print cmd
+        exit
+    }
     if (nentries == 0) { print "unknown no entry lines recognised"; exit }
     blanket = outcome("")
     blanketDetail = detail
@@ -105,9 +136,11 @@ END {
         for (cmd in last) {
             if (cmd == "" || last[cmd] <= last[""]) continue
             verdict = outcome(cmd)
-            if (verdict == "ambiguous") { print verdict " " detail; exit }
-            if (verdict != "passwordless") { print "overridden " detail; exit }
+            if (verdict == "ambiguous") { if (!unsure || last[cmd] < unsure) { unsure = last[cmd]; unsureDetail = detail } }
+            else if (verdict != "passwordless" && (!lost || last[cmd] < lost)) { lost = last[cmd]; lostDetail = detail }
         }
+        if (lost) { print "overridden " lostDetail; exit }
+        if (unsure) { print "ambiguous " unsureDetail; exit }
         for (cmd in uncertain) {
             if (cmd != "" && cmd != "*" && outcome(cmd) == "ambiguous") {
                 print "ambiguous " detail; exit
@@ -117,7 +150,7 @@ END {
         exit
     }
     for (i = 1; i <= nprobe; i++) {
-        verdict = outcome(probe[i])
+        verdict = outcome((probe[i] in same) ? same[probe[i]] : probe[i])
         if (verdict == "passwordless") { allowed++; continue }
         if (missing == "") first = verdict
         else missing = missing ", "
@@ -128,6 +161,38 @@ END {
     else if (blanket == "passwordless") print "broader " blanketDetail
     else print "verified"
 }'
+
+# repo_sudo_identity <listing> prints the -v ident value for REPO_SUDO_AWK. A
+# rule applies to a command when the file names match, the canonical
+# directories match and the file is the same one, so /bin/pkill is
+# /usr/bin/pkill where /bin is a link to /usr/bin. Two same-named paths are
+# one command (a=b) when their directories resolve to the same place, and two
+# commands (a:b) when the directories resolve apart and the files differ. A
+# pair it cannot settle — a directory that does not resolve, one file reached
+# through two directories (sudo versions disagree) — is left out.
+repo_sudo_identity() {
+    local paths p q dp dq hold seen="" out=""
+    paths="$(printf '%s\n' "${1}" | awk -v scope=paths -v allow="$REPO_SUDO_SCOPED" "$REPO_SUDO_AWK")"
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        hold=""
+        while IFS= read -r q; do
+            [ -n "$q" ] && [ "${q##*/}" = "${p##*/}" ] || continue
+            dp="$(cd -P -- "${p%/*}/" 2>/dev/null && pwd -P)" || dp=""
+            dq="$(cd -P -- "${q%/*}/" 2>/dev/null && pwd -P)" || dq=""
+            if [ -z "$dp" ] || [ -z "$dq" ]; then continue; fi
+            if [ "$dp" = "$dq" ]; then hold=" $p=$q"; break; fi
+            if [ ! "$p" -ef "$q" ] && { [ -e "$p" ] || [ ! -L "$p" ]; } &&
+                { [ -e "$q" ] || [ ! -L "$q" ]; }; then
+                hold="$hold $p:$q"
+            fi
+        done <<< "$seen"
+        out="$out$hold"
+        seen="$seen$p
+"
+    done <<< "$paths"
+    printf '%s\n' "${out# }"
+}
 
 repo_sudo_resolve() {   # sets USER_NAME, LOGIN_HEX, DROPIN (canonical), LEGACY_DROPIN
     USER_NAME="$(id -un)"
@@ -168,7 +233,8 @@ repo_sudo_definitions() {
     declare -p REPO_SUDO_HEADER REPO_SUDO_DIR REPO_SUDO_SCOPED REPO_SUDO_AWK \
         USER_NAME LOGIN_HEX DROPIN LEGACY_DROPIN
     declare -f repo_sudo_path repo_sudo_grant repo_sudo_body repo_sudo_classify_path \
-        repo_sudo_classify repo_sudo_chain repo_sudo_effect repo_sudo_effect_report
+        repo_sudo_classify repo_sudo_chain repo_sudo_identity repo_sudo_effect \
+        repo_sudo_effect_report
 }
 
 repo_sudo_classify_path() {
@@ -247,7 +313,8 @@ repo_sudo_effect() {
         [ -n "$REPO_EFFECT_DETAIL" ] || REPO_EFFECT_DETAIL="the listing was refused"
         REPO_EFFECT=unknown; return 0
     fi
-    line="$(printf '%s\n' "$listing" | awk -v scope="${1}" -v allow="$REPO_SUDO_SCOPED" "$REPO_SUDO_AWK")"
+    line="$(printf '%s\n' "$listing" | awk -v scope="${1}" -v allow="$REPO_SUDO_SCOPED" \
+        -v ident="$(repo_sudo_identity "$listing")" "$REPO_SUDO_AWK")"
     REPO_EFFECT="${line%% *}"
     REPO_EFFECT_DETAIL="${line#* }"
     [ "$line" != "${line#* }" ] || REPO_EFFECT_DETAIL=""
@@ -313,29 +380,43 @@ restore_file() {
     fi
 }
 
+# unrestored <path> <backup>: note a path the rollback could not put back,
+# and the step that does it by hand
+unrestored() {
+    bad="$bad ${1}"
+    if [ -f "${2}" ]; then steps="$steps
+  restore ${2} to ${1} (cp -p keeps its mode and owner)"
+    else steps="$steps
+  remove ${1} (this run created it)"
+    fi
+}
+
 rollback() {
-    local bad=""
+    local bad="" steps=""
     if [ "$CHANGED_LEGACY" = yes ]; then
-        restore_file "$LEGACY_DROPIN" "$STAGE/legacy" || bad="$LEGACY_DROPIN"
+        restore_file "$LEGACY_DROPIN" "$STAGE/legacy" || unrestored "$LEGACY_DROPIN" "$STAGE/legacy"
     fi
     if [ "$CHANGED_CANON" = yes ]; then
-        restore_file "$DROPIN" "$STAGE/canonical" || bad="$bad $DROPIN"
+        restore_file "$DROPIN" "$STAGE/canonical" || unrestored "$DROPIN" "$STAGE/canonical"
     fi
     CHANGED_LEGACY=no
     CHANGED_CANON=no
     if ! LC_ALL=C visudo -c; then bad="$bad (sudoers chain)"; fi
     if [ -n "$bad" ]; then
         PRESERVE_STAGE=yes
-        printf 'ROLLBACK FAILED (%s):%s; inspect saved files in %s\n' "${1}" "$bad" "$STAGE" >&2
+        printf 'ROLLBACK FAILED (%s):%s; saved files are in %s\n' "${1}" "$bad" "$STAGE" >&2
+        printf 'To recover, as root:%s\n  run visudo -c and fix what it reports\n  remove %s — /repo:sudo changes nothing more while it exists\n' "$steps" "$STAGE" >&2
     else
         printf 'verification failed (%s) — previous policy restored\n' "${1}" >&2
     fi
     return 1
 }
 
+# The saved files of a failed rollback stay; the lock never does. The stage
+# is a sibling of the lock, so this transaction always releases the lock it
+# took and nobody has to remove one by hand.
 cleanup() {
-    if [ "$PRESERVE_STAGE" = yes ]; then return; fi
-    if [ -n "$STAGE" ]; then
+    if [ -n "$STAGE" ] && [ "$PRESERVE_STAGE" != yes ]; then
         delete_file "$STAGE/candidate"
         delete_file "$STAGE/canonical"
         delete_file "$STAGE/legacy"
@@ -345,7 +426,7 @@ cleanup() {
 }
 
 transaction() {
-    local CANON LEGACY RETIRED MESSAGE
+    local CANON LEGACY RETIRED MESSAGE SAVED
     # Bash 3.2 unwinds function locals before the EXIT trap. Keep the
     # trap state in the dedicated transaction shell.
     LOCK="$REPO_SUDO_DIR/.repo-sudo.lock"
@@ -358,6 +439,12 @@ transaction() {
     fi
     trap 'cleanup' EXIT
     trap 'if [ "$CHANGED_CANON:$CHANGED_LEGACY" != no:no ]; then rollback "interrupted"; fi; exit 1' HUP INT TERM
+    for SAVED in "$REPO_SUDO_DIR"/.repo-sudo.txn.*; do
+        if [ -e "$SAVED" ] || [ -L "$SAVED" ]; then
+            echo "an earlier transaction did not finish and its saved files are still in $SAVED; restore the policy from them, run visudo -c, then remove that directory before changing policy again" >&2
+            exit 1
+        fi
+    done
     CANON="$(repo_sudo_classify canonical)"
     LEGACY="$(repo_sudo_classify legacy)"
     if [ "$CONFIRMED" != "$MODE:$LOGIN_HEX:$SCOPE:$CANON:$LEGACY" ]; then
@@ -377,7 +464,7 @@ transaction() {
         exit 0
     fi
 
-    STAGE="$(mktemp -d "$LOCK/txn.XXXXXXXX")" || exit 1
+    STAGE="$(mktemp -d "$REPO_SUDO_DIR/.repo-sudo.txn.XXXXXXXX")" || exit 1
     backup_file canonical "$CANON" && backup_file legacy "$LEGACY" || exit 1
 
     if [ "$MODE" = install ]; then
@@ -451,7 +538,7 @@ repo_sudo_apply() {
 
     sudo -- /bin/bash -p -c "$(repo_sudo_definitions)
 $(declare -p MODE SCOPE CONFIRMED)
-$(declare -f delete_file backup_file restore_file rollback cleanup transaction)
+$(declare -f delete_file backup_file restore_file unrestored rollback cleanup transaction)
 REPO_SUDO_TRANSACTION=yes
 transaction"
 }

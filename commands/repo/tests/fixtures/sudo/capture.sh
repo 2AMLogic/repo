@@ -10,19 +10,28 @@
 # still be wrong about sudo, so everything it is tested against is reproduced
 # here from the real binaries.
 #
-# Run it only inside a throwaway container: it rewrites /etc/sudoers and
-# /etc/sudoers.d, creates users and sets their passwords. NEVER on a host.
+# Two stages in one file, because the capture rewrites /etc/sudoers and
+# /etc/sudoers.d, creates users and sets their passwords:
 #
-#   docker run --rm --network none --user 0 \
-#     -v "$PWD/commands/repo/tests/fixtures/sudo:/capture:ro" <image> \
-#     bash /capture/capture.sh | tar -x -C commands/repo/tests/fixtures/sudo
+#   capture.sh                  The entry point, safe to start on a development
+#                               host. It changes nothing there: it starts a
+#                               disposable container (no network, removed on
+#                               exit), mounts this directory read-only and
+#                               runs the second stage inside it.
+#   capture.sh --in-container   The capture. It refuses to run anywhere but in
+#                               the container the entry point started.
 #
-# (image used for the committed fixtures: kicad/kicad:10.0 — Debian 13 with
-# sudo 1.9.16p2; see CAPTURE.txt for the recorded provenance.)
+#   bash commands/repo/tests/fixtures/sudo/capture.sh \
+#     | tar -x -C commands/repo/tests/fixtures/sudo
 #
-# Run the script from a file, never as `bash -s` on stdin: it starts processes
-# that read stdin (runuser, sudo -S), which would consume the rest of a script
-# piped in. The script itself closes stdin first thing for the same reason.
+# REPO_SUDO_CAPTURE_IMAGE picks the image (default, and the one used for the
+# committed fixtures: kicad/kicad:10.0 — Debian 13 with sudo 1.9.16p2; see
+# CAPTURE.txt for the recorded provenance). REPO_SUDO_CAPTURE_ENGINE picks the
+# container CLI (default docker).
+#
+# The second stage runs from a file, never as `bash -s` on stdin: it starts
+# processes that read stdin (runuser, sudo -S), which would consume the rest
+# of a script piped in. It closes stdin first thing for the same reason.
 #
 # The script writes a tar stream of the fixtures to stdout and its own log to
 # stderr, and exits non-zero if any reproduction assertion failed, so a future
@@ -47,8 +56,42 @@
 
 set -u
 
+# ---- stage 1: the entry point — isolate first, change nothing here ---------
+if [ "${1:-}" != --in-container ]; then
+    if [ "$#" -ne 0 ]; then
+        echo "usage: bash capture.sh | tar -x -C <fixtures directory>" >&2
+        exit 2
+    fi
+    ENGINE="${REPO_SUDO_CAPTURE_ENGINE:-docker}"
+    IMAGE="${REPO_SUDO_CAPTURE_IMAGE:-kicad/kicad:10.0}"
+    if ! command -v "$ENGINE" >/dev/null 2>&1; then
+        echo "capture.sh: $ENGINE not found. The capture rewrites sudoers and creates users, so it runs only in a disposable container; nothing was changed." >&2
+        exit 2
+    fi
+    if [ -t 1 ]; then
+        echo "capture.sh: stdout is a tar stream; pipe it into tar -x -C <fixtures directory>" >&2
+        exit 2
+    fi
+    HERE="$(CDPATH= cd "$(dirname "$0")" && pwd)" || exit 2
+    # A fixed, resolvable host name: sudo prints it in every listing and
+    # warns on each call when it cannot resolve it.
+    exec "$ENGINE" run --rm --network none --user 0 \
+        --hostname testhost --add-host testhost:127.0.0.1 \
+        -e REPO_SUDO_CAPTURE=disposable -v "$HERE:/capture:ro" \
+        --entrypoint bash "$IMAGE" /capture/capture.sh --in-container
+fi
+
+# ---- stage 2: the capture — only in the container stage 1 started ----------
+if [ "$#" -ne 1 ] || [ "${REPO_SUDO_CAPTURE:-}" != disposable ]; then
+    echo "capture.sh: --in-container is the second stage and is started by capture.sh itself. Run capture.sh with no arguments; nothing was changed." >&2
+    exit 2
+fi
+if [ ! -e /.dockerenv ] && [ ! -e /run/.containerenv ]; then
+    echo "capture.sh: this is not a container. The capture rewrites sudoers and creates users; nothing was changed." >&2
+    exit 2
+fi
 if [ "$(id -u)" != 0 ]; then
-    echo "capture.sh: must run as root inside a disposable container" >&2
+    echo "capture.sh: the capture stage must run as root in its container" >&2
     exit 2
 fi
 for tool in sudo visudo cvtsudoers runuser useradd chpasswd tar od; do
@@ -62,7 +105,10 @@ exec </dev/null
 D=/etc/sudoers.d
 HDR='# Installed by /repo:sudo (2AMLogic/repo) — see .claude/commands/repo/sudo.md'
 SCOPED='/bin/launchctl, /usr/bin/pkill, /usr/sbin/spctl, /usr/bin/renice'
-OUT="$(mktemp -d)"
+OUT="$(mktemp -d)" || exit 2
+README_SRC=""
+# Only what this run created is removed, by the names it was created under.
+trap 'rm -rf "$OUT"; [ -z "$README_SRC" ] || rm -f "$README_SRC"' EXIT
 LOG="$OUT/CAPTURE.txt"
 FAILS=0
 
@@ -98,7 +144,6 @@ cap_as() {
 }
 # pol <main-sudoers-body>  — Ubuntu-like /etc/sudoers: Defaults, the body,
 # then @includedir LAST, which is where real distros put it.
-README_SRC=""
 [ -f "$D/README" ] && { README_SRC="$(mktemp)"; cp "$D/README" "$README_SRC"; }
 pol() {
     rm -f "$D"/*
@@ -224,14 +269,22 @@ expect "a clean chain without the managed file does not list it" "$OUT/chain-wit
 
 # macOS layout: /etc is a symlink to /private/etc, and its sudoers names the
 # real path in @includedir, so visudo reports /private/etc/sudoers.d/<file>.
-mkdir -p /private/etc/sudoers.d
-drop3 "/private/etc/sudoers.d/$ALICE" alice ALL
-printf '@includedir /private/etc/sudoers.d\n' >/private/etc/sudoers
-chmod 440 /private/etc/sudoers
-cap chain-private-etc visudo -c -f /private/etc/sudoers
-expect "an include named /private/etc/... is reported under that path" "$OUT/chain-private-etc.txt" \
-    has chain-private-etc "/private/etc/sudoers.d/$ALICE: parsed OK"
-rm -rf /private
+# The tree is created here and taken down file by file: an image that already
+# has a /private keeps it untouched, and the recapture fails instead.
+if [ -e /private ] || [ -L /private ]; then
+    note "FAIL  /private exists in this image: the /private/etc layout is not captured over it"
+    FAILS=$((FAILS + 1))
+else
+    mkdir /private /private/etc /private/etc/sudoers.d
+    drop3 "/private/etc/sudoers.d/$ALICE" alice ALL
+    printf '@includedir /private/etc/sudoers.d\n' >/private/etc/sudoers
+    chmod 440 /private/etc/sudoers
+    cap chain-private-etc visudo -c -f /private/etc/sudoers
+    expect "an include named /private/etc/... is reported under that path" "$OUT/chain-private-etc.txt" \
+        has chain-private-etc "/private/etc/sudoers.d/$ALICE: parsed OK"
+    rm -f "/private/etc/sudoers.d/$ALICE" /private/etc/sudoers
+    rmdir /private/etc/sudoers.d /private/etc /private
+fi
 
 # ---------------------------------------------------------------------------
 note "== 2/2. policy listings with cold credentials =="
@@ -382,6 +435,6 @@ expect "unprivileged cold 'sudo -n visudo -c' says a password is required" "$OUT
 
 # ---- emit -----------------------------------------------------------------
 printf 'assertions failed: %s\n' "$FAILS" >>"$LOG"
-cd "$OUT" && tar -cf - .
-note "capture.sh done, $FAILS failed assertion(s)"
+(cd "$OUT" && tar -cf - .)
+echo "capture.sh done, $FAILS failed assertion(s)" >&2
 [ "$FAILS" -eq 0 ]

@@ -200,7 +200,39 @@ FENCES="$(awk '
 ' "$SUDO_MD" "$SUDO_REF")"
 RM_COMMAND="$(sed -nE 's/^[[:space:]]*((sudo[[:space:]]+)?rm[[:space:]].*)/\1/p' <<< "$FENCES")"
 assert_eq "the published fences use the documented rm command" 'rm -f "$path"' "$RM_COMMAND"
-assert_contains "the note shows the published deletion command" "$NOTE" "`$RM_COMMAND`"
+# The Markdown delimiters are literal text. Written inside double quotes, a
+# backtick pair is a command substitution: it would RUN the extracted command
+# and compare the note with that command's output — empty, and every note
+# contains the empty string. note_shows_command is the comparison as text, and
+# it fails outright when there is no command to look for.
+note_shows_command() {   # <note> <command>: the note quotes that command in backticks
+    [[ -n "${2}" && "${1}" == *'`'"${2}"'`'* ]]
+}
+if note_shows_command "$NOTE" "$RM_COMMAND"; then
+    ok "the note shows the published deletion command"
+else
+    no "the note shows the published deletion command" "the note does not quote [$RM_COMMAND] in backticks"
+fi
+# The comparison itself is pinned: it must not run what it compares, and a
+# missing command or a note about something else must fail it.
+RM_RAN="$SCRATCH/rm-ran"
+rm() { : > "$RM_RAN"; }
+if note_shows_command "unrelated prose" "$RM_COMMAND"; then
+    no "a note that does not quote the command fails the comparison" "unrelated prose was accepted"
+else
+    ok "a note that does not quote the command fails the comparison"
+fi
+if note_shows_command "$NOTE" ""; then
+    no "a missing deletion command fails the comparison" "an empty command was accepted"
+else
+    ok "a missing deletion command fails the comparison"
+fi
+unset -f rm
+if [[ -e "$RM_RAN" ]]; then
+    no "comparing the deletion command never executes it" "the comparison called rm"
+else
+    ok "comparing the deletion command never executes it"
+fi
 assert_deny_tag "the published rm command is denied" \
     "rm-scope-unresolved-var" "$REPO_ROOT" "$RM_COMMAND"
 

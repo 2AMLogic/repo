@@ -165,6 +165,10 @@ word. The interpreter in step 1 reads the listing exactly that way:
 - `ALL` covers everything; a plain path covers that command; anything with a
   glob, arguments or a digest *may* match, so after the grant it makes the
   result **ambiguous** rather than verified;
+- sudo matches a rule to a command by file, not by spelling: `/bin/pkill` is
+  `/usr/bin/pkill` where `/bin` links to `/usr/bin`, so a later rule under
+  either spelling counts. A same-named path whose identity cannot be settled
+  makes the result **ambiguous**;
 - a later entry that requires a password, or denies a command, **overrides**
   the grant (`overridden`); under `--scoped`, an effective `NOPASSWD: ALL`
   from anywhere is reported as **broader** than what was asked for;
@@ -374,12 +378,16 @@ reports the policy that remains.
 >
 > On denial, stop and hand the confirmed transaction to the operator in a
 > plain host shell outside these guards. If a rollback fails within the
-> transaction, the output names the affected path and any saved copies.
+> transaction, the output names the affected path and the directory that
+> holds the saved copies. The transaction still releases its lock, and
+> `/repo:sudo` changes nothing more while that directory exists.
 > The operator should restore the reported backup or remove the newly
-> created file by its literal path, then validate with `sudo visudo -c` in
-> the host session. Keep the staging path unpredictable. A predictable
-> file in a writable directory could be swapped between validation and
-> installation.
+> created file by its literal path, validate with `sudo visudo -c` in
+> the host session, then remove the reported directory of saved copies by
+> its literal path. The next transaction can start after that. The lock
+> directory is not part of this recovery. Keep the staging path
+> unpredictable. A predictable file in a writable directory could be
+> swapped between validation and installation.
 
 ### 7. Verify and report
 
