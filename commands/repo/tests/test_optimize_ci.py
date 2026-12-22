@@ -13,7 +13,9 @@ Pinned contracts (the acceptance criteria of #505):
     default-branch pushes;
   - under-filtered PR `paths:` (lockfile / workflow file / local action) is detected;
   - unreadable protection / Actions history degrades to "unknown" / "not
-    measured" without failing, and findings rank by estimated minutes saved.
+    measured" without failing, and findings rank by estimated minutes saved;
+  - a PR run is tied to its PR by its attached number, or by a corroborated
+    head branch, repository and commit — never by the branch name alone (#1454).
 
 Pinned by #1441: `report --remote` says "0 workflows" only when the workflow
 directory is confirmed absent (the root listing at the same ref was read, or
@@ -152,6 +154,15 @@ class YamlReaderTests(unittest.TestCase):
         doc = oc.parse_yaml("steps:\n  - uses: a@v1\n    with:\n      k: v\n  - run: echo hi\n")
         self.assertEqual(doc["steps"], [{"uses": "a@v1", "with": {"k": "v"}}, {"run": "echo hi"}])
 
+    def test_quoted_mapping_keys_decode_escapes_once(self):
+        doc = oc.parse_yaml(r'''{"\x61\U00000062\u0063": 1, "a\_b": 2, "\\x61": 3, '\x62': 4}''')
+        self.assertEqual(doc, {"abc": 1, "a\u00a0b": 2, r"\x61": 3, r"\x62": 4})
+
+    def test_invalid_mapping_key_escapes_are_reported(self):
+        for key in (r'"\x6"', r'"\q"', r'"\UFFFFFFFF"'):
+            with self.subTest(key=key):
+                self.assertIn("unparseable-workflow", ids(scan({"bad.yml": f"{key}: []"})))
+
     def test_invalid_workflow_is_reported_not_raised(self):
         report = scan({"bad.yml": "on: push\njobs:\n  x:\n    steps: |\n  junk\nnot a key\n"})
         self.assertIn("unparseable-workflow", ids(report))
@@ -223,6 +234,426 @@ class RequiredCheckSafetyTests(unittest.TestCase):
                   - uses: dorny/paths-filter@v3
         """), " " * 6)
         self.assertNotIn("unfiltered-pr-workflow", ids(scan({"ci.yml": wf}, required=["unit tests"])))
+
+
+# A PR workflow whose only job takes its name from an expression (#1425).
+# `make test` infers no toolchain, so the filtered variant is not under-filtered.
+EXPR_NAMED = """\
+    name: CI
+    on:
+      pull_request:@PATHS@
+      push:
+        branches: [main]
+    concurrency:
+      group: ci-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    jobs:
+      verify:
+        name: @NAME@
+        strategy:
+          matrix:
+            os: @OS@
+        runs-on: ${{ matrix.os }}
+        steps:
+          - uses: actions/checkout@v4
+          - run: make test
+"""
+UNRESOLVED_OS = "${{ fromJSON(vars.TEST_OS) }}"
+
+
+def expr_workflow(name="${{ matrix.os }} tests", os="[ubuntu-latest, macos-latest]", filtered=False):
+    paths = "\n        paths: ['src/**', '.github/workflows/ci.yml']" if filtered else ""
+    return EXPR_NAMED.replace("@PATHS@", paths).replace("@NAME@", name).replace("@OS@", os)
+
+
+def matrix_job(name, matrix):
+    return {"name": name, "strategy": {"matrix": matrix}}
+
+
+class ExpressionNamedRequiredCheckTests(unittest.TestCase):
+    """A required context that only a rendered job name can match (#1425)."""
+
+    REQUIRED = ["ubuntu-latest tests"]
+    REQUIRED_IDS = ("required-check-workflow-paths", "unverified-required-check-paths")
+
+    def required_check_ids(self, report):
+        return [i for i in ids(report) if i in self.REQUIRED_IDS]
+
+    def test_matching_matrix_leg_gets_the_literal_required_job_advice(self):
+        # The same job with its rendered name written out is the reference.
+        literal = scan({"ci.yml": expr_workflow(name="ubuntu-latest tests")}, required=self.REQUIRED)
+        report = scan({"ci.yml": expr_workflow()}, required=self.REQUIRED)
+        f = only(report, "unfiltered-pr-workflow")
+        self.assertIn("contains required check(s) `verify`", f["recommendation"])
+        self.assertIn("do NOT add workflow-level `paths:`", f["recommendation"])
+        self.assertNotIn("a workflow-level filter is safe", f["recommendation"])
+        self.assertEqual(f["recommendation"], only(literal, "unfiltered-pr-workflow")["recommendation"])
+        self.assertEqual(ids(report), ids(literal))
+
+    def test_matching_matrix_leg_behind_a_path_filter_gets_the_literal_warning(self):
+        literal = scan({"ci.yml": expr_workflow(name="ubuntu-latest tests", filtered=True)},
+                       required=self.REQUIRED)
+        report = scan({"ci.yml": expr_workflow(filtered=True)}, required=self.REQUIRED)
+        f, ref = (only(r, "required-check-workflow-paths") for r in (report, literal))
+        self.assertEqual(f["severity"], "critical")
+        self.assertIn("blocked forever", f["message"])
+        self.assertIn("`${{ matrix.os }} tests`", f["message"])
+        self.assertEqual(f["recommendation"], ref["recommendation"])
+        self.assertEqual(ids(report), ids(literal))
+        self.assertEqual(report["findings"][0]["id"], "required-check-workflow-paths")
+
+    def test_unresolved_expression_gets_the_job_level_recommendation(self):
+        for wf in (expr_workflow(os=UNRESOLVED_OS),
+                   expr_workflow(name="${{ inputs.platform }} tests")):
+            f = only(scan({"ci.yml": wf}, required=self.REQUIRED), "unfiltered-pr-workflow")
+            self.assertIn("do NOT add workflow-level `paths:`", f["recommendation"], wf)
+            self.assertIn("dorny/paths-filter", f["recommendation"])
+            self.assertIn("aggregator", f["recommendation"])
+            self.assertNotIn("a workflow-level filter is safe", f["recommendation"])
+            # It names the job and the context, and does not claim a proven match.
+            self.assertIn("`verify`", f["recommendation"])
+            self.assertIn("`ubuntu-latest tests`", f["recommendation"])
+            self.assertNotIn("contains required check(s)", f["recommendation"])
+
+    def test_unresolved_expression_behind_a_path_filter_is_flagged_for_verification(self):
+        for wf in (expr_workflow(os=UNRESOLVED_OS, filtered=True),
+                   expr_workflow(name="${{ inputs.platform }} tests", filtered=True)):
+            report = scan({"ci.yml": wf}, required=self.REQUIRED)
+            self.assertEqual(self.required_check_ids(report), ["unverified-required-check-paths"], wf)
+            f = only(report, "unverified-required-check-paths")
+            self.assertEqual(f["severity"], "medium")
+            self.assertIn("`verify`", f["message"])
+            self.assertIn("`ubuntu-latest tests`", f["message"])
+            self.assertIn("blocked forever", f["message"])
+            self.assertNotIn("could not be (fully) read", f["message"])
+            self.assertIn("gh pr checks", f["recommendation"])
+            self.assertIn("dorny/paths-filter", f["recommendation"])
+
+    def test_provably_unrelated_job_keeps_the_workflow_level_advice(self):
+        unrelated = {
+            "a literal name": expr_workflow(name="lint"),
+            "matrix legs that render to other names": expr_workflow(os="[windows-latest, macos-latest]"),
+            "an unresolved name the context cannot fit": expr_workflow(name="${{ inputs.platform }} build"),
+        }
+        for why, wf in unrelated.items():
+            f = only(scan({"ci.yml": wf}, required=self.REQUIRED), "unfiltered-pr-workflow")
+            self.assertIn("a workflow-level filter is safe", f["recommendation"], why)
+
+    def test_provably_unrelated_job_behind_a_path_filter_gets_no_warning(self):
+        for wf in (expr_workflow(name="lint", filtered=True),
+                   expr_workflow(os="[windows-latest, macos-latest]", filtered=True),
+                   expr_workflow(name="${{ inputs.platform }} build", filtered=True)):
+            self.assertEqual(self.required_check_ids(scan({"ci.yml": wf}, required=self.REQUIRED)), [], wf)
+
+    def test_only_the_unresolved_job_is_named_beside_an_unrelated_literal_one(self):
+        lint = textwrap.indent(textwrap.dedent("""\
+            lint:
+              name: lint
+              runs-on: ubuntu-latest
+              steps:
+                - run: make lint
+        """), " " * 6)
+        wf = expr_workflow(os=UNRESOLVED_OS, filtered=True) + lint
+        f = only(scan({"ci.yml": wf}, required=self.REQUIRED), "unverified-required-check-paths")
+        self.assertIn("`verify`", f["message"])
+        self.assertNotIn("lint", f["message"])
+        # With no required context that fits, neither job is in doubt.
+        self.assertEqual(self.required_check_ids(scan({"ci.yml": wf}, required=["deploy"])), [])
+
+    def test_unread_required_checks_and_an_unresolved_name_are_both_reported(self):
+        wf = oc.Workflow(".github/workflows/ci.yml",
+                         textwrap.dedent(expr_workflow(os=UNRESOLVED_OS, filtered=True)))
+        findings = oc.analyze([wf], set(), self.REQUIRED, partial=True)
+        f = [x for x in findings if x["id"] == "unverified-required-check-paths"][0]
+        self.assertIn("`verify`", f["message"])
+        self.assertIn("could not be (fully) read", f["message"])
+        self.assertIn("gh pr checks", f["recommendation"])
+        self.assertIn("branch protection / ruleset settings", f["recommendation"])
+
+    def test_matrix_values_render_into_the_name(self):
+        def match(name, matrix, ctx):
+            return oc.required_match("verify", matrix_job(name, matrix), [ctx])[0]
+        os_matrix = {"os": ["ubuntu-latest", "macos-latest"]}
+        self.assertEqual(match("${{ matrix.os }} tests", os_matrix, "ubuntu-latest tests"), "required")
+        self.assertEqual(match("${{matrix.OS}} tests", os_matrix, "macos-latest tests"), "required")
+        self.assertIsNone(match("${{ matrix.os }} tests", os_matrix, "windows-latest tests"))
+        self.assertIsNone(match("${{ matrix.os }} tests", os_matrix, "ubuntu-latest"))
+        # Numbers and booleans print the way GitHub prints them; every key is combined.
+        grid = {"os": ["ubuntu", "macos"], "node": [18, 20], "py": [3.10], "fast": [True]}
+        self.assertEqual(match("${{ matrix.os }}-node${{ matrix.node }}", grid, "macos-node20"), "required")
+        self.assertEqual(match("${{ matrix.py }} / ${{ matrix.fast }}", grid, "3.1 / true"), "required")
+        self.assertIsNone(match("${{ matrix.os }}-node${{ matrix.node }}", grid, "macos-node22"))
+        # The usual context forms still apply to a rendered name.
+        self.assertEqual(match("${{ matrix.os }} tests", os_matrix, "ubuntu-latest tests (20)"), "required")
+        self.assertEqual(match("${{ matrix.os }} tests", os_matrix, "ci / ubuntu-latest tests"), "required")
+
+    def test_include_legs_are_rendered_and_an_excluded_leg_is_not_a_proven_match(self):
+        def match(name, matrix, ctx):
+            return oc.required_match("verify", matrix_job(name, matrix), [ctx])[0]
+        named = {"include": [{"label": "Linux", "os": "ubuntu-latest"},
+                             {"label": "macOS", "os": "macos-latest"}]}
+        self.assertEqual(match("${{ matrix.label }}", named, "macOS"), "required")
+        self.assertIsNone(match("${{ matrix.label }}", named, "Windows"))
+        added = {"os": ["ubuntu-latest"], "include": [{"os": "windows-latest"}],
+                 "exclude": [{"os": "ubuntu-latest"}]}
+        self.assertEqual(match("${{ matrix.os }} tests", added, "windows-latest tests"), "required")
+        # The excluded leg does not run: its name is never a proven match, and
+        # never a proven nonmatch either.
+        self.assertEqual(match("${{ matrix.os }} tests", added, "ubuntu-latest tests"), "possible")
+        grid = {"os": ["ubuntu", "macos"], "node": [18, 20],
+                "exclude": [{"os": "macos", "node": 18}]}
+        name = "${{ matrix.os }}-node${{ matrix.node }}"
+        self.assertEqual(match(name, grid, "macos-node20"), "required")
+        self.assertEqual(match(name, grid, "macos-node18"), "possible")
+        self.assertIsNone(match(name, grid, "macos-node22"))
+        # An `exclude` that cannot be read leaves every leg unconfirmed.
+        grid["exclude"] = UNRESOLVED_OS
+        self.assertEqual(match(name, grid, "macos-node20"), "possible")
+        # A key the name does not use may be unreadable without unsettling it,
+        # unless an `include`/`exclude` entry turns on that key.
+        dynamic = {"os": ["ubuntu", "macos"], "node": [18, 20], "py": UNRESOLVED_OS}
+        self.assertEqual(match(name, dynamic, "macos-node20"), "required")
+        self.assertIsNone(match(name, dynamic, "macos-node22"))
+        dynamic["exclude"] = [{"os": "macos", "py": "3.12"}]
+        self.assertEqual(match(name, dynamic, "macos-node20"), "possible")
+        # One unread value in a list leaves the legs made of the others proven.
+        partly = {"os": ["ubuntu", oc.UnresolvedText("*mac")], "node": [20]}
+        self.assertEqual(match(name, partly, "ubuntu-node20"), "required")
+        self.assertEqual(match(name, partly, "macos-node20"), "possible")
+        # A leg `include` adds without the key prints that key empty.
+        bare = {"os": ["ubuntu-latest"], "node": [20], "include": [{"node": 22}]}
+        self.assertEqual(match("tests${{ matrix.os }}", bare, "tests"), "required")
+
+    def test_what_cannot_be_rendered_is_possible_not_proven(self):
+        def match(name, matrix, ctx):
+            return oc.required_match("verify", matrix_job(name, matrix), [ctx])
+        os_matrix = {"os": ["ubuntu-latest", "macos-latest"]}
+        unresolved = [
+            ("${{ matrix.os }} tests", UNRESOLVED_OS),                       # the whole matrix
+            ("${{ matrix.os }} tests", {"os": UNRESOLVED_OS}),               # one key's values
+            ("${{ matrix.os }} tests", {"os": ["ubuntu-latest"], "include": UNRESOLVED_OS}),
+            ("${{ matrix.os }} tests", {"os": [{"image": "ubuntu-latest"}]}),  # not a scalar
+            ("${{ matrix.cfg.os }} tests", {"cfg": [{"os": "ubuntu-latest"}]}),
+            ("${{ matrix.arch }} tests", os_matrix),                         # no such key
+            ("${{ format('{0} tests', matrix.os) }}", os_matrix),            # not a plain reference
+            ("${{ github.event_name }} tests", os_matrix),
+        ]
+        for name, matrix in unresolved:
+            self.assertEqual(match(name, matrix, "ubuntu-latest tests"),
+                             ("possible", ["ubuntu-latest tests"]), (name, matrix))
+        # Resolved text still has to fit around the unresolved part.
+        mixed = "${{ matrix.os }} ${{ inputs.suite }}"
+        self.assertEqual(match(mixed, os_matrix, "ubuntu-latest e2e")[0], "possible")
+        self.assertIsNone(match(mixed, os_matrix, "windows-latest e2e")[0])
+        self.assertIsNone(match("${{ inputs.platform }} tests", {}, "lint")[0])
+        # More renderings than a matrix can have legs are not enumerated: unresolved.
+        big = {k: [f"{k}{i}" for i in range(7)] for k in "abc"}
+        self.assertEqual(match("${{ matrix.a }}-${{ matrix.b }}", big, "a1-b2")[0], "required")
+        self.assertIsNone(match("${{ matrix.a }}-${{ matrix.b }}", big, "a1-b9")[0])
+        wide = "${{ matrix.a }}-${{ matrix.b }}-${{ matrix.c }}"
+        self.assertEqual(match(wide, big, "a1-b2-c3")[0], "possible")
+        # A proven match on one context outranks a possible one on another.
+        both = oc.required_match("verify", matrix_job("${{ inputs.name }}", {}), ["verify", "deploy"])
+        self.assertEqual(both, ("required", ["verify"]))
+
+    def check_scan(self, required, state, **fixture):
+        """Scan one fixture without and with a PR path filter, and check the
+        advice and the warning that `state` calls for."""
+        advice = {"required": "contains required check(s) `verify`",
+                  "possible": "may contain a required check",
+                  None: "a workflow-level filter is safe"}[state]
+        warning = {"required": ["required-check-workflow-paths"],
+                   "possible": ["unverified-required-check-paths"], None: []}[state]
+        build = fixture.pop("build", expr_workflow)
+        f = only(scan({"ci.yml": build(**fixture)}, required=[required]), "unfiltered-pr-workflow")
+        self.assertIn(advice, f["recommendation"], (required, fixture))
+        if state:
+            self.assertIn("do NOT add workflow-level `paths:`", f["recommendation"])
+            self.assertNotIn("a workflow-level filter is safe", f["recommendation"])
+        report = scan({"ci.yml": build(filtered=True, **fixture)}, required=[required])
+        self.assertEqual(self.required_check_ids(report), warning, (required, fixture))
+
+    def test_escaped_keys_preserve_required_and_excluded_matrix_legs(self):
+        axes = ("[ubuntu-latest, windows-latest]\n"
+                "            include: [{os: macos-latest}]\n"
+                "            exclude: [{os: windows-latest}]")
+        for filtered in (False, True):
+            ordinary = expr_workflow(os=axes)
+            if filtered:
+                ordinary = ordinary.replace("pull_request:", "pull_request:\n        paths-ignore: ['docs/**']")
+            for context in ("ubuntu-latest tests", "macos-latest tests", "windows-latest tests", "other tests"):
+                control = scan({"ci.yml": ordinary}, required=[context])
+                for plain, escaped in (
+                    ("name: $", r'"\x6eame": $'),
+                    ("strategy:", r'"\U00000073trategy":'),
+                    ("matrix:", r'"\x6datri\x78":'),
+                    ("os: [", r'"\x6fs": ['),
+                    ("include:", r'"\x69nclude":'),
+                    ("{os: macos", r'{"\x6fs": macos'),
+                    ("exclude:", r'"\x65xclude":'),
+                    ("{os: windows", r'{"\x6fs": windows'),
+                ):
+                    with self.subTest(filtered=filtered, context=context, key=plain):
+                        workflow = ordinary.replace(plain, escaped)
+                        self.assertNotEqual(workflow, ordinary)
+                        self.assertEqual(scan({"ci.yml": workflow}, required=[context])["findings"],
+                                         control["findings"])
+
+    def test_unreadable_job_mappings_are_possibly_required(self):
+        job = ("{name: '${{ matrix.os }} tests', runs-on: x, "
+               "strategy: {matrix: {os: [ubuntu-latest, macos-latest]}}}")
+
+        def workflow(jobs, filtered=False):
+            paths = "\n    paths-ignore: ['docs/**']" if filtered else ""
+            return f"on:\n  pull_request:{paths}\n{jobs}\n"
+
+        # The same job without an anchor is read and proven.
+        self.check_scan("ubuntu-latest tests", "required", build=workflow,
+                        jobs=f"jobs:\n  verify: {job}")
+        for jobs in (
+            f"jobs:\n  verify: &template {job}",
+            f"jobs:\n  verify: !!map {job}",
+            f"jobs:\n  verify:\n    &template {job}",
+            f"jobs:\n  other: &template {job}\n  verify: *template",
+        ):
+            with self.subTest(jobs=jobs):
+                self.check_scan("ubuntu-latest tests", "possible", build=workflow, jobs=jobs)
+        # The whole `jobs` mapping: no job id is read, the warning still shows.
+        jobs = f"jobs: &all {{verify: {job}}}"
+        f = only(scan({"ci.yml": workflow(jobs)}, required=self.REQUIRED), "unfiltered-pr-workflow")
+        self.assertIn("may contain a required check", f["recommendation"])
+        self.assertNotIn("a workflow-level filter is safe", f["recommendation"])
+        report = scan({"ci.yml": workflow(jobs, filtered=True)}, required=self.REQUIRED)
+        self.assertEqual(self.required_check_ids(report), ["unverified-required-check-paths"])
+
+    def test_leg_an_include_does_not_extend_prints_the_added_key_empty(self):
+        # `suffix` reaches only the Ubuntu leg; macOS reports `macos-latest tests`.
+        fixture = dict(name="${{ matrix.os }}${{ matrix.suffix }} tests", os=textwrap.dedent("""\
+            [ubuntu-latest, macos-latest]
+                        include:
+                          - os: ubuntu-latest
+                            suffix: -debug"""))
+        self.check_scan("macos-latest tests", "required", **fixture)
+        self.check_scan("ubuntu-latest-debug tests", "required", **fixture)
+        # No leg is Ubuntu without the suffix, or macOS with it.
+        self.check_scan("ubuntu-latest tests", "possible", **fixture)
+        self.check_scan("macos-latest-debug tests", "possible", **fixture)
+        self.check_scan("windows-latest tests", None, **fixture)
+
+    def test_expression_holding_closing_braces_in_a_string_is_unresolved(self):
+        fixture = dict(name="${{ format('{{{0}}}', matrix.os) }} tests", os="[ubuntu-latest]")
+        self.check_scan("{ubuntu-latest} tests", "possible", **fixture)
+        self.check_scan("{ubuntu-latest} build", None, **fixture)
+        self.assertEqual(oc._split_expressions("a ${{ format('}}', matrix.os) }} b ${{ x }}"),
+                         ["a ", " format('}}', matrix.os) ", " b ", " x ", ""])
+        self.assertEqual(oc._split_expressions("${{ format('it''s }}', 1) }}!"),
+                         ["", " format('it''s }}', 1) ", "!"])
+        # An expression that never closes is not read as a reference.
+        job = matrix_job("${{ matrix.os tests", {"os": ["ubuntu-latest"]})
+        self.assertEqual(oc.required_match("verify", job, ["ubuntu-latest tests"])[0], "possible")
+
+    def test_anchored_or_aliased_matrix_value_is_unresolved(self):
+        for os in ("[&linux ubuntu-latest, macos-latest]", "[*linux, macos-latest]",
+                   "&oses [ubuntu-latest, macos-latest]", "*oses"):
+            self.check_scan("ubuntu-latest tests", "possible", os=os)
+        # A quoted string that starts with the same character is a literal value.
+        self.check_scan("*nix tests", "required", os="['*nix', \"&co\"]")
+        self.check_scan("&co tests", "required", os="['*nix', \"&co\"]")
+        self.check_scan("ubuntu-latest tests", None, os="['*nix', \"&co\"]")
+        # So is an anchor or alias in the name itself.
+        self.check_scan("ubuntu-latest tests", "possible", name="*shared_name")
+        self.check_scan("ubuntu-latest tests", "possible", name="&shared_name ubuntu-latest tests")
+        self.check_scan("ubuntu-latest tests", None, name="'*shared_name'")
+
+    def test_block_and_multiline_matrix_scalars_are_unresolved(self):
+        for os, context in (
+            ("\n              - >-\n                integration\n                linux", "integration linux"),
+            ("\n              - |-\n                integration\n                linux", "integration\nlinux"),
+            ("\n              - integration\n\n                linux", "integration\nlinux"),
+            ('["integration\n\n              linux"]', "integration\nlinux"),
+        ):
+            with self.subTest(os=os):
+                self.check_scan(context + " tests", "possible", os=os)
+                self.check_scan(context + " build", None, os=os)
+
+    def test_unsupported_yaml_escapes_are_unresolved(self):
+        for os, context in (
+            (r'["\x75buntu-latest"]', "ubuntu-latest"),
+            (r'["\U00000075buntu-latest"]', "ubuntu-latest"),
+            (r'["a\x20b"]', "a b"),
+            (r'["\x75buntu-latest", macos-latest]', "ubuntu-latest"),
+        ):
+            with self.subTest(os=os):
+                self.check_scan(context + " tests", "possible", os=os)
+                self.check_scan(context + " build", None, os=os)
+        self.check_scan("macos-latest tests", "required", os=r'["\x75buntu-latest", macos-latest]')
+        # An escaped name or a value supplied by include uses the same reader.
+        self.check_scan("ubuntu-latest tests", "possible", name=r'"\x75buntu-latest tests"')
+        self.check_scan("ubuntu-latest tests", "possible",
+                        os='[macos-latest]\n            include:\n              - {os: "\\x75buntu-latest"}')
+        self.check_scan("ubuntu-latest tests", "required", os=r'["\u0075buntu-latest"]')
+        self.check_scan('a" # b, c tests', "required", os=r'["a\" # b, c", "other"]')
+        self.check_scan(r"\x75buntu-latest tests", "required", os=r"['\x75buntu-latest']")
+        self.check_scan("ubuntu-latest tests", None, os=r"['\x75buntu-latest']")
+
+    def test_unsupported_numeric_spellings_are_unresolved(self):
+        for source, context in (("1e3", "1000"), ("0x10", "16"), ("0o10", "8"),
+                                ("+20", "20"), (".5", "0.5"), ("20.", "20")):
+            with self.subTest(source=source):
+                self.check_scan(context + " tests", "possible", os=f"[{source}]")
+                # Quoting the spelling makes it a literal string.
+                self.check_scan(source + " tests", "required", os=f"['{source}']")
+                self.check_scan(context + " tests", None, os=f'["{source}"]')
+        self.check_scan("1000 tests", "required", os="[1000, 3.10]")
+        self.check_scan("3.1 tests", "required", os="[1000, 3.10]")
+        self.check_scan("3.10 tests", "required", os="['3.10']")
+        self.check_scan("3.1 tests", None, os="['3.10']")
+        self.check_scan("9007199254740992 tests", "possible", os="[9007199254740993]")
+        self.check_scan("1.2345678901234567 tests", "possible", os="[1.2345678901234567]")
+        self.check_scan("1e-7 tests", "possible", os="[0.0000001]")
+
+    def test_only_a_real_matrix_leg_is_a_proven_match(self):
+        def include_only(name, filtered=False):
+            return expr_workflow(name=name, os="@", filtered=filtered).replace("os: @", (
+                "include:\n"
+                "              - {os: ubuntu-latest, arch: x64}\n"
+                "              - {os: macos-latest, arch: arm64}"))
+        fixture = dict(build=include_only, name="${{ matrix.os }}-${{ matrix.arch }} tests")
+        self.check_scan("ubuntu-latest-x64 tests", "required", **fixture)
+        self.check_scan("macos-latest-arm64 tests", "required", **fixture)
+        # A combination of values that is no leg: not the critical finding.
+        self.check_scan("ubuntu-latest-arm64 tests", "possible", **fixture)
+        self.check_scan("windows-latest-x64 tests", None, **fixture)
+
+    def test_include_extends_only_the_original_legs_it_does_not_contradict(self):
+        def names(name, matrix):
+            parts = oc._split_expressions(name)
+            return sorted(oc._leg_names(parts, oc._matrix_refs(parts), matrix_job(name, matrix)))
+        # GitHub's documented example: `color` reaches every leg, `shape` the
+        # apple legs, and the banana entries are legs of their own.
+        doc = {"fruit": ["apple", "pear"], "animal": ["cat", "dog"],
+               "include": [{"color": "green"}, {"color": "pink", "animal": "cat"},
+                           {"fruit": "apple", "shape": "circle"}, {"fruit": "banana"},
+                           {"fruit": "banana", "animal": "cat"}]}
+        self.assertEqual(
+            names("${{ matrix.fruit }}/${{ matrix.animal }}/${{ matrix.color }}/${{ matrix.shape }}", doc),
+            ["apple/cat/pink/circle", "apple/dog/green/circle", "banana///", "banana/cat//",
+             "pear/cat/pink/", "pear/dog/green/"])
+
+    def test_one_pr_without_the_name_does_not_settle_a_possible_match(self):
+        report = scan({"ci.yml": expr_workflow(os=UNRESOLVED_OS, filtered=True)}, required=self.REQUIRED)
+        rec = only(report, "unverified-required-check-paths")["recommendation"]
+        self.assertIn("confirms the match", rec)
+        self.assertIn("absence from one PR rules nothing out", rec)
+        self.assertIn("required until every name they can report is known", rec)
+
+    def test_a_literal_prefix_match_is_still_a_required_check(self):
+        job = matrix_job("test (${{ matrix.os }})", UNRESOLVED_OS)
+        self.assertEqual(oc.required_match("unit", job, ["test (ubuntu-latest)"])[0], "required")
+        self.assertIsNone(oc.required_match("unit", job, ["lint"])[0])
+        # So is the name as written, with nothing before its expression.
+        bare = matrix_job("${{ matrix.os }} tests", {"os": ["ubuntu-latest"]})
+        self.assertEqual(oc.required_match("unit", bare, ["${{ matrix.os }} tests"])[0], "required")
 
 
 class UnderFilterTests(unittest.TestCase):
@@ -451,11 +882,28 @@ class FakeGitHub:
         raise oc.ApiError(endpoint, "gh: Not Found (HTTP 404)")
 
 
-def run(i, event, branch, created, updated, sha, conclusion="success", prs=()):
+# GitHub repository ids of the base repo and the forks the fork fixtures use.
+REPOS = {"o/r": 1, "alice/r": 11, "bob/r": 12, "carol/r": 13}
+
+
+def run(i, event, branch, created, updated, sha, conclusion="success", prs=(), head_repo="o/r"):
+    """A completed run of ci.yml at `sha` on `head_repo`'s `branch`, attached to `prs`.
+
+    The runs API reports the head repository twice, as `head_repository_id` and
+    as a `head_repository` object.
+    """
     return {"id": i, "path": ".github/workflows/ci.yml", "event": event, "head_branch": branch,
             "head_sha": sha, "status": "completed", "conclusion": conclusion,
             "created_at": created, "run_started_at": created, "updated_at": updated,
+            "head_repository_id": REPOS[head_repo],
+            "head_repository": {"id": REPOS[head_repo], "full_name": head_repo},
             "pull_requests": [{"number": n} for n in prs]}
+
+
+def listed_pr(number, branch, sha, head_repo, created="2026-08-31T00:00:00Z"):
+    """A `pulls` listing item with its creation time and head."""
+    return {"number": number, "created_at": created,
+            "head": {"ref": branch, "sha": sha, "repo": {"id": REPOS[head_repo], "full_name": head_repo}}}
 
 
 # Contents-API endpoints `report --remote` reads, as FakeGitHub route prefixes.
@@ -606,8 +1054,9 @@ class ReportTests(unittest.TestCase):
             "repos/o/r/actions/runs?": {"workflow_runs": runs},
             "repos/o/r/actions/runs/": job,
             # Run 3 has an empty pull_requests array (merged + branch deleted):
-            # resolved via the recent-PRs listing by head branch.
-            "repos/o/r/pulls?": [{"number": 2, "head": {"ref": "b"}}],
+            # tied to PR 2 through the recent-PRs listing, whose head branch,
+            # head commit and head repository all agree with the run.
+            "repos/o/r/pulls?": [listed_pr(2, "b", "s3", "o/r")],
             "repos/o/r/pulls/1/files": [{"filename": "README.md"}, {"filename": "docs/x.md"}],
             "repos/o/r/pulls/2/files": [{"filename": "src/app.js"}],
         }
@@ -1196,6 +1645,329 @@ class DefaultBranchReportTests(unittest.TestCase):
         self.assertIn("alternatives, not additive", text)
 
 
+class PullRequestIdentityTests(unittest.TestCase):
+    """Issue #1454: a head branch name is not a PR identity — two forks can each own one."""
+
+    report = ReportTests.report
+    file_calls = staticmethod(ReportTests.file_calls)
+
+    def setUp(self):
+        # Two forks, one branch name. PR 10 changed code; PR 11 changed only the
+        # README. Each ran for ten minutes, the docs run starting five minutes
+        # into the code run. The code run lost its attached PR number.
+        self.code_pr = listed_pr(10, "patch-1", "c0de", "alice/r")
+        self.docs_pr = listed_pr(11, "patch-1", "d0c5", "bob/r")
+        self.code_run = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "c0de", "alice/r")
+        self.docs_run = self.pr_run(2, "2026-09-01T00:05:00Z", "2026-09-01T00:15:00Z", "d0c5", "bob/r",
+                                    prs=[11])
+        self.files = {"repos/o/r/pulls/10/files": [{"filename": "src/app.py"}],
+                      "repos/o/r/pulls/11/files": [{"filename": "README.md"}]}
+
+    @staticmethod
+    def pr_run(i, created, updated, sha, head_repo, prs=()):
+        return run(i, "pull_request", "patch-1", created, updated, sha, prs=prs, head_repo=head_repo)
+
+    def audit(self, prs, runs=None, routes=None, wf=WastedRunTests.PR_ONLY, **kw):
+        """The report for one workflow (`wf`, PR-only by default) over `runs`, the `pulls` listing answering `prs`.
+
+        `routes` replaces the default file lists of PRs 10 and 11.
+        """
+        if runs is None:
+            runs = (self.code_run, self.docs_run)
+        listing = prs if callable(prs) else list(prs)
+        base = {"repos/o/r/rules": [], "repos/o/r/actions/runs?": {"workflow_runs": list(runs)},
+                "repos/o/r/actions/runs/": job_route(10), "repos/o/r/pulls?": listing}
+        base.update(self.files if routes is None else routes)
+        report, gh = self.report(base, {"ci.yml": wf}, **kw)
+        return only(report, "unfiltered-pr-workflow"), only(report, "missing-concurrency"), report, gh
+
+    def assert_untied(self, doc_only, cancel, report, gh):
+        """The code run belongs to no PR: out of both estimates and out of the PR counts."""
+        self.assertEqual(doc_only["estMinutesSaved"], 10.0)
+        self.assertIn("1/1 classified PR runs", doc_only["estNote"])
+        self.assertEqual(cancel["estMinutesSaved"], 0.0)
+        self.assertIn("1 PR run(s) not tied to one PR left out", cancel["estNote"])
+        self.assertEqual((report["history"]["prSampled"], report["history"]["prSeen"]), (1, 1))
+        self.assertEqual(self.file_calls(gh, 10) + self.file_calls(gh, 12), [])
+
+    def test_two_forks_with_one_branch_name_in_both_listing_orders(self):
+        for prs in ((self.docs_pr, self.code_pr), (self.code_pr, self.docs_pr)):
+            with self.subTest(first_listed=prs[0]["number"]):
+                doc_only, cancel, report, gh = self.audit(prs)
+                # The code run is tied to the code PR whatever the listing order:
+                # only the docs run is documentation-only, and no run supersedes another.
+                self.assertEqual(doc_only["estMinutesSaved"], 10.0)
+                self.assertIn("1/2 classified PR runs", doc_only["estNote"])
+                self.assertEqual(cancel["estMinutesSaved"], 0.0)
+                self.assertIn("0 PR run(s) kept running after a newer push to the same PR",
+                              cancel["estNote"])
+                self.assertEqual((report["history"]["prSampled"], report["history"]["prSeen"]), (2, 2))
+                self.assertEqual(len(self.file_calls(gh, 10)), 1)
+
+    def test_branch_name_alone_never_joins_two_runs_that_name_their_prs(self):
+        # Both runs carry their PR number, so the listing is never read — and
+        # the shared branch name still does not make one push supersede the other.
+        code = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "c0de", "alice/r", prs=[10])
+        doc_only, cancel, _, gh = self.audit([], runs=(code, self.docs_run))
+        self.assertEqual(doc_only["estMinutesSaved"], 10.0)
+        self.assertEqual(cancel["estMinutesSaved"], 0.0)
+        self.assertEqual([c for c in gh.calls if c.startswith("repos/o/r/pulls?")], [])
+
+    def test_run_without_corroborating_evidence_contributes_to_neither_estimate(self):
+        no_repo = dict(self.code_run, head_repository_id=None, head_repository=None)
+        unlisted_repo = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "c0de",
+                                    "carol/r")
+        unknown_commit = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "f000",
+                                     "alice/r")
+        earlier = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "01de", "alice/r")
+        code_commits = {"repos/o/r/pulls/10/commits": [{"sha": "c0de"}, {"sha": "01de"}]}
+        two_prs = (self.docs_pr, self.code_pr, listed_pr(12, "patch-1", "c0de", "alice/r"))
+        variants = {
+            # The run reports no head repository: nothing corroborates the branch.
+            "no head repository": ((self.docs_pr, self.code_pr), no_repo, self.files),
+            # The run's head repository has no PR on the listing.
+            "unlisted head repository": ((self.docs_pr, self.code_pr), unlisted_repo, self.files),
+            # The commit is neither the PR's head nor one of its commits.
+            "commit in no PR": ((self.docs_pr, self.code_pr), unknown_commit,
+                                dict(self.files, **code_commits)),
+            # Two listed PRs of that repository share the branch and the commit.
+            "two PRs fit": (two_prs, self.code_run,
+                            dict(self.files, **{"repos/o/r/pulls/12/files": [{"filename": "README.md"}]})),
+            # An earlier push whose commit list cannot be read.
+            "commit list unreadable": ((self.docs_pr, self.code_pr), earlier,
+                                       dict(self.files, **{"repos/o/r/pulls/10/commits": 403})),
+        }
+        for label, (prs, code, routes) in variants.items():
+            with self.subTest(label):
+                doc_only, cancel, report, gh = self.audit(prs, runs=(code, self.docs_run), routes=routes)
+                self.assert_untied(doc_only, cancel, report, gh)
+
+    def test_pr_opened_after_a_run_cannot_claim_it_through_its_commits(self):
+        code = dict(self.code_pr, closed_at="2026-09-01T00:03:00Z")
+        docs = listed_pr(11, "patch-1", "d0c5", "alice/r", created="2026-09-01T00:04:00Z")
+        earlier = dict(self.code_run, head_sha="01de")
+        later = self.pr_run(2, "2026-09-01T00:05:00Z", "2026-09-01T00:15:00Z", "d0c5", "alice/r", prs=[11])
+        # A force-push removed the earlier commit from the code PR. The docs PR
+        # reused both its branch and that commit after the code run began.
+        routes = dict(self.files, **{"repos/o/r/pulls/10/commits": [{"sha": "c0de"}],
+                                     "repos/o/r/pulls/11/commits": [{"sha": "01de"}, {"sha": "d0c5"}]})
+        doc_only, cancel, report, gh = self.audit((code, docs), runs=(earlier, later), routes=routes)
+        self.assert_untied(doc_only, cancel, report, gh)
+        self.assertFalse(any("/pulls/11/commits" in call for call in gh.calls))
+
+    def test_pr_ended_before_branch_reuse_cannot_claim_a_later_run(self):
+        ended = "2026-08-31T06:00:00Z"
+        code = dict(self.code_pr, created_at="2026-08-31T18:00:00Z")
+        earlier = dict(self.code_run, head_sha="d0c5")
+        later = self.pr_run(2, "2026-09-01T00:05:00Z", "2026-09-01T00:15:00Z", "c0de", "alice/r", prs=[10])
+        # Both runs came from the code PR. After a force-push, the first SHA
+        # can disappear from that PR and still appear as the old docs PR's head.
+        for merged_at in (ended, None):
+            docs = dict(listed_pr(11, "patch-1", "d0c5", "alice/r"),
+                        state="closed", closed_at=ended, merged_at=merged_at)
+            for shas, classified, overlap in ((["d0c5", "c0de"], 2, 5.0), (["c0de"], 1, 0.0)):
+                with self.subTest(merged_at=merged_at, code_commits=shas):
+                    routes = {**self.files, "repos/o/r/pulls/10/commits": [{"sha": sha} for sha in shas]}
+                    doc_only, cancel, _, gh = self.audit((docs, code), runs=(earlier, later), routes=routes)
+                    self.assertEqual(doc_only["estMinutesSaved"], 0.0)
+                    self.assertEqual(cancel["estMinutesSaved"], overlap)
+                    self.assertIn(f"0/{classified} classified PR runs", doc_only["estNote"])
+                    self.assertEqual(self.file_calls(gh, 11), [])
+
+    def test_explicit_closed_activity_can_trigger_a_run_after_closure(self):
+        ended = "2026-09-01T00:00:00Z"
+        for event in ("pull_request", "pull_request_target"):
+            wf = WastedRunTests.PR_ONLY.replace("  pull_request:", f"  {event}:\n    types: [closed]")
+            for merged_at in (ended, None):
+                docs = dict(self.docs_pr, state="closed", closed_at=ended, merged_at=merged_at)
+                later = run(1, event, "patch-1", "2026-09-01T00:00:01Z", "2026-09-01T00:10:01Z",
+                            "d0c5", head_repo="bob/r")
+                with self.subTest(event=event, merged_at=merged_at):
+                    doc_only, cancel, _, gh = self.audit((docs,), runs=(later,), wf=wf)
+                    self.assertEqual(doc_only["estMinutesSaved"], 10.0)
+                    self.assertEqual(cancel["estMinutesSaved"], 0.0)
+                    self.assertEqual(len(self.file_calls(gh, 11)), 1)
+
+    def test_closed_activity_on_one_event_does_not_enable_it_for_another(self):
+        wf = WastedRunTests.PR_ONLY.replace("  pull_request:",
+                                            "  pull_request:\n  pull_request_target:\n    types: [closed]")
+        docs = dict(self.docs_pr, state="closed", closed_at="2026-09-01T00:04:59Z")
+        later = dict(self.docs_run, pull_requests=[])
+        doc_only, cancel, _, gh = self.audit((docs,), runs=(later,), wf=wf)
+        self.assertIsNone(doc_only["estMinutesSaved"])
+        self.assertIsNone(cancel["estMinutesSaved"])
+        self.assertEqual(self.file_calls(gh, 11), [])
+
+    def test_head_match_at_run_creation_counts_even_with_a_later_head_match(self):
+        code = dict(self.code_pr, created_at=self.code_run["created_at"])
+        future = listed_pr(12, "patch-1", "c0de", "alice/r", created="2026-09-01T00:00:01Z")
+        doc_only, cancel, _, gh = self.audit((future, code))
+        self.assertIn("1/2 classified PR runs", doc_only["estNote"])
+        self.assertEqual(cancel["estMinutesSaved"], 0.0)
+        self.assertEqual(len(self.file_calls(gh, 10)), 1)
+
+    def test_missing_creation_time_cannot_establish_a_fallback_match(self):
+        run = dict(self.code_run, created_at=None)
+        self.assert_untied(*self.audit((self.code_pr,), runs=(run, self.docs_run)))
+        pr = dict(self.code_pr, created_at=None)
+        self.assert_untied(*self.audit((pr,)))
+
+    def test_unreadable_candidate_cannot_make_another_match_unique(self):
+        docs = listed_pr(11, "patch-1", "d0c5", "alice/r")
+        earlier = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "01de", "alice/r")
+        # PR 11's commits prove a match, but PR 10 cannot be ruled out.
+        for code_commits in ([{"sha": "01de"}], 403, None):
+            for prs in ((docs, self.code_pr), (self.code_pr, docs)):
+                with self.subTest(code_commits=code_commits, first=prs[0]["number"]):
+                    routes = dict(self.files, **{
+                        "repos/o/r/pulls/10/commits": code_commits,
+                        "repos/o/r/pulls/11/commits": [{"sha": "01de"}],
+                    })
+                    self.assert_untied(*self.audit(prs, runs=(earlier, self.docs_run), routes=routes))
+
+    def test_candidate_search_must_read_past_a_full_page(self):
+        docs = listed_pr(11, "patch-1", "c0de", "alice/r")
+        others = [listed_pr(n, "patch-1", f"other-{n}", "alice/r") for n in range(20, 119)]
+        first_page = [docs] + others
+        routes = dict(self.files, **{"repos/o/r/pulls/": []})
+        for second_page in ([self.code_pr], 403, None):
+            with self.subTest(second_page=second_page):
+                def pages(endpoint, second_page=second_page):
+                    return second_page if re.search(r"[?&]page=2(?:&|$)", endpoint) else first_page
+                doc_only, cancel, report, gh = self.audit(pages, routes=routes)
+                self.assert_untied(doc_only, cancel, report, gh)
+                calls = [c for c in gh.calls if c.startswith("repos/o/r/pulls?")]
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(all("head=alice%3Apatch-1" in c for c in calls))
+
+        # A fully read second page can also rule out any competing match.
+        def pages(endpoint):
+            return [] if re.search(r"[?&]page=2(?:&|$)", endpoint) else first_page
+        doc_only, cancel, _, _ = self.audit(pages, routes=routes)
+        self.assertEqual(doc_only["estMinutesSaved"], 20.0)
+        self.assertEqual(cancel["estMinutesSaved"], 5.0)
+
+    def test_partial_commit_list_does_not_rule_out_a_candidate(self):
+        docs = listed_pr(11, "patch-1", "01de", "alice/r")
+        earlier = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "01de", "alice/r")
+        for last_page in (403, 50):
+            with self.subTest(last_page=last_page):
+                def commits(endpoint, last_page=last_page):
+                    page = int(re.search(r"[?&]page=(\d+)", endpoint).group(1))
+                    if page == 3:
+                        if last_page == 403:
+                            return 403
+                        return [{"sha": f"s{page}-{n}"} for n in range(last_page)]
+                    return [{"sha": f"s{page}-{n}"} for n in range(100)]
+                routes = dict(self.files, **{"repos/o/r/pulls/10/commits": commits})
+                self.assert_untied(*self.audit((docs, self.code_pr), runs=(earlier, self.docs_run), routes=routes))
+
+    def test_missing_candidate_repository_does_not_prove_uniqueness(self):
+        docs = listed_pr(11, "patch-1", "c0de", "alice/r")
+        unknown = dict(self.code_pr, head=dict(self.code_pr["head"], repo=None))
+        self.assert_untied(*self.audit((docs, unknown)))
+
+    def test_multiple_attached_pr_numbers_identify_no_single_pr(self):
+        for numbers in ([11, 10], [10, 11]):
+            with self.subTest(numbers=numbers):
+                code = dict(self.code_run, pull_requests=[{"number": n} for n in numbers])
+                doc_only, cancel, report, gh = self.audit((self.docs_pr, self.code_pr),
+                                                          runs=(code, self.docs_run))
+                self.assert_untied(doc_only, cancel, report, gh)
+                self.assertEqual([c for c in gh.calls if c.startswith("repos/o/r/pulls?")], [])
+
+    def test_earlier_pushes_are_tied_through_the_prs_commits(self):
+        # A PR can lose its runs' attached numbers after it ends, and only its
+        # last run carries the PR's head commit: each earlier push is tied by its commit
+        # being one of the PR's commits, a list read once however many runs ask.
+        runs = (self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "01de", "alice/r"),
+                self.pr_run(3, "2026-09-01T00:03:00Z", "2026-09-01T00:13:00Z", "02de", "alice/r"),
+                self.docs_run)
+        commits = {"repos/o/r/pulls/10/commits": [{"sha": sha} for sha in ("c0de", "01de", "02de")]}
+        ended = runs[1]["created_at"]
+        for merged_at in (ended, None):
+            with self.subTest(merged_at=merged_at):
+                code = dict(self.code_pr, state="closed", closed_at=ended, merged_at=merged_at)
+                doc_only, cancel, report, gh = self.audit((self.docs_pr, code), runs=runs,
+                                                          routes=dict(self.files, **commits))
+                self.assertEqual(doc_only["estMinutesSaved"], 10.0)
+                self.assertIn("1/3 classified PR runs", doc_only["estNote"])
+                self.assertEqual((report["history"]["prSampled"], report["history"]["prSeen"]), (2, 2))
+                # Both pushes belong to PR 10 and overlap for seven minutes.
+                self.assertEqual(cancel["estMinutesSaved"], 7.0)
+                self.assertIn("1 PR run(s) kept running after a newer push to the same PR", cancel["estNote"])
+                commits_calls = [c for c in gh.calls if c.startswith("repos/o/r/pulls/10/commits")]
+                self.assertEqual(len(commits_calls), 1)
+
+    def test_same_pr_overlapping_runs_still_credit_the_overlap(self):
+        # Control: two pushes to one PR, the second five minutes into the first.
+        first = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "01de", "alice/r",
+                            prs=[7])
+        second = self.pr_run(2, "2026-09-01T00:05:00Z", "2026-09-01T00:15:00Z", "c0de", "alice/r",
+                             prs=[7])
+        files = {"repos/o/r/pulls/7/files": [{"filename": "src/app.py"}]}
+        _, cancel, _, _ = self.audit([], runs=(first, second), routes=files)
+        self.assertEqual(cancel["estMinutesSaved"], 5.0)
+        self.assertIn("1 PR run(s) kept running after a newer push to the same PR", cancel["estNote"])
+        self.assertNotIn("left out", cancel["estNote"])
+        # The same two runs once the PR merged and the association was dropped:
+        # the later run is tied by the PR's head commit, the earlier by its commits.
+        first, second = dict(first, pull_requests=[]), dict(second, pull_requests=[])
+        routes = dict(files, **{"repos/o/r/pulls/7/commits": [{"sha": "01de"}]})
+        _, cancel, _, _ = self.audit([listed_pr(7, "patch-1", "c0de", "alice/r")], runs=(first, second),
+                                     routes=routes)
+        self.assertEqual(cancel["estMinutesSaved"], 5.0)
+        self.assertNotIn("left out", cancel["estNote"])
+
+    def test_only_untied_pr_runs_is_not_measured(self):
+        # PR runs exist and none could be tied to a PR: not a measured zero for
+        # either estimate.
+        code = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "f000", "alice/r")
+        routes = dict(self.files, **{"repos/o/r/pulls/10/commits": [{"sha": "c0de"}]})
+        doc_only, cancel, report, gh = self.audit((self.docs_pr, self.code_pr), runs=(code,), routes=routes)
+        self.assertIsNone(doc_only["estMinutesSaved"])
+        self.assertIn("not measured: none of the 1 PR run(s)", doc_only["estNote"])
+        self.assertIn("no PR verified for the run", doc_only["estNote"])
+        self.assertIsNone(cancel["estMinutesSaved"])
+        self.assertIn("not measured: none of the 1 PR run(s) in the sample could be tied to one PR",
+                      cancel["estNote"])
+        self.assertEqual(report["summary"]["estMinutesSavedTotal"], 0.0)
+        self.assertEqual(self.file_calls(gh, 10), [])
+
+    def test_untied_pr_runs_do_not_hide_the_default_branch_estimate(self):
+        # A PR + push workflow: the PR part is not measured, the default-branch
+        # replay still is, and only that figure is the finding's estimate.
+        code = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "f000", "alice/r")
+        pushes = [mrun(5, "2026-09-01T01:00:00Z", 10), mrun(6, "2026-09-01T01:02:00Z", 10),
+                  mrun(7, "2026-09-01T01:04:00Z", 10)]
+        routes = dict(self.files, **{"repos/o/r/pulls/10/commits": [{"sha": "c0de"}]})
+        wf = WastedRunTests.PR_ONLY.replace("on:\n  pull_request:",
+                                            "on:\n  pull_request:\n  push:\n    branches: [main]")
+        doc_only, cancel, _, _ = self.audit((self.docs_pr, self.code_pr), runs=(code,) + tuple(pushes),
+                                            routes=routes, wf=wf)
+        self.assertIsNone(doc_only["estMinutesSaved"])
+        self.assertEqual(cancel["estMinutesSaved"], 10.0)
+        self.assertEqual(cancel["estDefaultBranchMinutes"], 10.0)
+        self.assertIn("could be tied to one PR", cancel["estNote"])
+        self.assertIn("1 superseded", cancel["estNote"])
+
+    def test_head_repository_is_compared_like_with_like(self):
+        # Repository ids when both sides report one, else full names; a side
+        # that reports neither, or only the other kind, is no evidence.
+        head = self.code_pr["head"]
+        by_name = {"repo": {"full_name": "alice/r"}}
+        id_only = dict(self.code_run, head_repository=None)
+        nothing = dict(self.code_run, head_repository_id=None, head_repository=None)
+        self.assertTrue(oc._same_head_repo(self.code_run, head))
+        self.assertTrue(oc._same_head_repo(id_only, head))
+        self.assertTrue(oc._same_head_repo(dict(self.code_run, head_repository_id=None), by_name))
+        self.assertFalse(oc._same_head_repo(id_only, by_name))
+        self.assertFalse(oc._same_head_repo(nothing, head))
+        # A differing id outweighs an agreeing name.
+        renamed = {"repo": {"id": REPOS["bob/r"], "full_name": "alice/r"}}
+        self.assertFalse(oc._same_head_repo(self.code_run, renamed))
+
+
 class PerWorkflowSamplingTests(unittest.TestCase):
     """Issue #573: per-workflow sampling, true totals, scaling, job spread."""
 
@@ -1347,8 +2119,8 @@ if __name__ == "__main__":
     suite = unittest.TestSuite()
     for case in (YamlReaderTests, GlobTests, RequiredCheckSafetyTests, UnderFilterTests, CacheTests,
                  WastedRunTests, DefaultBranchStaticTests, ReplayTests, MainStatsTests,
-                 ReportTests, DefaultBranchReportTests, PerWorkflowSamplingTests,
-                 ReadOnlyAndCliTests):
+                 ReportTests, DefaultBranchReportTests, PullRequestIdentityTests,
+                 PerWorkflowSamplingTests, ReadOnlyAndCliTests):
         suite.addTests(loader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     failed = len(result.failures) + len(result.errors)

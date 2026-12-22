@@ -29,13 +29,15 @@ boolean True — the one key this audit cares most about.
 
 import argparse
 import base64
+import itertools
 import json
+import math
 import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
@@ -98,6 +100,10 @@ MAIN_JOBS_SAMPLE = 10
 # all, however many the PR changed.
 PR_FILES_PER_PAGE = 100
 PR_FILES_API_LIMIT = 3000
+# `pulls/N/commits` serves at most 100 commits a page and 250 in all.
+PR_COMMITS_PER_PAGE = 100
+PR_COMMITS_API_LIMIT = 250
+PR_LIST_PER_PAGE = 100
 # Findings whose estimate includes avoided default-branch runs. They describe
 # overlapping populations, so aggregation takes the largest, never the sum.
 DEFAULT_BRANCH_MEASURES = ("default-branch-overlap", "heavy-default-branch")
@@ -106,40 +112,85 @@ class YamlError(Exception):
     pass
 
 
+class UnresolvedText(str):
+    """Scalar text whose exact YAML value the reader cannot establish.
+
+    Retain the approximate text for the rest of the audit, but do not use it
+    to prove that a job name matches or cannot match a required check.
+    """
+
+
 # ---------------------------------------------------------------------------
 # Minimal block-YAML reader: block mappings/sequences, single-line flow
 # collections, quoted and plain scalars (incl. multi-line plain), block
-# scalars (| and >), comments. Anchors/aliases/tags are kept as plain strings.
+# scalars (| and >), comments. Unsupported scalar spellings and approximate
+# multiline values retain their text as `UnresolvedText`.
 # That is the subset GitHub workflow files use in practice.
 # ---------------------------------------------------------------------------
 
+_QUOTED_SCALAR = re.compile(r""" "(?:[^"\\]|\\.)*" | '(?:[^']|'')*' """, re.X)
+# YAML double quotes support these escapes in addition to JSON's. Match every
+# backslash pair so that a literal backslash never starts a second escape.
+_KEY_ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{2}|U[0-9a-fA-F]{8}|.)")
+_YAML_ONLY_ESCAPES = {"0": "\0", "a": "\a", "v": "\v", "e": "\x1b", " ": " ",
+                      "\t": "\t", "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029"}
+_BLOCK_HEADER = re.compile(r"[|>](?:[-+][1-9]?|[1-9][-+]?)?")
+# Numeric spellings outside the reader's simple integer/decimal subset.
+# Keep their source text, but leave their rendered value open.
+_OTHER_NUMBER = re.compile(
+    r"[+-]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?(?:e[+-]?[0-9_]+)?"
+    r"|\.[0-9_]+(?:e[+-]?[0-9_]+)?|0x[0-9a-f_]+|0o[0-7_]+|0b[01_]+|\.inf|\.nan)",
+    re.I)
+
+
 def _strip_comment(text):
-    out, quote = [], None
-    for i, ch in enumerate(text):
-        if quote:
-            if ch == quote:
-                quote = None
-        elif ch in ("'", '"') and (i == 0 or text[i - 1] in " \t:[{,-"):
-            quote = ch
-        elif ch == "#" and (i == 0 or text[i - 1] in " \t"):
-            break
-        out.append(ch)
-    return "".join(out).rstrip()
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch in ("'", '"') and (i == 0 or text[i - 1] in " \t:[{,-"):
+            quoted = _QUOTED_SCALAR.match(text, i)
+            if quoted is None:
+                break  # The rest of this line may be inside a multiline quote.
+            i = quoted.end()
+            continue
+        if ch == "#" and (i == 0 or text[i - 1] in " \t"):
+            return text[:i].rstrip()
+        i += 1
+    return text.rstrip()
+
+
+def _json_key_escape(match):
+    """Translate a YAML-only escape for json.loads, preserving JSON escapes."""
+    code = match[1]
+    if len(code) > 1:
+        point = int(code[1:], 16)
+        if point > 0x10ffff or 0xd800 <= point <= 0xdfff:
+            raise YamlError(f"invalid Unicode escape in mapping key: {match[0]}")
+        char = chr(point)
+    elif code in _YAML_ONLY_ESCAPES:
+        char = _YAML_ONLY_ESCAPES[code]
+    else:
+        return match[0]
+    return json.dumps(char)[1:-1]
 
 
 def _split_key(text):
     """Return (key, rest) if text is `key: rest` / `key:`, else None."""
     if text[:1] in ("'", '"'):
-        q = text[0]
-        end = text.find(q, 1)
-        while end != -1 and q == "'" and text[end + 1:end + 2] == "'":
-            end = text.find(q, end + 2)
-        if end == -1:
+        quoted = _QUOTED_SCALAR.match(text)
+        if quoted is None:
             return None
-        after = text[end + 1:].lstrip()
+        after = text[quoted.end():].lstrip()
         if not after.startswith(":"):
             return None
-        return _scalar(text[:end + 1]), after[1:].strip()
+        key = quoted.group()
+        # An approximate key would make an existing property look absent.
+        # Decode it exactly or let the reader report a parse error.
+        if key.startswith('"'):
+            key = json.loads(_KEY_ESCAPE.sub(_json_key_escape, key))
+        else:
+            key = _scalar(key)
+        return key, after[1:].strip()
     if text[:1] in ("[", "{"):
         return None
     depth = 0
@@ -148,7 +199,7 @@ def _split_key(text):
             depth += 1
         elif ch in "]}":
             depth -= 1
-        elif ch == ":" and depth == 0 and (i + 1 == len(text) or text[i + 1] in " \t"):
+        elif ch == ":" and depth == 0 and (i + 1 == len(text) or text[i + 1] in " \t\n"):
             if text.startswith("${{") and "}}" not in text[:i]:
                 continue
             return text[:i].strip(), text[i + 1:].strip()
@@ -159,15 +210,19 @@ def _scalar(text):
     t = text.strip()
     if not t:
         return None
+    if "\n" in t and t[0] not in "[{":
+        return UnresolvedText(t.replace("\n", " "))
     if t[0] == '"' and t.endswith('"') and len(t) >= 2:
         try:
             return json.loads(t)
         except ValueError:
-            return t[1:-1]
+            return UnresolvedText(t[1:-1])
     if t[0] == "'" and t.endswith("'") and len(t) >= 2:
         return t[1:-1].replace("''", "'")
     if t[0] in "[{":
         return _flow(t)
+    if t[0] in "&*!'\"" or _BLOCK_HEADER.fullmatch(t):
+        return UnresolvedText(t)
     # YAML 1.2 core schema only: `on`/`yes`/`no` stay strings.
     if t in ("true", "True", "TRUE"):
         return True
@@ -175,32 +230,39 @@ def _scalar(text):
         return False
     if t.lower() in ("null", "~"):
         return None
-    if re.fullmatch(r"-?\d+", t):
+    if re.fullmatch(r"-?[0-9]+", t):
         return int(t)
-    if re.fullmatch(r"-?\d+\.\d+", t):
+    if re.fullmatch(r"-?[0-9]+\.[0-9]+", t):
         return float(t)
+    if _OTHER_NUMBER.fullmatch(t):
+        return UnresolvedText(t)
     return t
 
 
 def _flow_split(inner):
-    items, depth, quote, cur = [], 0, None, []
-    for ch in inner:
-        if quote:
-            cur.append(ch)
-            if ch == quote:
-                quote = None
+    items, depth, cur = [], 0, []
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch in "'\"" and (i == 0 or inner[i - 1] in " \t\n:[{,"):
+            quoted = _QUOTED_SCALAR.match(inner, i)
+            if quoted is None:
+                cur.append(inner[i:])
+                break
+            cur.append(quoted.group())
+            i = quoted.end()
             continue
-        if ch in "'\"":
-            quote = ch
-        elif ch in "[{":
+        if ch in "[{":
             depth += 1
         elif ch in "]}":
             depth -= 1
         elif ch == "," and depth == 0:
             items.append("".join(cur).strip())
             cur = []
+            i += 1
             continue
         cur.append(ch)
+        i += 1
     if "".join(cur).strip():
         items.append("".join(cur).strip())
     return items
@@ -252,6 +314,10 @@ class _Reader:
             return self.sequence(indent)
         if _split_key(first[1]) is None:
             self.i += 1
+            if _BLOCK_HEADER.fullmatch(first[1]):
+                # A standalone header (including `- >-`) may have body
+                # lines at the header's column.
+                return self.block_scalar(indent - 1, first[2], first[1])
             value = _scalar(first[1])
             if isinstance(value, str) and first[1][:1] not in "'\"":
                 value = self.continuation(value, indent - 1)
@@ -287,7 +353,7 @@ class _Reader:
                 raise YamlError(f"expected 'key:' at line {line[2] + 1}: {line[1]}")
             key, rest = kv
             self.i += 1
-            if rest[:1] in ("|", ">") and re.fullmatch(r"[|>][-+]?\d*", rest):
+            if _BLOCK_HEADER.fullmatch(rest):
                 out[key] = self.block_scalar(indent, line[2], rest)
             elif rest:
                 if rest[:1] in "[{" and not self._balanced(rest):
@@ -311,7 +377,9 @@ class _Reader:
 
     def join_flow(self, text):
         while not self._balanced(text) and self.peek() is not None:
-            text += " " + self.peek()[1]
+            # Retain line boundaries until scalar parsing. A multiline scalar
+            # may fold differently from the reader's space-joined text.
+            text += "\n" + self.peek()[1]
             self.i += 1
         return text
 
@@ -322,7 +390,7 @@ class _Reader:
             if nxt is None or nxt[0] <= indent or _split_key(nxt[1]) is not None \
                     or nxt[1].startswith("- "):
                 return value
-            value = f"{value} {nxt[1]}"
+            value = UnresolvedText(f"{value} {nxt[1]}")
             self.i += 1
 
     def block_scalar(self, indent, header_idx, header):
@@ -360,7 +428,9 @@ class _Reader:
                     parts.append(t)
             value = "".join(parts).rstrip("\n")
         # Chomping: `-` strips the final break, default (clip) keeps one.
-        return value if "-" in header or not value else value + "\n"
+        # This lightweight fold does not implement all YAML indentation and
+        # chomping rules. Preserve the text, but leave its exact value open.
+        return UnresolvedText(value if "-" in header or not value else value + "\n")
 
 
 def parse_yaml(text):
@@ -468,21 +538,280 @@ def job_display_name(job_id, job):
     return str(name) if name else job_id
 
 
-def is_required(job_id, job, required):
-    """Does this job produce a check-run whose context is a required check?"""
-    names = {job_id, job_display_name(job_id, job)}
-    for ctx in required:
-        for name in names:
-            if ctx == name or ctx.startswith(name + " (") or ctx.startswith(name + " / ") \
-                    or ctx.endswith(" / " + name):
-                return True
-            # Names with expressions (`test (${{ matrix.os }})`) — compare the
-            # literal prefix before the first expression.
-            if "${{" in name:
-                prefix = name.split("${{", 1)[0].rstrip(" (")
-                if prefix and ctx.startswith(prefix):
-                    return True
-    return False
+# The one expression a job name is rendered from here: a plain `matrix.<key>`.
+_MATRIX_REF = re.compile(r"\s*matrix\.([A-Za-z_][\w-]*)\s*", re.I)
+# Rendered names tried per job name (GitHub caps a matrix at 256 jobs); past
+# it the name is left unresolved.
+MAX_RENDERED_NAMES = 256
+# Matrix combinations enumerated per job before its legs are left unread.
+MAX_MATRIX_LEGS = 4096
+
+
+def _split_expressions(name):
+    """`name` as [literal, expression, literal, ...].
+
+    An expression ends at the first `}}` outside a quoted string (`'...'`,
+    with `''` for a quote), so `${{ format('{{{0}}}', matrix.os) }}` is one
+    expression. One that never ends runs to the end of the name, and is
+    returned as `?` so that it is never read as a reference.
+    """
+    parts, i = [], 0
+    while True:
+        start = name.find("${{", i)
+        if start == -1:
+            parts.append(name[i:])
+            return parts
+        j, quoted = start + 3, False
+        while j < len(name) and (quoted or not name.startswith("}}", j)):
+            if name[j] == "'":
+                quoted = not quoted
+            j += 1
+        parts += [name[i:start], name[start + 3:j] if j < len(name) else "?"]
+        i = min(j + 2, len(name))
+
+
+def _matrix_refs(parts):
+    """The `matrix.<key>` each expression in `parts` is (lower-cased, since
+    expression property names are case-insensitive), None for any other."""
+    return [ref.group(1).lower() if ref else None
+            for ref in map(_MATRIX_REF.fullmatch, parts[1::2])]
+
+
+def _render_matrix_value(value):
+    """A matrix value as GitHub prints it in a job name; None if not a literal scalar."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        # Large integers and lossy or exponential float formatting are not
+        # established by this reader's number-to-string conversion.
+        return str(value) if abs(value) < 2**53 else None
+    if isinstance(value, float):
+        rendered = format(value, ".15g")  # `3.10` prints as `3.1`
+        if not math.isfinite(value) or "e" in rendered or float(rendered) != value or rendered == "-0":
+            return None
+        return rendered
+    if isinstance(value, UnresolvedText):
+        return None
+    if isinstance(value, str) and "${{" not in value:
+        return value
+    return None
+
+
+def _job_matrix(job):
+    strategy = job.get("strategy") if isinstance(job, dict) else None
+    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+    return matrix if isinstance(matrix, dict) else None
+
+
+def _matrix_values(job, key):
+    """Every string `${{ matrix.<key> }}` might print in this job, or None when
+    that cannot be read from the file (the matrix, the key's list or `include`
+    is an expression, a value is not a scalar, the key is defined nowhere).
+
+    This is a deliberate superset, used only to say a name is *possible*:
+    `exclude` is ignored, and a key that some leg may lack counts as printing
+    empty — a leg `include` adds without it, or an original leg an `include`
+    entry that defines it does not extend. `_matrix_legs` gives the real legs.
+    """
+    matrix = _job_matrix(job)
+    if matrix is None:
+        return None
+    include = matrix.get("include")
+    if include is None:
+        include = []
+    if not isinstance(include, list) or not all(isinstance(leg, dict) for leg in include):
+        return None
+
+    def lookup(mapping, skip=()):  # expression property names are case-insensitive
+        return [v for k, v in mapping.items() if k not in skip and str(k).lower() == key.lower()]
+
+    own = lookup(matrix, skip=("include", "exclude"))
+    added = [lookup(leg) for leg in include]
+    if len(own) > 1 or any(len(hit) > 1 for hit in added) or not (own or any(added)):
+        return None
+    values = []
+    if own:
+        if not isinstance(own[0], list) or not own[0]:
+            return None
+        values += [_render_matrix_value(v) for v in own[0]]
+    else:
+        values.append("")  # an original leg that no `include` entry gives the key
+    for hit in added:
+        values.append(_render_matrix_value(hit[0]) if hit else "")
+    return None if None in values else sorted(set(values))
+
+
+def _matrix_legs(job):
+    """The legs GitHub runs for this job's matrix, each as {lower-cased key:
+    printed value}, or None when they cannot be read from the file (`include`
+    or `exclude` is not all literal scalars, or the matrix is too large to
+    enumerate). A value that cannot be read is None in its legs.
+
+    The original legs are the product of the matrix's own keys, less every leg
+    an `exclude` entry matches. Each `include` entry then extends every
+    original leg it does not contradict on an original key, and becomes a leg
+    of its own when it extends none.
+    """
+    matrix = _job_matrix(job)
+    if matrix is None:
+        return None
+    base, extra = {}, {"include": [], "exclude": []}
+    for key, value in matrix.items():
+        if key in extra:
+            if value is None:
+                continue
+            if not isinstance(value, list) or not all(isinstance(e, dict) for e in value):
+                return None
+            for entry in value:
+                leg = {str(k).lower(): _render_matrix_value(v) for k, v in entry.items()}
+                if None in leg.values() or len(leg) != len(entry):
+                    return None
+                extra[key].append(leg)
+            continue
+        if str(key).lower() in base:
+            return None
+        # A key whose list cannot be read still multiplies the legs: one
+        # unread value stands for however many it has.
+        base[str(key).lower()] = ([_render_matrix_value(v) for v in value]
+                                  if isinstance(value, list) and value else [None])
+    unread = {k for k, values in base.items() if None in values}
+    if any(unread & set(entry) for entries in extra.values() for entry in entries):
+        return None  # whether the entry matches a leg depends on a value not read
+    if math.prod(len(v) for v in base.values()) > MAX_MATRIX_LEGS:
+        return None
+    legs = [dict(zip(base, combo)) for combo in itertools.product(*base.values())] if base else []
+    legs = [leg for leg in legs
+            if not any(e and all(leg.get(k) == v for k, v in e.items()) for e in extra["exclude"])]
+    originals = [dict(leg) for leg in legs]
+    alone = []
+    for entry in extra["include"]:
+        extended = False
+        for leg, original in zip(legs, originals):
+            if all(original[k] == v for k, v in entry.items() if k in original):
+                leg.update(entry)
+                extended = True
+        if not extended:
+            alone.append(dict(entry))
+    return legs + alone
+
+
+def _leg_names(parts, keys, job):
+    """Names the job's real matrix legs are known to report, or None when none
+    can be known: an expression is not a plain `matrix.<key>`, or the legs
+    cannot be read. A key a leg lacks prints empty there, and a leg with a
+    value that could not be read contributes no name."""
+    if None in keys:
+        return None
+    legs = _matrix_legs(job)
+    if legs is None:
+        return None
+    names = set()
+    for leg in legs:
+        text = list(parts)
+        text[1::2] = [leg.get(k, "") for k in keys]
+        if None not in text:
+            names.add("".join(text))
+    return names if len(names) <= MAX_RENDERED_NAMES else None
+
+
+def _name_patterns(parts, keys, job):
+    """Regexes for every name the split job name `parts` might render to.
+
+    A `${{ matrix.<key> }}` whose values are literals in the job's matrix is
+    rendered once per value, in every combination — a superset of the real
+    legs (see `_matrix_values`). Any other expression is unresolved, and
+    everything from the first such expression to the last matches anything.
+    """
+    values = {k: _matrix_values(job, k) for k in set(keys) if k}
+    values = {k: v for k, v in values.items() if v is not None}
+    if math.prod(len(v) for v in values.values()) > MAX_RENDERED_NAMES:
+        values = {}
+    order = sorted(values)
+    patterns = []
+    for combo in itertools.product(*(values[k] for k in order)):
+        chosen = dict(zip(order, combo))
+        text = list(parts)
+        text[1::2] = [chosen.get(k) for k in keys]  # None where unresolved
+        gaps = [i for i, t in enumerate(text) if t is None]
+        if gaps:
+            patterns.append(re.escape("".join(text[:gaps[0]])) + ".*"
+                            + re.escape("".join(text[gaps[-1] + 1:])))
+        else:
+            patterns.append(re.escape("".join(text)))
+    return patterns
+
+
+def _context_fits(ctx, name_pattern):
+    """Is `ctx` a check context of a job whose name matches `name_pattern`?
+
+    A context is the job's name, the name plus ` (matrix values)` or
+    ` / <called job>`, or `<caller job> / ` plus the name.
+    """
+    return re.fullmatch(rf"(?:{name_pattern})(?: \(.*| / .*)?|.* / (?:{name_pattern})",
+                        ctx, re.S) is not None
+
+
+class UnreadJob(dict):
+    """A job whose definition the reader cannot establish (an anchored, aliased
+    or tagged mapping). It has no properties to read, but its name is open."""
+
+
+# Stands for every job when the `jobs` mapping itself cannot be read.
+UNREAD_JOBS_ID = "(unread jobs)"
+
+
+def _job(value):
+    if isinstance(value, UnresolvedText):
+        return UnreadJob()
+    return value if isinstance(value, dict) else {}
+
+
+def required_match(job_id, job, required):
+    """How this job's check-runs relate to the required contexts, as
+    (state, contexts that matched):
+
+    "required"  a context is a name the job reports: a literal name, or one a
+                real leg of its matrix renders;
+    "possible"  a context fits the job's name, but the workflow file does not
+                settle that the job reports it — the name holds an expression
+                that cannot be resolved, uses a YAML scalar the reader cannot
+                establish, belongs to a job it cannot read, or renders to it only for a matrix combination that is
+                not a known leg;
+    None        no context can be this job — a proven nonmatch.
+    """
+    names = {job_id: False}
+    own = job.get("name") if isinstance(job, dict) else None
+    if own or isinstance(own, UnresolvedText):
+        names.setdefault(str(own), isinstance(own, UnresolvedText))
+    if isinstance(job, UnreadJob):
+        names.setdefault("*", True)  # any name: its `name:` was not read
+    proven, possible = [], []
+    for name, unread in sorted(names.items()):
+        if unread:
+            # The reader could not establish the name's exact text.
+            real, patterns, prefix = None, [".*"], ""
+        elif "${{" in name:
+            parts = _split_expressions(name)
+            keys = _matrix_refs(parts)
+            # The name as written stays a name the job reports, as it was
+            # before #1425: a leg skipped before its matrix expands reports it.
+            real = {name} | (_leg_names(parts, keys, job) or set())
+            patterns = _name_patterns(parts, keys, job)
+            # The literal text before the first expression is enough for a
+            # match (`test (${{ matrix.os }})` against `test (ubuntu)`).
+            prefix = name.split("${{", 1)[0].rstrip(" (")
+        else:
+            real, patterns, prefix = {name}, [], ""
+        for ctx in required:
+            if any(_context_fits(ctx, re.escape(n)) for n in real or ()) \
+                    or (prefix and ctx.startswith(prefix)):
+                proven.append(ctx)
+            elif any(_context_fits(ctx, p) for p in patterns):
+                possible.append(ctx)
+    for state, contexts in (("required", proven), ("possible", possible)):
+        if contexts:
+            return state, sorted(set(contexts))
+    return None, []
 
 
 class Workflow:
@@ -499,8 +828,10 @@ class Workflow:
         self.name = _text(doc.get("name")) or Path(path).name
         self.on = normalize_on(doc.get("on", doc.get(True)))
         jobs = doc.get("jobs")
-        self.jobs = {str(k): (v if isinstance(v, dict) else {}) for k, v in (jobs or {}).items()} \
-            if isinstance(jobs, dict) else {}
+        if isinstance(jobs, UnresolvedText):
+            self.jobs = {UNREAD_JOBS_ID: UnreadJob()}
+        else:
+            self.jobs = {str(k): _job(v) for k, v in jobs.items()} if isinstance(jobs, dict) else {}
 
     def steps(self, job):
         return [s for s in _as_list(job.get("steps")) if isinstance(s, dict)]
@@ -587,14 +918,32 @@ def analyze(workflows, root_files, required, default_branch="main", partial=Fals
 
 
 def _required_jobs(wf, required):
-    if required is None:
-        return []
-    return [jid for jid, job in wf.jobs.items() if is_required(jid, job, required)]
+    """(job ids that are required checks, {job id: contexts it may be} for
+    jobs whose unresolved name leaves that open)."""
+    proven, possible = [], {}
+    for jid, job in wf.jobs.items():
+        state, contexts = required_match(jid, job, required or [])
+        if state == "required":
+            proven.append(jid)
+        elif state == "possible":
+            possible[jid] = contexts
+    return proven, possible
+
+
+def _unresolved_names(wf, possible):
+    """The clause both path findings use for jobs that only might be required."""
+    jobs = ", ".join(f"`{j}` (named `{job_display_name(j, wf.jobs[j])}`)" for j in possible)
+    contexts = sorted({c for found in possible.values() for c in found})
+    shown = ", ".join(f"`{c}`" for c in contexts[:3])
+    if len(contexts) > 3:
+        shown += f" (+{len(contexts) - 3} more)"
+    return (f"job(s) {jobs} have a name that the workflow file does not settle and "
+            f"could report as required check(s) {shown}")
 
 
 def _path_findings(wf, root_files, required, required_known):
     out = []
-    req_jobs = _required_jobs(wf, required)
+    req_jobs, maybe_jobs = _required_jobs(wf, required)
     wf_filtered = [e for e in wf.pr_events
                    if wf.on[e].get("paths") is not None or wf.on[e].get("paths-ignore") is not None]
 
@@ -608,21 +957,37 @@ def _path_findings(wf, root_files, required, required_known):
             "are REQUIRED status checks — a PR that touches none of the paths never gets that "
             "status and is blocked forever",
             "Remove the workflow-level `paths:`/`paths-ignore:`. " + JOB_LEVEL_FILTER))
-    elif wf_filtered and not required_known:
+    elif wf_filtered and (maybe_jobs or not required_known):
+        # Nothing proves a job here required, and nothing rules it out either:
+        # a job name that could not be resolved, an unread source, or both.
+        why, verify = [], []
+        if maybe_jobs:
+            why.append(_unresolved_names(wf, maybe_jobs))
+            verify.append("A required check among the names those job(s) report on a PR "
+                          "(`gh pr checks <PR>`) confirms the match. Its absence from one PR "
+                          "rules nothing out, since the name can differ from run to run: treat "
+                          "the job(s) as required until every name they can report is known.")
+        if not required_known:
+            why.append("required checks could not be (fully) read")
+            verify.append("Verify in the branch protection / ruleset settings that no job in "
+                          "this workflow is a required check.")
         out.append(finding(
             "unverified-required-check-paths", "medium", "required-check", wf,
-            f"workflow-level `{wf_filtered[0]}` path filter, but required checks could not be "
-            "(fully) read — if any job here is a required check, a PR that touches none of the "
+            f"workflow-level `{wf_filtered[0]}` path filter, but {' and '.join(why)} — if any "
+            "job here is a required check, a PR that touches none of the "
             "paths never gets that status and is blocked forever",
-            "Verify in the branch protection / ruleset settings that no job in this workflow is a "
-            "required check. If one is, remove the workflow-level `paths:`/`paths-ignore:`. "
+            " ".join(verify) + " If one is, remove the workflow-level `paths:`/`paths-ignore:`. "
             + JOB_LEVEL_FILTER))
 
     # Change relevance: PR-triggered, no filter at any level.
     if wf.pr_events and not wf_filtered and not wf.uses_job_level_filter() and wf.jobs:
-        if req_jobs or not required_known:
-            why = ("contains required check(s) " + ", ".join(f"`{j}`" for j in req_jobs)
-                   if req_jobs else "required checks could not be (fully) read, so assume it may be required")
+        if req_jobs or maybe_jobs or not required_known:
+            if req_jobs:
+                why = "contains required check(s) " + ", ".join(f"`{j}`" for j in req_jobs)
+            elif maybe_jobs:
+                why = "may contain a required check — " + _unresolved_names(wf, maybe_jobs)
+            else:
+                why = "required checks could not be (fully) read, so assume it may be required"
             rec = f"Workflow {why}: do NOT add workflow-level `paths:`. " + JOB_LEVEL_FILTER
         else:
             rec = ("No job here is a required check, so a workflow-level filter is safe. Add "
@@ -1323,12 +1688,143 @@ def _pr_files(gh, repo, number):
         page += 1
 
 
+def _same_head_repo(run, pr_head):
+    """Compare repository ids when both report one, else full names.
+
+    Return None if there is insufficient evidence to compare the repositories.
+    """
+    run_repo, pr_repo = run.get("head_repository") or {}, pr_head.get("repo") or {}
+    run_id, pr_id = run.get("head_repository_id") or run_repo.get("id"), pr_repo.get("id")
+    if run_id and pr_id:
+        return run_id == pr_id
+    if run_repo.get("full_name") and pr_repo.get("full_name"):
+        return run_repo["full_name"] == pr_repo["full_name"]
+    return None
+
+
+def _pr_commits(gh, repo, number):
+    """One PR's commit SHAs and whether the list establishes absence of other SHAs."""
+    shas, page = set(), 1
+    while True:
+        try:
+            batch = gh.api(f"repos/{repo}/pulls/{number}/commits"
+                           f"?per_page={PR_COMMITS_PER_PAGE}&page={page}")
+        except ApiError:
+            return shas, False
+        if not isinstance(batch, list):
+            return shas, False
+        shas.update(c.get("sha") for c in batch)
+        if (page - 1) * PR_COMMITS_PER_PAGE + len(batch) >= PR_COMMITS_API_LIMIT:
+            return shas, False
+        if len(batch) < PR_COMMITS_PER_PAGE:
+            return shas, True
+        page += 1
+
+
+def _pr_candidates(gh, repo, run, cache):
+    """All PRs for the run's head (when filterable), or None on an incomplete read.
+
+    Cache each listing across runs. With only a repository id, the unfiltered
+    listing is needed to find matching heads; the id is checked by _tied_pr.
+    """
+    branch = run.get("head_branch")
+    run_repo = run.get("head_repository") or {}
+    name = run_repo.get("full_name")
+    if not run.get("head_sha") or not branch or not (name or run.get("head_repository_id") or run_repo.get("id")):
+        return None
+    endpoint = f"repos/{repo}/pulls?state=all&sort=created&direction=asc&per_page={PR_LIST_PER_PAGE}"
+    if name:
+        head = name.split("/", 1)[0] + ":" + branch
+        endpoint += "&head=" + quote(head, safe="")
+    if endpoint not in cache:
+        candidates, page = [], 1
+        while True:
+            try:
+                batch = gh.api(f"{endpoint}&page={page}")
+            except ApiError:
+                batch = None
+            if not isinstance(batch, list):
+                cache[endpoint] = None
+                break
+            candidates.extend(batch)
+            if len(batch) < PR_LIST_PER_PAGE:
+                cache[endpoint] = candidates
+                break
+            page += 1
+    return cache[endpoint]
+
+
+def _tied_pr(gh, repo, run, candidates, cache, allows_closed):
+    """Match the run's head to a unique PR that could have triggered it.
+
+    A candidate with incomplete evidence may still fit and prevent a unique match.
+    """
+    sha = run.get("head_sha")
+    run_created = _ts(run.get("created_at"))
+    if not sha or run_created is None or candidates is None:
+        return None
+    matches = []
+    for pr in candidates:
+        head, number = pr.get("head") or {}, pr.get("number")
+        if head.get("ref") != run.get("head_branch"):
+            continue
+        pr_created = _ts(pr.get("created_at"))
+        if pr_created is not None and pr_created > run_created:
+            continue
+        pr_ended = _ts(pr.get("merged_at"))
+        if pr_ended is None and pr.get("state") == "closed":
+            pr_ended = _ts(pr.get("closed_at"))
+        # Default PR activities require an open PR, but a workflow explicitly
+        # listening for closed can create a run after the PR has ended.
+        if not allows_closed and pr_ended is not None and pr_ended < run_created:
+            continue
+        same_repo = _same_head_repo(run, head)
+        if same_repo is False:
+            continue
+        if same_repo is None or not number:
+            return None
+        if head.get("sha") != sha:
+            if number not in cache:
+                cache[number] = _pr_commits(gh, repo, number)
+            commits, complete = cache[number]
+            if sha not in commits:
+                if complete:
+                    continue
+                return None
+        if pr_created is None:
+            return None
+        matches.append(number)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _single_pr_number(numbers):
+    """Accept a single distinct, valid PR number."""
+    numbers = set(numbers)
+    if len(numbers) == 1:
+        number = numbers.pop()
+        if isinstance(number, int) and number > 0:
+            return number
+    return None
+
+
+def _pr_number(run):
+    """The one PR verified by gather_history, else the one attached to the run."""
+    if "_prs" in run:
+        return _single_pr_number(run["_prs"])
+    return _single_pr_number(p.get("number") for p in run.get("pull_requests") or [])
+
+
 def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30,
                    default_branch=None, main_sample=MAIN_JOBS_SAMPLE, workflows=None):
     """Recent runs, per-workflow runner-minutes, default-branch stats, per-PR changed files.
 
     `prFiles` holds only the sampled PRs whose file list settles the
     documentation-only question (see `_pr_files`); the rest stay unclassified.
+
+    Each PR-event run leaves with `_prs`, containing its one verified PR
+    number: the single number attached to it, or the one PR that corroborates
+    it (see `_tied_pr`). An ambiguous or untied run keeps an empty list and
+    is left out of both PR estimates.
 
     With `workflows`, up to `max_runs` completed runs are sampled PER WORKFLOW
     (so a cheap, bursty workflow cannot crowd out an expensive one) and each
@@ -1338,10 +1834,13 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
     """
     since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
     runs, totals, caps = [], {}, {}
+    closed_triggers = set()
     for wf in workflows or []:
         path = getattr(wf, "path", "")
         if getattr(wf, "error", None) or not path:
             continue
+        closed_triggers.update((path, event) for event in wf.pr_events
+                               if "closed" in _as_list(wf.on[event].get("types")))
         try:
             wf_runs, total = _list_runs(
                 gh, repo, f"repos/{repo}/actions/workflows/{Path(path).name}/runs", max_runs, since)
@@ -1403,27 +1902,23 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
                           for k, v in sorted(job_minutes.items())},
             "sampledRuns": sampled,
         }
-    # A run's `pull_requests` array is emptied once its PR merges and the
-    # branch is deleted, so fall back to one listing of recent PRs and map the
-    # run's head branch to a PR number.
-    by_branch = {}
-    if any(r.get("event") in ("pull_request", "pull_request_target") and not r.get("pull_requests")
-           for r in runs):
-        try:
-            for pr in gh.api(f"repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=100") or []:
-                by_branch.setdefault((pr.get("head") or {}).get("ref"), pr.get("number"))
-        except ApiError:
-            pass
+    # A merged PR may lose its attached numbers once its branch is deleted.
+    # Search the complete candidate listing in that case; multiple attached
+    # PR numbers are themselves ambiguous and cannot identify a triggering PR.
+    listing_cache, commit_cache = {}, {}
     pr_files, pr_numbers = {}, []
     for run in runs:
         if run.get("event") in ("pull_request", "pull_request_target"):
-            nums = [pr.get("number") for pr in run.get("pull_requests") or []]
-            if not nums and by_branch.get(run.get("head_branch")):
-                nums = [by_branch[run["head_branch"]]]
-            run["_prs"] = nums
-            for number in nums:
-                if number not in pr_numbers:
-                    pr_numbers.append(number)
+            attached = run.get("pull_requests") or []
+            if attached:
+                number = _single_pr_number(pr.get("number") for pr in attached)
+            else:
+                candidates = _pr_candidates(gh, repo, run, listing_cache)
+                allows_closed = (_run_path(run), run["event"]) in closed_triggers
+                number = _tied_pr(gh, repo, run, candidates, commit_cache, allows_closed)
+            run["_prs"] = [number] if number else []
+            if number and number not in pr_numbers:
+                pr_numbers.append(number)
     for number in pr_numbers[:pr_sample]:
         files = _pr_files(gh, repo, number)
         if files is not None:
@@ -1461,8 +1956,7 @@ def estimate(findings, history):
             doc_only = 0
             known = 0
             for r in pr_runs:
-                nums = r.get("_prs") or [p.get("number") for p in r.get("pull_requests") or []]
-                files = next((history["prFiles"][n] for n in nums if n in history["prFiles"]), None)
+                files = history["prFiles"].get(_pr_number(r))
                 if files is None:
                     continue
                 known += 1
@@ -1473,17 +1967,24 @@ def estimate(findings, history):
                 # measured, so there is nothing to scale below either.
                 f["estMinutesSaved"] = None
                 f["estNote"] = (f"not measured: none of the {len(pr_runs)} PR run(s) in the sample could "
-                                "be classified (changed-file list unreadable, incomplete or not sampled)")
+                                "be classified (changed-file list unreadable, incomplete or not sampled, "
+                                "or no PR verified for the run)")
                 continue
             f["estMinutesSaved"] = round(doc_only * per_run, 1)
             f["estNote"] = (f"{doc_only}/{known} classified PR runs touched only documentation files"
                             if pr_runs else "no PR runs of this workflow in the sample")
         elif f["measure"] == "superseded-pr-runs":
             pr_runs = sorted([r for r in runs if r.get("event") in ("pull_request", "pull_request_target")],
-                             key=lambda r: r.get("created_at", ""))
-            saved, count = 0.0, 0
+                             key=lambda r: r.get("created_at") or "")
+            saved, count, untied = 0.0, 0, 0
             for i, r in enumerate(pr_runs):
-                later = [x for x in pr_runs[i + 1:] if x.get("head_branch") == r.get("head_branch")]
+                number = _pr_number(r)
+                if number is None:
+                    untied += 1
+                    continue
+                # The recommended group is keyed by PR number, so only a newer
+                # run of the same PR would have cancelled this one.
+                later = [x for x in pr_runs[i + 1:] if _pr_number(x) == number]
                 if not later or r.get("conclusion") == "cancelled":
                     continue
                 nxt_created, end = _ts(later[0].get("created_at")), _ts(r.get("updated_at"))
@@ -1493,8 +1994,17 @@ def estimate(findings, history):
                     frac = min((end - nxt_created).total_seconds() / wall, 1.0)
                     saved += frac * per_run
                     count += 1
-            f["estMinutesSaved"] = round(saved, 1)
-            f["estNote"] = f"{count} PR run(s) kept running after a newer push to the same branch"
+            if pr_runs and untied == len(pr_runs):
+                # Every PR run was left out: no evidence either way is not a
+                # measured zero, any more than it is for the doc-only estimate.
+                f["estMinutesSaved"] = None
+                f["estNote"] = (f"not measured: none of the {len(pr_runs)} PR run(s) in the sample "
+                                "could be tied to one PR")
+            else:
+                f["estMinutesSaved"] = round(saved, 1)
+                f["estNote"] = f"{count} PR run(s) kept running after a newer push to the same PR"
+                if untied:
+                    f["estNote"] += f"; {untied} PR run(s) not tied to one PR left out"
             if f["id"] == "missing-concurrency" and main and main["replay"]["estMinutesSaved"] is not None:
                 # Disjoint population (default-branch push runs): safe to add.
                 f["estDefaultBranchMinutes"] = main["replay"]["estMinutesSaved"]
