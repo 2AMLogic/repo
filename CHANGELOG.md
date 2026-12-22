@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+## 0.29.49 (2026-12-22)
+
+- **`/repo:optimize-ci` counts a renamed file at both its previous and its current path before counting its runs as documentation-only (#1463).** `repo-optimize-ci.py report` kept only each changed-file record's `filename`, and the files endpoint gives a renamed file its origin only as `previous_filename`, so a PR that moved a root-level Python file into `docs/` was reported as `1/1 classified PR runs touched only documentation files` and its run's minutes were credited to `unfiltered-pr-workflow` as avoidable, the same as a rename wholly inside `docs/`. A changed-file record now contributes its `previous_filename` beside its `filename` when it carries one, a non-documentation path at either end settles the PR on the page where it is read (no later page is requested), and paging and the endpoint's 3000-file limit still count records, since one rename names two paths: 2900 documentation renames are still a complete list. A move from `docs/tool.py` to `tool.py` earns zero minutes. A rename between two documentation paths earns full credit. Four new tests in `test_optimize_ci.py` send rename records through the six-minute fixture; two fail against the unmodified helper, and two hold the record-counted limit and the followed page, which a destination-only reader already passed.
+
 ## 0.29.48 (2026-12-22)
 
-- `/repo:update-tools` escapes pipes in the unavailable linked `VERSION` path (#1445). A link root named with a pipe no longer splits the report row into five cells: the Status cell keeps the channel, the consumer minimum and the host-update guidance, and the lookup still uses the literal path.
+- **`/repo:optimize-ci` no longer reports a `push` trigger it could not read as running on every branch (#1497).** The built-in YAML reader in `repo-optimize-ci.py` keeps an anchored, aliased or tagged mapping as unresolved text, and `normalize_on()` replaced the text with an empty event configuration. For `on: {pull_request: null, push: &p {branches: [main]}}` the `duplicate-push-pr` rule therefore saw no `branches`, `branches-ignore` or `tags` filter, reported that every same-repository PR commit runs twice, and recommended the branch restriction the file already contained. The rule now requires a readable `push` configuration before it reads absent filter keys as an unfiltered push: an anchored, aliased or tagged `push` mapping, or one with a key the reader cannot resolve, emits no `duplicate-push-pr` finding for `pull_request` or `pull_request_target`. A `push` mapping anchored on its own line before its filter still stops the reader, and that `unparseable-workflow` finding is the only one. A readable unfiltered `push` — null, an empty mapping, or an event in a list — beside a PR trigger keeps `duplicate-push-pr` with its recommendation and `duplicate-push-runs` measure, and a readable `branches`, `branches-ignore` or tag-only filter still suppresses it.
 
 ## 0.29.47 (2026-12-22)
 
