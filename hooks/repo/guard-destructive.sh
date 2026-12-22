@@ -7568,22 +7568,14 @@ extract_rm_targets() {
             if (cw_base(cw_unq(rt[p])) == "rm") return p
         return 0
     }
-    # A redirection is neither a command word nor an operand: take it out of
-    # toks[1..m] and return the new count. SW_REDIR[j] is where word j has its
-    # first unquoted < or >. The text in front of it stays as a word unless it
-    # is the descriptor prefix of the operator. The target is the rest of the
-    # word or, after a bare operator, the next word. A bare operator ending
-    # the segment has its target behind the & or | that ml_segment() split on.
-    function rm_drop_redirs(toks, m,    j, n, w, pre) {
+    # Remove each redirection operator and its destination. The lexer emits
+    # both as separate tokens even when the next redirection touches them.
+    function rm_drop_redirs(toks, m,    j, n) {
         n = 0
         for (j = 1; j <= m; j++) {
-            w = toks[j]
-            if (!(j in SW_REDIR)) { toks[++n] = w; continue }
-            pre = substr(w, 1, SW_REDIR[j] - 1)
-            if (pre != "" && pre !~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})$/) toks[++n] = pre
-            w = substr(w, SW_REDIR[j])
-            sub(/^(<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)/, "", w)
-            if (w == "" && j < m && toks[j + 1] != ")") j++
+            if (j in SW_REDIR) {
+                if (j < m && !((j + 1) in SW_REDIR) && toks[j + 1] != ")") j++
+            } else toks[++n] = toks[j]
         }
         for (j = n + 1; j <= m; j++) delete toks[j]
         return n
@@ -9761,9 +9753,9 @@ function cd_seg_class(mseg,   off, cm, j) {
 # With first_seg and the segment kinds, read from that offset in the original buffer
 # through its first outer separator. SW_LAST includes all the inner fragments.
 # Expose unquoted grouping tokens and collect live arithmetic for path proofs.
-# group_tokens also exposes group delimiters in an isolated segment, and
-# records in SW_REDIR[k] where word k has its first unquoted redirection
-# operator. A process substitution is part of its word and is not recorded.
+# group_tokens also exposes group delimiters in an isolated segment and emits
+# each redirection operator as a token marked in SW_REDIR. Process substitutions
+# stay in their word.
 function shell_words(s, W, first_seg, kinds, group_tokens,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, closer, arith, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
@@ -9856,8 +9848,16 @@ function shell_words(s, W, first_seg, kinds, group_tokens,   n, i, c, nx, w, cnt
             w = w c
             continue
         }
-        if (group_tokens && lvl == 0 && q == "" && (c == "<" || c == ">") && !((cnt + 1) in SW_REDIR))
-            SW_REDIR[cnt + 1] = length(w) + 1
+        if (group_tokens && lvl == 0 && q == "" && (c == "<" || c == ">")) {
+            # An unquoted descriptor touching the operator belongs to it.
+            if (w != "" && w !~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})$/) W[++cnt] = w
+            match(substr(s, i, 3), /^(<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)/)
+            W[++cnt] = substr(s, i, RLENGTH)
+            SW_REDIR[cnt] = 1
+            i += RLENGTH - 1
+            w = ""; inw = 0
+            continue
+        }
         w = w c
     }
     if (inw) W[++cnt] = w
@@ -11410,6 +11410,7 @@ function cw_base(w,   k) {
 # (" --a --b ") long options without / with a required argument. Returns the
 # index of the first non-option token, or -1 on an unmodelled option. Tokens
 # are already unquoted. opts records flags and (option, operand) pairs.
+# A short option with an operand records the index of its value token.
 function cw_skip_opts(toks, m, j, sflag, sarg, lflag, larg, opts,   t, k, c, n, name, eq, value) {
     while (j <= m) {
         t = toks[j]
@@ -11439,7 +11440,7 @@ function cw_skip_opts(toks, m, j, sflag, sarg, lflag, larg, opts,   t, k, c, n, 
                 # Argument is the rest of this token, or the next token.
                 if (k == n) { j++; value = toks[j] }
                 else value = substr(t, k + 1)
-                opts["-" c, value] = 1
+                opts["-" c, value] = j
                 break
             }
             opts["unknown"] = j
@@ -11496,17 +11497,23 @@ function cw_rm_unstable(t,   n, i, c, q, SQ, DQ, BQ) {
     }
     return (q != "")
 }
-function cw_resolve(toks, m, rm_scan,   j, k) {
-    j = cw_resolve_raw(toks, m, rm_scan)
+function cw_resolve(toks, m, rm_scan,   j, k, t, literal_placeholder) {
+    j = cw_resolve_raw(toks, m, rm_scan, literal_placeholder)
     if (j <= 0) return j
-    for (k = 1; k < j; k++)
-        if (rm_scan ? cw_rm_unstable(toks[k]) : cw_tok_unsafe(toks[k])) return -1
+    for (k = 1; k < j; k++) {
+        t = toks[k]
+        # The empty braces in xargs -I{} or -I {} are literal shell text.
+        if ((k in literal_placeholder) && !("dynamic_prefix" in literal_placeholder))
+            sub(/\{\}$/, "", t)
+        if (rm_scan ? cw_rm_unstable(t) : cw_tok_unsafe(t)) return -1
+    }
     return j
 }
-function cw_resolve_raw(toks, m, rm_scan,   j, t, b, nj, k, words, opts) {
+function cw_resolve_raw(toks, m, rm_scan, literal_placeholder,   j, t, b, nj, k, words, opts, opt, parts, first_replacement) {
     for (j = 1; j <= m; j++) words[j] = cw_unq(toks[j])
     j = 1
     while (j <= m) {
+        if (first_replacement && j >= first_replacement) literal_placeholder["dynamic_prefix"] = 1
         t = toks[j]
         if (t == "") { j++; continue }
         if (cw_assignment(t)) { j++; continue }
@@ -11520,6 +11527,19 @@ function cw_resolve_raw(toks, m, rm_scan,   j, t, b, nj, k, words, opts) {
         if (rm_scan) split("", opts)
         nj = cw_after_launcher(words, m, j, b, opts)
         if (nj <= j) return nj
+        if (first_replacement && nj > first_replacement) literal_placeholder["dynamic_prefix"] = 1
+        if (rm_scan && b == "xargs") {
+            # A replacement in a later launcher option or command word can
+            # change the command position. Keep the usual ambiguity check then.
+            for (opt in opts) {
+                split(opt, parts, SUBSEP)
+                if (parts[1] != "-I" || parts[2] == "") continue
+                if (parts[2] == "{}") literal_placeholder[opts[opt]] = 1
+                for (k = nj; k <= m && (!first_replacement || k < first_replacement); k++) {
+                    if (index(words[k], parts[2])) { first_replacement = k; break }
+                }
+            }
+        }
         if (rm_scan && ((b == "sudo" && (("-l" in opts) || ("--list" in opts))) ||
             (b == "command" && (("-v" in opts) || ("-V" in opts))))) {
             for (k = j; k < nj; k++)

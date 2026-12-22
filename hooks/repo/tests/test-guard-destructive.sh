@@ -1916,6 +1916,12 @@ assert_allow "rm-scope #1507: stderr redirection in an if/then body is not a tar
     'if true; then rm -f build/stale 2> /dev/null; fi' "$REPO_ROOT"
 assert_allow "rm-scope #1507: stderr redirection inside a subshell group is not a target" \
     '(rm -f build/stale 2> /dev/null)' "$REPO_ROOT"
+assert_allow "rm-scope #1507: adjacent input and output redirections in an if body" \
+    'if true; then rm -f build/stale <input> /dev/null; fi' "$REPO_ROOT"
+assert_allow "rm-scope #1507: xargs echo preview with an attached replacement string" \
+    'xargs -I{} echo rm -f /opt/archive/{}' "$REPO_ROOT"
+assert_allow "rm-scope #1507: xargs echo preview with a separate replacement string" \
+    'xargs -I {} echo rm -f /opt/archive/{}' "$REPO_ROOT"
 
 # ---- A redirection hides neither the operand in front of it nor the one
 # ---- behind it, and an option or value the shell still has to expand keeps
@@ -2031,6 +2037,18 @@ _rm1507_parser "a redirection glued to an operand ends the operand" \
     'rm -f build/stale>/dev/null' 'build/stale'
 _rm1507_parser "an operand behind a redirection is kept" \
     'rm -f build/a > /dev/null build/b' $'build/a\nbuild/b'
+_rm1507_parser "adjacent redirections with the input name attached" \
+    'if true; then rm -f build/stale <input> /dev/null; fi' 'build/stale'
+_rm1507_parser "adjacent redirections with the input name separate" \
+    'if true; then rm -f build/stale < input> /dev/null; fi' 'build/stale'
+_rm1507_parser "operands around chained redirections with a quoted input and append output" \
+    'rm -f build/a<"input>name">>log<more build/b' $'build/a\nbuild/b'
+_rm1507_parser "a local rm behind xargs still has an operand" \
+    'xargs -I{} rm -f build/{}' 'build/{}'
+_rm1507_parser "a replacement in a wrapped command word keeps the command ambiguous" \
+    'xargs -I{} env "{}" rm -f build/stale' 'build/stale'
+_rm1507_parser "a later replacement option can also change the wrapped command" \
+    'xargs -I{} -I CMD env CMD rm -f build/stale' 'build/stale'
 _rm1507_parser "a quoted or escaped angle bracket stays in its operand" \
     'rm -f "build/a > b" build/c\>d' $'"build/a > b"\nbuild/c\\>d'
 _rm1507_parser "a redirection in front of the command word does not hide the rm" \
