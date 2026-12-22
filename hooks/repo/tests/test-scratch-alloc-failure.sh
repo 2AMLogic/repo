@@ -38,6 +38,7 @@ MIGRATED_SUITES=(
     commands/repo/tests/test-release-notes-extraction.sh
     commands/repo/tests/test-release-preflight-branch.sh
     commands/repo/tests/test-release-push-atomic.sh
+    commands/repo/tests/test-release-reachable-tag.sh
     commands/repo/tests/test-release-selfcommit-arms.sh
     commands/repo/tests/test-release-version-citation-check.sh
     commands/repo/tests/test-repo-scrub-forks.sh
