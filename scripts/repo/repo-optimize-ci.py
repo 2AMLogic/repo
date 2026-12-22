@@ -37,7 +37,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
@@ -100,6 +100,10 @@ MAIN_JOBS_SAMPLE = 10
 # all, however many the PR changed.
 PR_FILES_PER_PAGE = 100
 PR_FILES_API_LIMIT = 3000
+# `pulls/N/commits` serves at most 100 commits a page and 250 in all.
+PR_COMMITS_PER_PAGE = 100
+PR_COMMITS_API_LIMIT = 250
+PR_LIST_PER_PAGE = 100
 # Findings whose estimate includes avoided default-branch runs. They describe
 # overlapping populations, so aggregation takes the largest, never the sum.
 DEFAULT_BRANCH_MEASURES = ("default-branch-overlap", "heavy-default-branch")
@@ -1684,12 +1688,143 @@ def _pr_files(gh, repo, number):
         page += 1
 
 
+def _same_head_repo(run, pr_head):
+    """Compare repository ids when both report one, else full names.
+
+    Return None if there is insufficient evidence to compare the repositories.
+    """
+    run_repo, pr_repo = run.get("head_repository") or {}, pr_head.get("repo") or {}
+    run_id, pr_id = run.get("head_repository_id") or run_repo.get("id"), pr_repo.get("id")
+    if run_id and pr_id:
+        return run_id == pr_id
+    if run_repo.get("full_name") and pr_repo.get("full_name"):
+        return run_repo["full_name"] == pr_repo["full_name"]
+    return None
+
+
+def _pr_commits(gh, repo, number):
+    """One PR's commit SHAs and whether the list establishes absence of other SHAs."""
+    shas, page = set(), 1
+    while True:
+        try:
+            batch = gh.api(f"repos/{repo}/pulls/{number}/commits"
+                           f"?per_page={PR_COMMITS_PER_PAGE}&page={page}")
+        except ApiError:
+            return shas, False
+        if not isinstance(batch, list):
+            return shas, False
+        shas.update(c.get("sha") for c in batch)
+        if (page - 1) * PR_COMMITS_PER_PAGE + len(batch) >= PR_COMMITS_API_LIMIT:
+            return shas, False
+        if len(batch) < PR_COMMITS_PER_PAGE:
+            return shas, True
+        page += 1
+
+
+def _pr_candidates(gh, repo, run, cache):
+    """All PRs for the run's head (when filterable), or None on an incomplete read.
+
+    Cache each listing across runs. With only a repository id, the unfiltered
+    listing is needed to find matching heads; the id is checked by _tied_pr.
+    """
+    branch = run.get("head_branch")
+    run_repo = run.get("head_repository") or {}
+    name = run_repo.get("full_name")
+    if not run.get("head_sha") or not branch or not (name or run.get("head_repository_id") or run_repo.get("id")):
+        return None
+    endpoint = f"repos/{repo}/pulls?state=all&sort=created&direction=asc&per_page={PR_LIST_PER_PAGE}"
+    if name:
+        head = name.split("/", 1)[0] + ":" + branch
+        endpoint += "&head=" + quote(head, safe="")
+    if endpoint not in cache:
+        candidates, page = [], 1
+        while True:
+            try:
+                batch = gh.api(f"{endpoint}&page={page}")
+            except ApiError:
+                batch = None
+            if not isinstance(batch, list):
+                cache[endpoint] = None
+                break
+            candidates.extend(batch)
+            if len(batch) < PR_LIST_PER_PAGE:
+                cache[endpoint] = candidates
+                break
+            page += 1
+    return cache[endpoint]
+
+
+def _tied_pr(gh, repo, run, candidates, cache, allows_closed):
+    """Match the run's head to a unique PR that could have triggered it.
+
+    A candidate with incomplete evidence may still fit and prevent a unique match.
+    """
+    sha = run.get("head_sha")
+    run_created = _ts(run.get("created_at"))
+    if not sha or run_created is None or candidates is None:
+        return None
+    matches = []
+    for pr in candidates:
+        head, number = pr.get("head") or {}, pr.get("number")
+        if head.get("ref") != run.get("head_branch"):
+            continue
+        pr_created = _ts(pr.get("created_at"))
+        if pr_created is not None and pr_created > run_created:
+            continue
+        pr_ended = _ts(pr.get("merged_at"))
+        if pr_ended is None and pr.get("state") == "closed":
+            pr_ended = _ts(pr.get("closed_at"))
+        # Default PR activities require an open PR, but a workflow explicitly
+        # listening for closed can create a run after the PR has ended.
+        if not allows_closed and pr_ended is not None and pr_ended < run_created:
+            continue
+        same_repo = _same_head_repo(run, head)
+        if same_repo is False:
+            continue
+        if same_repo is None or not number:
+            return None
+        if head.get("sha") != sha:
+            if number not in cache:
+                cache[number] = _pr_commits(gh, repo, number)
+            commits, complete = cache[number]
+            if sha not in commits:
+                if complete:
+                    continue
+                return None
+        if pr_created is None:
+            return None
+        matches.append(number)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _single_pr_number(numbers):
+    """Accept a single distinct, valid PR number."""
+    numbers = set(numbers)
+    if len(numbers) == 1:
+        number = numbers.pop()
+        if isinstance(number, int) and number > 0:
+            return number
+    return None
+
+
+def _pr_number(run):
+    """The one PR verified by gather_history, else the one attached to the run."""
+    if "_prs" in run:
+        return _single_pr_number(run["_prs"])
+    return _single_pr_number(p.get("number") for p in run.get("pull_requests") or [])
+
+
 def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30,
                    default_branch=None, main_sample=MAIN_JOBS_SAMPLE, workflows=None):
     """Recent runs, per-workflow runner-minutes, default-branch stats, per-PR changed files.
 
     `prFiles` holds only the sampled PRs whose file list settles the
     documentation-only question (see `_pr_files`); the rest stay unclassified.
+
+    Each PR-event run leaves with `_prs`, containing its one verified PR
+    number: the single number attached to it, or the one PR that corroborates
+    it (see `_tied_pr`). An ambiguous or untied run keeps an empty list and
+    is left out of both PR estimates.
 
     With `workflows`, up to `max_runs` completed runs are sampled PER WORKFLOW
     (so a cheap, bursty workflow cannot crowd out an expensive one) and each
@@ -1699,10 +1834,13 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
     """
     since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
     runs, totals, caps = [], {}, {}
+    closed_triggers = set()
     for wf in workflows or []:
         path = getattr(wf, "path", "")
         if getattr(wf, "error", None) or not path:
             continue
+        closed_triggers.update((path, event) for event in wf.pr_events
+                               if "closed" in _as_list(wf.on[event].get("types")))
         try:
             wf_runs, total = _list_runs(
                 gh, repo, f"repos/{repo}/actions/workflows/{Path(path).name}/runs", max_runs, since)
@@ -1764,27 +1902,23 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
                           for k, v in sorted(job_minutes.items())},
             "sampledRuns": sampled,
         }
-    # A run's `pull_requests` array is emptied once its PR merges and the
-    # branch is deleted, so fall back to one listing of recent PRs and map the
-    # run's head branch to a PR number.
-    by_branch = {}
-    if any(r.get("event") in ("pull_request", "pull_request_target") and not r.get("pull_requests")
-           for r in runs):
-        try:
-            for pr in gh.api(f"repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=100") or []:
-                by_branch.setdefault((pr.get("head") or {}).get("ref"), pr.get("number"))
-        except ApiError:
-            pass
+    # A merged PR may lose its attached numbers once its branch is deleted.
+    # Search the complete candidate listing in that case; multiple attached
+    # PR numbers are themselves ambiguous and cannot identify a triggering PR.
+    listing_cache, commit_cache = {}, {}
     pr_files, pr_numbers = {}, []
     for run in runs:
         if run.get("event") in ("pull_request", "pull_request_target"):
-            nums = [pr.get("number") for pr in run.get("pull_requests") or []]
-            if not nums and by_branch.get(run.get("head_branch")):
-                nums = [by_branch[run["head_branch"]]]
-            run["_prs"] = nums
-            for number in nums:
-                if number not in pr_numbers:
-                    pr_numbers.append(number)
+            attached = run.get("pull_requests") or []
+            if attached:
+                number = _single_pr_number(pr.get("number") for pr in attached)
+            else:
+                candidates = _pr_candidates(gh, repo, run, listing_cache)
+                allows_closed = (_run_path(run), run["event"]) in closed_triggers
+                number = _tied_pr(gh, repo, run, candidates, commit_cache, allows_closed)
+            run["_prs"] = [number] if number else []
+            if number and number not in pr_numbers:
+                pr_numbers.append(number)
     for number in pr_numbers[:pr_sample]:
         files = _pr_files(gh, repo, number)
         if files is not None:
@@ -1822,8 +1956,7 @@ def estimate(findings, history):
             doc_only = 0
             known = 0
             for r in pr_runs:
-                nums = r.get("_prs") or [p.get("number") for p in r.get("pull_requests") or []]
-                files = next((history["prFiles"][n] for n in nums if n in history["prFiles"]), None)
+                files = history["prFiles"].get(_pr_number(r))
                 if files is None:
                     continue
                 known += 1
@@ -1834,17 +1967,24 @@ def estimate(findings, history):
                 # measured, so there is nothing to scale below either.
                 f["estMinutesSaved"] = None
                 f["estNote"] = (f"not measured: none of the {len(pr_runs)} PR run(s) in the sample could "
-                                "be classified (changed-file list unreadable, incomplete or not sampled)")
+                                "be classified (changed-file list unreadable, incomplete or not sampled, "
+                                "or no PR verified for the run)")
                 continue
             f["estMinutesSaved"] = round(doc_only * per_run, 1)
             f["estNote"] = (f"{doc_only}/{known} classified PR runs touched only documentation files"
                             if pr_runs else "no PR runs of this workflow in the sample")
         elif f["measure"] == "superseded-pr-runs":
             pr_runs = sorted([r for r in runs if r.get("event") in ("pull_request", "pull_request_target")],
-                             key=lambda r: r.get("created_at", ""))
-            saved, count = 0.0, 0
+                             key=lambda r: r.get("created_at") or "")
+            saved, count, untied = 0.0, 0, 0
             for i, r in enumerate(pr_runs):
-                later = [x for x in pr_runs[i + 1:] if x.get("head_branch") == r.get("head_branch")]
+                number = _pr_number(r)
+                if number is None:
+                    untied += 1
+                    continue
+                # The recommended group is keyed by PR number, so only a newer
+                # run of the same PR would have cancelled this one.
+                later = [x for x in pr_runs[i + 1:] if _pr_number(x) == number]
                 if not later or r.get("conclusion") == "cancelled":
                     continue
                 nxt_created, end = _ts(later[0].get("created_at")), _ts(r.get("updated_at"))
@@ -1854,8 +1994,17 @@ def estimate(findings, history):
                     frac = min((end - nxt_created).total_seconds() / wall, 1.0)
                     saved += frac * per_run
                     count += 1
-            f["estMinutesSaved"] = round(saved, 1)
-            f["estNote"] = f"{count} PR run(s) kept running after a newer push to the same branch"
+            if pr_runs and untied == len(pr_runs):
+                # Every PR run was left out: no evidence either way is not a
+                # measured zero, any more than it is for the doc-only estimate.
+                f["estMinutesSaved"] = None
+                f["estNote"] = (f"not measured: none of the {len(pr_runs)} PR run(s) in the sample "
+                                "could be tied to one PR")
+            else:
+                f["estMinutesSaved"] = round(saved, 1)
+                f["estNote"] = f"{count} PR run(s) kept running after a newer push to the same PR"
+                if untied:
+                    f["estNote"] += f"; {untied} PR run(s) not tied to one PR left out"
             if f["id"] == "missing-concurrency" and main and main["replay"]["estMinutesSaved"] is not None:
                 # Disjoint population (default-branch push runs): safe to add.
                 f["estDefaultBranchMinutes"] = main["replay"]["estMinutesSaved"]

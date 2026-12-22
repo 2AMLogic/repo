@@ -13,7 +13,9 @@ Pinned contracts (the acceptance criteria of #505):
     default-branch pushes;
   - under-filtered PR `paths:` (lockfile / workflow file / local action) is detected;
   - unreadable protection / Actions history degrades to "unknown" / "not
-    measured" without failing, and findings rank by estimated minutes saved.
+    measured" without failing, and findings rank by estimated minutes saved;
+  - a PR run is tied to its PR by its attached number, or by a corroborated
+    head branch, repository and commit — never by the branch name alone (#1454).
 
 Pinned by #1441: `report --remote` says "0 workflows" only when the workflow
 directory is confirmed absent (the root listing at the same ref was read, or
@@ -880,11 +882,28 @@ class FakeGitHub:
         raise oc.ApiError(endpoint, "gh: Not Found (HTTP 404)")
 
 
-def run(i, event, branch, created, updated, sha, conclusion="success", prs=()):
+# GitHub repository ids of the base repo and the forks the fork fixtures use.
+REPOS = {"o/r": 1, "alice/r": 11, "bob/r": 12, "carol/r": 13}
+
+
+def run(i, event, branch, created, updated, sha, conclusion="success", prs=(), head_repo="o/r"):
+    """A completed run of ci.yml at `sha` on `head_repo`'s `branch`, attached to `prs`.
+
+    The runs API reports the head repository twice, as `head_repository_id` and
+    as a `head_repository` object.
+    """
     return {"id": i, "path": ".github/workflows/ci.yml", "event": event, "head_branch": branch,
             "head_sha": sha, "status": "completed", "conclusion": conclusion,
             "created_at": created, "run_started_at": created, "updated_at": updated,
+            "head_repository_id": REPOS[head_repo],
+            "head_repository": {"id": REPOS[head_repo], "full_name": head_repo},
             "pull_requests": [{"number": n} for n in prs]}
+
+
+def listed_pr(number, branch, sha, head_repo, created="2026-08-31T00:00:00Z"):
+    """A `pulls` listing item with its creation time and head."""
+    return {"number": number, "created_at": created,
+            "head": {"ref": branch, "sha": sha, "repo": {"id": REPOS[head_repo], "full_name": head_repo}}}
 
 
 # Contents-API endpoints `report --remote` reads, as FakeGitHub route prefixes.
@@ -1035,8 +1054,9 @@ class ReportTests(unittest.TestCase):
             "repos/o/r/actions/runs?": {"workflow_runs": runs},
             "repos/o/r/actions/runs/": job,
             # Run 3 has an empty pull_requests array (merged + branch deleted):
-            # resolved via the recent-PRs listing by head branch.
-            "repos/o/r/pulls?": [{"number": 2, "head": {"ref": "b"}}],
+            # tied to PR 2 through the recent-PRs listing, whose head branch,
+            # head commit and head repository all agree with the run.
+            "repos/o/r/pulls?": [listed_pr(2, "b", "s3", "o/r")],
             "repos/o/r/pulls/1/files": [{"filename": "README.md"}, {"filename": "docs/x.md"}],
             "repos/o/r/pulls/2/files": [{"filename": "src/app.js"}],
         }
@@ -1623,6 +1643,329 @@ class DefaultBranchReportTests(unittest.TestCase):
         text = oc.render_text(report)
         self.assertIn("heavy-default-branch-suite", text)
         self.assertIn("alternatives, not additive", text)
+
+
+class PullRequestIdentityTests(unittest.TestCase):
+    """Issue #1454: a head branch name is not a PR identity — two forks can each own one."""
+
+    report = ReportTests.report
+    file_calls = staticmethod(ReportTests.file_calls)
+
+    def setUp(self):
+        # Two forks, one branch name. PR 10 changed code; PR 11 changed only the
+        # README. Each ran for ten minutes, the docs run starting five minutes
+        # into the code run. The code run lost its attached PR number.
+        self.code_pr = listed_pr(10, "patch-1", "c0de", "alice/r")
+        self.docs_pr = listed_pr(11, "patch-1", "d0c5", "bob/r")
+        self.code_run = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "c0de", "alice/r")
+        self.docs_run = self.pr_run(2, "2026-09-01T00:05:00Z", "2026-09-01T00:15:00Z", "d0c5", "bob/r",
+                                    prs=[11])
+        self.files = {"repos/o/r/pulls/10/files": [{"filename": "src/app.py"}],
+                      "repos/o/r/pulls/11/files": [{"filename": "README.md"}]}
+
+    @staticmethod
+    def pr_run(i, created, updated, sha, head_repo, prs=()):
+        return run(i, "pull_request", "patch-1", created, updated, sha, prs=prs, head_repo=head_repo)
+
+    def audit(self, prs, runs=None, routes=None, wf=WastedRunTests.PR_ONLY, **kw):
+        """The report for one workflow (`wf`, PR-only by default) over `runs`, the `pulls` listing answering `prs`.
+
+        `routes` replaces the default file lists of PRs 10 and 11.
+        """
+        if runs is None:
+            runs = (self.code_run, self.docs_run)
+        listing = prs if callable(prs) else list(prs)
+        base = {"repos/o/r/rules": [], "repos/o/r/actions/runs?": {"workflow_runs": list(runs)},
+                "repos/o/r/actions/runs/": job_route(10), "repos/o/r/pulls?": listing}
+        base.update(self.files if routes is None else routes)
+        report, gh = self.report(base, {"ci.yml": wf}, **kw)
+        return only(report, "unfiltered-pr-workflow"), only(report, "missing-concurrency"), report, gh
+
+    def assert_untied(self, doc_only, cancel, report, gh):
+        """The code run belongs to no PR: out of both estimates and out of the PR counts."""
+        self.assertEqual(doc_only["estMinutesSaved"], 10.0)
+        self.assertIn("1/1 classified PR runs", doc_only["estNote"])
+        self.assertEqual(cancel["estMinutesSaved"], 0.0)
+        self.assertIn("1 PR run(s) not tied to one PR left out", cancel["estNote"])
+        self.assertEqual((report["history"]["prSampled"], report["history"]["prSeen"]), (1, 1))
+        self.assertEqual(self.file_calls(gh, 10) + self.file_calls(gh, 12), [])
+
+    def test_two_forks_with_one_branch_name_in_both_listing_orders(self):
+        for prs in ((self.docs_pr, self.code_pr), (self.code_pr, self.docs_pr)):
+            with self.subTest(first_listed=prs[0]["number"]):
+                doc_only, cancel, report, gh = self.audit(prs)
+                # The code run is tied to the code PR whatever the listing order:
+                # only the docs run is documentation-only, and no run supersedes another.
+                self.assertEqual(doc_only["estMinutesSaved"], 10.0)
+                self.assertIn("1/2 classified PR runs", doc_only["estNote"])
+                self.assertEqual(cancel["estMinutesSaved"], 0.0)
+                self.assertIn("0 PR run(s) kept running after a newer push to the same PR",
+                              cancel["estNote"])
+                self.assertEqual((report["history"]["prSampled"], report["history"]["prSeen"]), (2, 2))
+                self.assertEqual(len(self.file_calls(gh, 10)), 1)
+
+    def test_branch_name_alone_never_joins_two_runs_that_name_their_prs(self):
+        # Both runs carry their PR number, so the listing is never read — and
+        # the shared branch name still does not make one push supersede the other.
+        code = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "c0de", "alice/r", prs=[10])
+        doc_only, cancel, _, gh = self.audit([], runs=(code, self.docs_run))
+        self.assertEqual(doc_only["estMinutesSaved"], 10.0)
+        self.assertEqual(cancel["estMinutesSaved"], 0.0)
+        self.assertEqual([c for c in gh.calls if c.startswith("repos/o/r/pulls?")], [])
+
+    def test_run_without_corroborating_evidence_contributes_to_neither_estimate(self):
+        no_repo = dict(self.code_run, head_repository_id=None, head_repository=None)
+        unlisted_repo = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "c0de",
+                                    "carol/r")
+        unknown_commit = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "f000",
+                                     "alice/r")
+        earlier = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "01de", "alice/r")
+        code_commits = {"repos/o/r/pulls/10/commits": [{"sha": "c0de"}, {"sha": "01de"}]}
+        two_prs = (self.docs_pr, self.code_pr, listed_pr(12, "patch-1", "c0de", "alice/r"))
+        variants = {
+            # The run reports no head repository: nothing corroborates the branch.
+            "no head repository": ((self.docs_pr, self.code_pr), no_repo, self.files),
+            # The run's head repository has no PR on the listing.
+            "unlisted head repository": ((self.docs_pr, self.code_pr), unlisted_repo, self.files),
+            # The commit is neither the PR's head nor one of its commits.
+            "commit in no PR": ((self.docs_pr, self.code_pr), unknown_commit,
+                                dict(self.files, **code_commits)),
+            # Two listed PRs of that repository share the branch and the commit.
+            "two PRs fit": (two_prs, self.code_run,
+                            dict(self.files, **{"repos/o/r/pulls/12/files": [{"filename": "README.md"}]})),
+            # An earlier push whose commit list cannot be read.
+            "commit list unreadable": ((self.docs_pr, self.code_pr), earlier,
+                                       dict(self.files, **{"repos/o/r/pulls/10/commits": 403})),
+        }
+        for label, (prs, code, routes) in variants.items():
+            with self.subTest(label):
+                doc_only, cancel, report, gh = self.audit(prs, runs=(code, self.docs_run), routes=routes)
+                self.assert_untied(doc_only, cancel, report, gh)
+
+    def test_pr_opened_after_a_run_cannot_claim_it_through_its_commits(self):
+        code = dict(self.code_pr, closed_at="2026-09-01T00:03:00Z")
+        docs = listed_pr(11, "patch-1", "d0c5", "alice/r", created="2026-09-01T00:04:00Z")
+        earlier = dict(self.code_run, head_sha="01de")
+        later = self.pr_run(2, "2026-09-01T00:05:00Z", "2026-09-01T00:15:00Z", "d0c5", "alice/r", prs=[11])
+        # A force-push removed the earlier commit from the code PR. The docs PR
+        # reused both its branch and that commit after the code run began.
+        routes = dict(self.files, **{"repos/o/r/pulls/10/commits": [{"sha": "c0de"}],
+                                     "repos/o/r/pulls/11/commits": [{"sha": "01de"}, {"sha": "d0c5"}]})
+        doc_only, cancel, report, gh = self.audit((code, docs), runs=(earlier, later), routes=routes)
+        self.assert_untied(doc_only, cancel, report, gh)
+        self.assertFalse(any("/pulls/11/commits" in call for call in gh.calls))
+
+    def test_pr_ended_before_branch_reuse_cannot_claim_a_later_run(self):
+        ended = "2026-08-31T06:00:00Z"
+        code = dict(self.code_pr, created_at="2026-08-31T18:00:00Z")
+        earlier = dict(self.code_run, head_sha="d0c5")
+        later = self.pr_run(2, "2026-09-01T00:05:00Z", "2026-09-01T00:15:00Z", "c0de", "alice/r", prs=[10])
+        # Both runs came from the code PR. After a force-push, the first SHA
+        # can disappear from that PR and still appear as the old docs PR's head.
+        for merged_at in (ended, None):
+            docs = dict(listed_pr(11, "patch-1", "d0c5", "alice/r"),
+                        state="closed", closed_at=ended, merged_at=merged_at)
+            for shas, classified, overlap in ((["d0c5", "c0de"], 2, 5.0), (["c0de"], 1, 0.0)):
+                with self.subTest(merged_at=merged_at, code_commits=shas):
+                    routes = {**self.files, "repos/o/r/pulls/10/commits": [{"sha": sha} for sha in shas]}
+                    doc_only, cancel, _, gh = self.audit((docs, code), runs=(earlier, later), routes=routes)
+                    self.assertEqual(doc_only["estMinutesSaved"], 0.0)
+                    self.assertEqual(cancel["estMinutesSaved"], overlap)
+                    self.assertIn(f"0/{classified} classified PR runs", doc_only["estNote"])
+                    self.assertEqual(self.file_calls(gh, 11), [])
+
+    def test_explicit_closed_activity_can_trigger_a_run_after_closure(self):
+        ended = "2026-09-01T00:00:00Z"
+        for event in ("pull_request", "pull_request_target"):
+            wf = WastedRunTests.PR_ONLY.replace("  pull_request:", f"  {event}:\n    types: [closed]")
+            for merged_at in (ended, None):
+                docs = dict(self.docs_pr, state="closed", closed_at=ended, merged_at=merged_at)
+                later = run(1, event, "patch-1", "2026-09-01T00:00:01Z", "2026-09-01T00:10:01Z",
+                            "d0c5", head_repo="bob/r")
+                with self.subTest(event=event, merged_at=merged_at):
+                    doc_only, cancel, _, gh = self.audit((docs,), runs=(later,), wf=wf)
+                    self.assertEqual(doc_only["estMinutesSaved"], 10.0)
+                    self.assertEqual(cancel["estMinutesSaved"], 0.0)
+                    self.assertEqual(len(self.file_calls(gh, 11)), 1)
+
+    def test_closed_activity_on_one_event_does_not_enable_it_for_another(self):
+        wf = WastedRunTests.PR_ONLY.replace("  pull_request:",
+                                            "  pull_request:\n  pull_request_target:\n    types: [closed]")
+        docs = dict(self.docs_pr, state="closed", closed_at="2026-09-01T00:04:59Z")
+        later = dict(self.docs_run, pull_requests=[])
+        doc_only, cancel, _, gh = self.audit((docs,), runs=(later,), wf=wf)
+        self.assertIsNone(doc_only["estMinutesSaved"])
+        self.assertIsNone(cancel["estMinutesSaved"])
+        self.assertEqual(self.file_calls(gh, 11), [])
+
+    def test_head_match_at_run_creation_counts_even_with_a_later_head_match(self):
+        code = dict(self.code_pr, created_at=self.code_run["created_at"])
+        future = listed_pr(12, "patch-1", "c0de", "alice/r", created="2026-09-01T00:00:01Z")
+        doc_only, cancel, _, gh = self.audit((future, code))
+        self.assertIn("1/2 classified PR runs", doc_only["estNote"])
+        self.assertEqual(cancel["estMinutesSaved"], 0.0)
+        self.assertEqual(len(self.file_calls(gh, 10)), 1)
+
+    def test_missing_creation_time_cannot_establish_a_fallback_match(self):
+        run = dict(self.code_run, created_at=None)
+        self.assert_untied(*self.audit((self.code_pr,), runs=(run, self.docs_run)))
+        pr = dict(self.code_pr, created_at=None)
+        self.assert_untied(*self.audit((pr,)))
+
+    def test_unreadable_candidate_cannot_make_another_match_unique(self):
+        docs = listed_pr(11, "patch-1", "d0c5", "alice/r")
+        earlier = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "01de", "alice/r")
+        # PR 11's commits prove a match, but PR 10 cannot be ruled out.
+        for code_commits in ([{"sha": "01de"}], 403, None):
+            for prs in ((docs, self.code_pr), (self.code_pr, docs)):
+                with self.subTest(code_commits=code_commits, first=prs[0]["number"]):
+                    routes = dict(self.files, **{
+                        "repos/o/r/pulls/10/commits": code_commits,
+                        "repos/o/r/pulls/11/commits": [{"sha": "01de"}],
+                    })
+                    self.assert_untied(*self.audit(prs, runs=(earlier, self.docs_run), routes=routes))
+
+    def test_candidate_search_must_read_past_a_full_page(self):
+        docs = listed_pr(11, "patch-1", "c0de", "alice/r")
+        others = [listed_pr(n, "patch-1", f"other-{n}", "alice/r") for n in range(20, 119)]
+        first_page = [docs] + others
+        routes = dict(self.files, **{"repos/o/r/pulls/": []})
+        for second_page in ([self.code_pr], 403, None):
+            with self.subTest(second_page=second_page):
+                def pages(endpoint, second_page=second_page):
+                    return second_page if re.search(r"[?&]page=2(?:&|$)", endpoint) else first_page
+                doc_only, cancel, report, gh = self.audit(pages, routes=routes)
+                self.assert_untied(doc_only, cancel, report, gh)
+                calls = [c for c in gh.calls if c.startswith("repos/o/r/pulls?")]
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(all("head=alice%3Apatch-1" in c for c in calls))
+
+        # A fully read second page can also rule out any competing match.
+        def pages(endpoint):
+            return [] if re.search(r"[?&]page=2(?:&|$)", endpoint) else first_page
+        doc_only, cancel, _, _ = self.audit(pages, routes=routes)
+        self.assertEqual(doc_only["estMinutesSaved"], 20.0)
+        self.assertEqual(cancel["estMinutesSaved"], 5.0)
+
+    def test_partial_commit_list_does_not_rule_out_a_candidate(self):
+        docs = listed_pr(11, "patch-1", "01de", "alice/r")
+        earlier = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "01de", "alice/r")
+        for last_page in (403, 50):
+            with self.subTest(last_page=last_page):
+                def commits(endpoint, last_page=last_page):
+                    page = int(re.search(r"[?&]page=(\d+)", endpoint).group(1))
+                    if page == 3:
+                        if last_page == 403:
+                            return 403
+                        return [{"sha": f"s{page}-{n}"} for n in range(last_page)]
+                    return [{"sha": f"s{page}-{n}"} for n in range(100)]
+                routes = dict(self.files, **{"repos/o/r/pulls/10/commits": commits})
+                self.assert_untied(*self.audit((docs, self.code_pr), runs=(earlier, self.docs_run), routes=routes))
+
+    def test_missing_candidate_repository_does_not_prove_uniqueness(self):
+        docs = listed_pr(11, "patch-1", "c0de", "alice/r")
+        unknown = dict(self.code_pr, head=dict(self.code_pr["head"], repo=None))
+        self.assert_untied(*self.audit((docs, unknown)))
+
+    def test_multiple_attached_pr_numbers_identify_no_single_pr(self):
+        for numbers in ([11, 10], [10, 11]):
+            with self.subTest(numbers=numbers):
+                code = dict(self.code_run, pull_requests=[{"number": n} for n in numbers])
+                doc_only, cancel, report, gh = self.audit((self.docs_pr, self.code_pr),
+                                                          runs=(code, self.docs_run))
+                self.assert_untied(doc_only, cancel, report, gh)
+                self.assertEqual([c for c in gh.calls if c.startswith("repos/o/r/pulls?")], [])
+
+    def test_earlier_pushes_are_tied_through_the_prs_commits(self):
+        # A PR can lose its runs' attached numbers after it ends, and only its
+        # last run carries the PR's head commit: each earlier push is tied by its commit
+        # being one of the PR's commits, a list read once however many runs ask.
+        runs = (self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "01de", "alice/r"),
+                self.pr_run(3, "2026-09-01T00:03:00Z", "2026-09-01T00:13:00Z", "02de", "alice/r"),
+                self.docs_run)
+        commits = {"repos/o/r/pulls/10/commits": [{"sha": sha} for sha in ("c0de", "01de", "02de")]}
+        ended = runs[1]["created_at"]
+        for merged_at in (ended, None):
+            with self.subTest(merged_at=merged_at):
+                code = dict(self.code_pr, state="closed", closed_at=ended, merged_at=merged_at)
+                doc_only, cancel, report, gh = self.audit((self.docs_pr, code), runs=runs,
+                                                          routes=dict(self.files, **commits))
+                self.assertEqual(doc_only["estMinutesSaved"], 10.0)
+                self.assertIn("1/3 classified PR runs", doc_only["estNote"])
+                self.assertEqual((report["history"]["prSampled"], report["history"]["prSeen"]), (2, 2))
+                # Both pushes belong to PR 10 and overlap for seven minutes.
+                self.assertEqual(cancel["estMinutesSaved"], 7.0)
+                self.assertIn("1 PR run(s) kept running after a newer push to the same PR", cancel["estNote"])
+                commits_calls = [c for c in gh.calls if c.startswith("repos/o/r/pulls/10/commits")]
+                self.assertEqual(len(commits_calls), 1)
+
+    def test_same_pr_overlapping_runs_still_credit_the_overlap(self):
+        # Control: two pushes to one PR, the second five minutes into the first.
+        first = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "01de", "alice/r",
+                            prs=[7])
+        second = self.pr_run(2, "2026-09-01T00:05:00Z", "2026-09-01T00:15:00Z", "c0de", "alice/r",
+                             prs=[7])
+        files = {"repos/o/r/pulls/7/files": [{"filename": "src/app.py"}]}
+        _, cancel, _, _ = self.audit([], runs=(first, second), routes=files)
+        self.assertEqual(cancel["estMinutesSaved"], 5.0)
+        self.assertIn("1 PR run(s) kept running after a newer push to the same PR", cancel["estNote"])
+        self.assertNotIn("left out", cancel["estNote"])
+        # The same two runs once the PR merged and the association was dropped:
+        # the later run is tied by the PR's head commit, the earlier by its commits.
+        first, second = dict(first, pull_requests=[]), dict(second, pull_requests=[])
+        routes = dict(files, **{"repos/o/r/pulls/7/commits": [{"sha": "01de"}]})
+        _, cancel, _, _ = self.audit([listed_pr(7, "patch-1", "c0de", "alice/r")], runs=(first, second),
+                                     routes=routes)
+        self.assertEqual(cancel["estMinutesSaved"], 5.0)
+        self.assertNotIn("left out", cancel["estNote"])
+
+    def test_only_untied_pr_runs_is_not_measured(self):
+        # PR runs exist and none could be tied to a PR: not a measured zero for
+        # either estimate.
+        code = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "f000", "alice/r")
+        routes = dict(self.files, **{"repos/o/r/pulls/10/commits": [{"sha": "c0de"}]})
+        doc_only, cancel, report, gh = self.audit((self.docs_pr, self.code_pr), runs=(code,), routes=routes)
+        self.assertIsNone(doc_only["estMinutesSaved"])
+        self.assertIn("not measured: none of the 1 PR run(s)", doc_only["estNote"])
+        self.assertIn("no PR verified for the run", doc_only["estNote"])
+        self.assertIsNone(cancel["estMinutesSaved"])
+        self.assertIn("not measured: none of the 1 PR run(s) in the sample could be tied to one PR",
+                      cancel["estNote"])
+        self.assertEqual(report["summary"]["estMinutesSavedTotal"], 0.0)
+        self.assertEqual(self.file_calls(gh, 10), [])
+
+    def test_untied_pr_runs_do_not_hide_the_default_branch_estimate(self):
+        # A PR + push workflow: the PR part is not measured, the default-branch
+        # replay still is, and only that figure is the finding's estimate.
+        code = self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "f000", "alice/r")
+        pushes = [mrun(5, "2026-09-01T01:00:00Z", 10), mrun(6, "2026-09-01T01:02:00Z", 10),
+                  mrun(7, "2026-09-01T01:04:00Z", 10)]
+        routes = dict(self.files, **{"repos/o/r/pulls/10/commits": [{"sha": "c0de"}]})
+        wf = WastedRunTests.PR_ONLY.replace("on:\n  pull_request:",
+                                            "on:\n  pull_request:\n  push:\n    branches: [main]")
+        doc_only, cancel, _, _ = self.audit((self.docs_pr, self.code_pr), runs=(code,) + tuple(pushes),
+                                            routes=routes, wf=wf)
+        self.assertIsNone(doc_only["estMinutesSaved"])
+        self.assertEqual(cancel["estMinutesSaved"], 10.0)
+        self.assertEqual(cancel["estDefaultBranchMinutes"], 10.0)
+        self.assertIn("could be tied to one PR", cancel["estNote"])
+        self.assertIn("1 superseded", cancel["estNote"])
+
+    def test_head_repository_is_compared_like_with_like(self):
+        # Repository ids when both sides report one, else full names; a side
+        # that reports neither, or only the other kind, is no evidence.
+        head = self.code_pr["head"]
+        by_name = {"repo": {"full_name": "alice/r"}}
+        id_only = dict(self.code_run, head_repository=None)
+        nothing = dict(self.code_run, head_repository_id=None, head_repository=None)
+        self.assertTrue(oc._same_head_repo(self.code_run, head))
+        self.assertTrue(oc._same_head_repo(id_only, head))
+        self.assertTrue(oc._same_head_repo(dict(self.code_run, head_repository_id=None), by_name))
+        self.assertFalse(oc._same_head_repo(id_only, by_name))
+        self.assertFalse(oc._same_head_repo(nothing, head))
+        # A differing id outweighs an agreeing name.
+        renamed = {"repo": {"id": REPOS["bob/r"], "full_name": "alice/r"}}
+        self.assertFalse(oc._same_head_repo(self.code_run, renamed))
 
 
 class PerWorkflowSamplingTests(unittest.TestCase):
