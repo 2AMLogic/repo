@@ -11,8 +11,19 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #1437**: fix: report incomplete fork content lookups during scrub
+- **PR #1473**: fix(optimize-ci): tie PR runs to their PR by repository and commit, not branch name
+- **Issue #1430** (closed): Report failed fork-content lookups as an inconclusive scrub
+- **Issue #1454** (closed): Use pull request identity when estimating CI savings across forks
+
 ### 2026-12-21
 
+- **PR #1487**: fix: encode Contents paths and refs in fork sweeps
+- **PR #1431**: fix(update-tools): report the active Repo Skills channel in linked consumers
+- **Issue #1486** (closed): Fork scrub misses files with a literal # in the path
+- **Issue #1424** (closed): Report the active Repo Skills channel in /repo:update-tools
 - **PR #1435**: fix(optimize-ci): match required checks against rendered matrix job names
 - **Issue #1425** (closed): Keep required CI jobs with expression-led names eligible for job-level filtering only
 - **PR #1450**: fix(release): limit Cargo workspace bumps to the verified package version
@@ -562,8 +573,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 - **Issue #670** (closed): Installing over a legacy .agents mirror layout gives a non-canonical tree and leaves .install-local.json un-ignored
 - **PR #714**: fix(security): pin patched Node workflow runtimes
 - **Issue #713** (closed): Pin workflow Node runtime to October security releases
-
-### 2026-10-22
-- **Issue #681** (closed): Adopt one canonical remote-exec with provenance-by-construction (2run?) — retire hand-managed box clones
-- **Issue #680** (closed): remote-run: refuse dirty tracked tree + record/stamp the synced HEAD SHA (remote-exec provenance)
 
