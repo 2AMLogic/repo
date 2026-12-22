@@ -39,6 +39,7 @@ GITIGNORE_RULES_FOUND=()
 GITIGNORE_RULES_FOUND_COUNT=0
 GITIGNORE_RULES_ERROR=""
 
+_GITIGNORE_RULES_CONTENTS=""
 _GITIGNORE_RULES_LINES=()
 _GITIGNORE_RULES_DROP=()
 _GITIGNORE_RULES_LINE_COUNT=0
@@ -50,11 +51,12 @@ _GITIGNORE_RULES_FINAL_NEWLINE=$'\n'
 # checked out with CRLF endings is recognised and its other lines keep theirs.
 _gitignore_rules_scan() {
   local file="$1" line="" bare next entry matched i n=0
-  local LC_ALL=C contents="" bom=$'\357\273\277'
+  local LC_ALL=C bom=$'\357\273\277'
 
   GITIGNORE_RULES_ERROR=""
   GITIGNORE_RULES_FOUND=()
   GITIGNORE_RULES_FOUND_COUNT=0
+  _GITIGNORE_RULES_CONTENTS=""
   _GITIGNORE_RULES_LINES=()
   _GITIGNORE_RULES_DROP=()
   _GITIGNORE_RULES_LINE_COUNT=0
@@ -67,7 +69,7 @@ _gitignore_rules_scan() {
   fi
   # Bash variables cannot hold a NUL. With NUL as the delimiter, read succeeds
   # on the first one. Only parse the snapshot when read reached EOF instead.
-  if IFS= read -r -d '' contents <"$file"; then
+  if IFS= read -r -d '' _GITIGNORE_RULES_CONTENTS <"$file"; then
     GITIGNORE_RULES_ERROR=".gitignore contains NUL bytes"
     return 1
   elif [[ $? -ne 1 ]]; then
@@ -78,7 +80,7 @@ _gitignore_rules_scan() {
   while IFS= read -r line; do
     _GITIGNORE_RULES_LINES[n]="$line"
     n=$((n + 1))
-  done < <(printf '%s' "$contents")
+  done < <(printf '%s' "$_GITIGNORE_RULES_CONTENTS")
   # `read` fails on a last line with no trailing newline but still fills $line.
   if [[ -n "$line" ]]; then
     _GITIGNORE_RULES_LINES[n]="$line"
@@ -211,6 +213,14 @@ gitignore_rules_remove() {
   if ! _gitignore_rules_emit >"$tmp"; then
     rm -f "$tmp"
     GITIGNORE_RULES_ERROR="could not write the rewritten .gitignore"
+    return 1
+  fi
+  # An editor may have saved new rules while we prepared the replacement.
+  # Compare the live bytes to the exact input of the scan just before renaming.
+  if [[ ! -f "$file" || -L "$file" || ! "$1" -ef "$file" ]] ||
+     ! cmp -s "$file" <(printf '%s' "$_GITIGNORE_RULES_CONTENTS"); then
+    rm -f "$tmp"
+    GITIGNORE_RULES_ERROR=".gitignore changed during uninstall or could not be verified"
     return 1
   fi
   if ! mv "$tmp" "$file"; then

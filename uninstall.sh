@@ -240,33 +240,9 @@ if [[ "$LINKED" == true ]]; then
     echo "  $_ll (symlink -> $(readlink "$TARGET/$_ll" 2>/dev/null || echo '?'))"
   done < <(linked_links_present)
   [[ -f "$LINKED_METADATA" ]] && echo "  .repo/install-metadata.json (linked-mode metadata; other .repo/ files stay)"
-  if [[ -n "$LINKED_ROOT" ]]; then
-    echo "Will NOT touch the link root $LINKED_ROOT (shared by every consumer; prune it with: install.sh --host --root $(printf %q "$LINKED_ROOT") --prune)"
-  fi
 fi
 [[ "$LINKED" != true && -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ]]   && echo "  .claude/skills/repo/ (incl. hooks/guard-destructive.sh, hooks/session-start-handoff.sh, scripts/repo-optimize-ci.py, scripts/resync-installed.sh)"
 [[ "$LINKED" != true && -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ]] && echo "  .claude/commands/repo/"
-if codex_dir_is_ours && [[ "$LINKED" == true ]]; then
-  echo "Will NOT remove (a real directory in a linked install; reported for manual cleanup):"
-  echo "  $CODEX_SKILL_REL/"
-elif codex_dir_is_ours; then
-  echo "  $CODEX_SKILL_REL/ (the Codex skill: SKILL.md, install-metadata.json)"
-elif [[ -L "$CODEX_SKILL_DIR" ]]; then
-  : # a linked Codex surface — already listed among the symlinks above
-elif [[ -d "$CODEX_SKILL_DIR" ]]; then
-  echo "Will NOT remove (present but not marked as installed by Repo Skills):"
-  echo "  $CODEX_SKILL_REL/"
-fi
-if [[ -n "$CODEX_CMD_OURS" && "$LINKED" == true ]]; then
-  echo "Will NOT remove (real directories in a linked install; reported for manual cleanup):"
-  while IFS= read -r _d; do echo "  ${_d#"$TARGET"/}/"; done <<<"$CODEX_CMD_OURS"
-elif [[ -n "$CODEX_CMD_OURS" ]]; then
-  echo "  $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ ($(printf '%s\n' "$CODEX_CMD_OURS" | wc -l | tr -d ' ') per-command Codex skills)"
-fi
-if [[ -n "$CODEX_CMD_FOREIGN" ]]; then
-  echo "Will NOT remove (not marked as installed by Repo Skills):"
-  while IFS= read -r _d; do echo "  ${_d#"$TARGET"/}/"; done <<<"$CODEX_CMD_FOREIGN"
-fi
 grep -qF "$MARKER_BEGIN" "$TARGET/CLAUDE.md" 2>/dev/null && echo "  CLAUDE.md REPO-SKILLS block"
 if [[ -f "$TARGET/.claude/settings.json" ]] && \
    jq -e --arg c "$HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH" "$IS_OURS_JQ"'(.hooks.PreToolUse // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c; $l)))' \
@@ -286,6 +262,31 @@ while IFS= read -r _rule; do
   [[ -n "$_rule" ]] || continue
   echo "  .gitignore $_rule entry (and its \"# Repo Skills\" comment line)"
 done < <(gitignore_rules_installed "$TARGET/.gitignore")
+if [[ "$LINKED" != true && -n "$CODEX_CMD_OURS" ]]; then
+  echo "  $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ ($(printf '%s\n' "$CODEX_CMD_OURS" | wc -l | tr -d ' ') per-command Codex skills)"
+fi
+if codex_dir_is_ours && [[ "$LINKED" == true ]]; then
+  echo "Will NOT remove (a real directory in a linked install; reported for manual cleanup):"
+  echo "  $CODEX_SKILL_REL/"
+elif codex_dir_is_ours; then
+  echo "  $CODEX_SKILL_REL/ (the Codex skill: SKILL.md, install-metadata.json)"
+elif [[ -L "$CODEX_SKILL_DIR" ]]; then
+  : # a linked Codex surface — already listed among the symlinks above
+elif [[ -d "$CODEX_SKILL_DIR" ]]; then
+  echo "Will NOT remove (present but not marked as installed by Repo Skills):"
+  echo "  $CODEX_SKILL_REL/"
+fi
+if [[ -n "$CODEX_CMD_OURS" && "$LINKED" == true ]]; then
+  echo "Will NOT remove (real directories in a linked install; reported for manual cleanup):"
+  while IFS= read -r _d; do echo "  ${_d#"$TARGET"/}/"; done <<<"$CODEX_CMD_OURS"
+fi
+if [[ -n "$CODEX_CMD_FOREIGN" ]]; then
+  echo "Will NOT remove (not marked as installed by Repo Skills):"
+  while IFS= read -r _d; do echo "  ${_d#"$TARGET"/}/"; done <<<"$CODEX_CMD_FOREIGN"
+fi
+if [[ "$LINKED" == true && -n "$LINKED_ROOT" ]]; then
+  echo "Will NOT touch the link root $LINKED_ROOT (shared by every consumer; prune it with: install.sh --host --root $(printf %q "$LINKED_ROOT") --prune)"
+fi
 if sw_any_present; then
   echo "Will also remove (outside $TARGET — your shell rc, from an earlier --shell-wrapper opt-in):"
   for f in "${SW_CANDIDATES[@]}"; do

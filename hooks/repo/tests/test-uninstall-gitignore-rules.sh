@@ -350,12 +350,19 @@ install_into "$T1" >/dev/null
 assert_contains "copy: the installer added its sidecar rule (fixture is live)" \
                 "$(cat "$T1/.gitignore")" "$C_SIDECAR"
 
-# The preview names the file before anything is removed: decline, and look.
+# The heading above each item must agree with the confirmed uninstall, even
+# when a foreign skill adds a preservation section to the preview.
+mkdir -p "$T1/.agents/skills/repo-widget"
+printf '# Consumer skill\n' > "$T1/.agents/skills/repo-widget/SKILL.md"
 PREVIEW1="$(printf 'n\n' | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$T1" 2>&1)"
-assert_contains "copy: the preview names the sidecar rule" \
-                "$PREVIEW1" "  .gitignore $R_SIDECAR entry"
-assert_contains "copy: the preview names the Codex-side sidecar rule" \
-                "$PREVIEW1" "  .gitignore $R_CODEX_SIDECAR entry"
+REMOVALS="$(awk '/^Will / {show = /^Will remove from /} show' <<< "$PREVIEW1")"
+PRESERVED="$(awk '/^Will / {show = /^Will NOT remove /} show' <<< "$PREVIEW1")"
+assert_contains "copy: the preview lists the sidecar rule for removal" \
+                "$REMOVALS" "  .gitignore $R_SIDECAR entry"
+assert_contains "copy: the preview lists the Codex-side sidecar rule for removal" \
+                "$REMOVALS" "  .gitignore $R_CODEX_SIDECAR entry"
+assert_contains "copy: the preview lists the foreign skill for preservation" \
+                "$PRESERVED" "  .agents/skills/repo-widget/"
 assert_contains "copy: a declined uninstall leaves the rules in place" \
                 "$(cat "$T1/.gitignore")" "$C_SIDECAR"
 
@@ -367,6 +374,31 @@ assert_contains "copy: reports the sidecar rule removed" \
                 "$OUT1" "Removed $R_SIDECAR from .gitignore"
 assert_contains "copy: reports the Codex-side sidecar rule removed" \
                 "$OUT1" "Removed $R_CODEX_SIDECAR from .gitignore"
+
+# Save a consumer edit when the rewrite allocates its output file. Intercepting
+# mktemp makes the interleaving independent of machine speed and file size.
+T_EDIT="$(new_target concurrent-edit)"
+install_into "$T_EDIT" >/dev/null
+cp "$T_EDIT/.gitignore" "$SCRATCH/edit-expected"
+printf 'editor-added/\n' >> "$SCRATCH/edit-expected"
+mkdir -p "$SCRATCH/editor-bin"
+cat > "$SCRATCH/editor-bin/mktemp" <<'SH'
+#!/usr/bin/env bash
+tmp="$("$REAL_MKTEMP" "$@")" || exit 1
+if [[ "$tmp" == "$EDITED_IGNORE".* ]]; then
+    printf 'editor-added/\n' >> "$EDITED_IGNORE" || exit 1
+fi
+printf '%s\n' "$tmp"
+SH
+chmod +x "$SCRATCH/editor-bin/mktemp"
+OUT_EDIT="$(REAL_MKTEMP="$(command -v mktemp)" EDITED_IGNORE="$T_EDIT/.gitignore" \
+            PATH="$SCRATCH/editor-bin:$PATH" uninstall_from "$T_EDIT")"
+assert_bytes "concurrent edit: the saved rule and installer blocks survive" \
+             "$T_EDIT/.gitignore" "$SCRATCH/edit-expected"
+assert_contains "concurrent edit: uninstall explains why it skipped .gitignore" \
+                "$OUT_EDIT" ".gitignore changed during uninstall"
+assert_not_contains "concurrent edit: uninstall reports no removed rules" \
+                    "$OUT_EDIT" "from .gitignore"
 
 # A repository that had no .gitignore: none of the installer's lines stay.
 T2="$(new_target copy-fresh)"
