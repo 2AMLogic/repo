@@ -7541,7 +7541,8 @@ extract_rm_targets() {
     # Emit NUL-delimited raw operands for local rm -r/-f invocations.
     # ml_segment() reads the whole buffer so quotes and heredocs can span lines.
     # shell_words() keeps each quoted word or substitution intact and exposes
-    # unquoted group delimiters, even when they touch a word.
+    # unquoted group delimiters, even when they touch a word. Redirections are
+    # taken out of the words before the command word is resolved.
     printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDWORD_AWK$_CMDWORD_AWK"'
     # Skip function headers and case patterns before resolving the command word.
     function rm_rest_words(toks, m, rt,    j, n, pattern) {
@@ -7567,11 +7568,32 @@ extract_rm_targets() {
             if (cw_base(cw_unq(rt[p])) == "rm") return p
         return 0
     }
+    # A redirection is neither a command word nor an operand: take it out of
+    # toks[1..m] and return the new count. SW_REDIR[j] is where word j has its
+    # first unquoted < or >. The text in front of it stays as a word unless it
+    # is the descriptor prefix of the operator. The target is the rest of the
+    # word or, after a bare operator, the next word. A bare operator ending
+    # the segment has its target behind the & or | that ml_segment() split on.
+    function rm_drop_redirs(toks, m,    j, n, w, pre) {
+        n = 0
+        for (j = 1; j <= m; j++) {
+            w = toks[j]
+            if (!(j in SW_REDIR)) { toks[++n] = w; continue }
+            pre = substr(w, 1, SW_REDIR[j] - 1)
+            if (pre != "" && pre !~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})$/) toks[++n] = pre
+            w = substr(w, SW_REDIR[j])
+            sub(/^(<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)/, "", w)
+            if (w == "" && j < m && toks[j + 1] != ")") j++
+        }
+        for (j = n + 1; j <= m; j++) delete toks[j]
+        return n
+    }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         segc = ml_segment(buf, segs)
         for (si = 1; si <= segc; si++) {
             m = shell_words(segs[si], stoks, 0, kinds, 1)
+            m = rm_drop_redirs(stoks, m)
             n = rm_rest_words(stoks, m, rt)
             c = cw_resolve(rt, n, 1)
             if (c < 0) c = rm_ambiguous_word(rt, n)
@@ -9739,12 +9761,15 @@ function cd_seg_class(mseg,   off, cm, j) {
 # With first_seg and the segment kinds, read from that offset in the original buffer
 # through its first outer separator. SW_LAST includes all the inner fragments.
 # Expose unquoted grouping tokens and collect live arithmetic for path proofs.
-# group_tokens also exposes group delimiters in an isolated segment.
+# group_tokens also exposes group delimiters in an isolated segment, and
+# records in SW_REDIR[k] where word k has its first unquoted redirection
+# operator. A process substitution is part of its word and is not recorded.
 function shell_words(s, W, first_seg, kinds, group_tokens,   n, i, c, nx, w, cnt, inw, lvl, q, qs, par, kind, closer, arith, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
     split("", W)
+    if (group_tokens) split("", SW_REDIR)
     split("", qs)
     split("", par)
     split("", kind)
@@ -9831,6 +9856,8 @@ function shell_words(s, W, first_seg, kinds, group_tokens,   n, i, c, nx, w, cnt
             w = w c
             continue
         }
+        if (group_tokens && lvl == 0 && q == "" && (c == "<" || c == ">") && !((cnt + 1) in SW_REDIR))
+            SW_REDIR[cnt + 1] = length(w) + 1
         w = w c
     }
     if (inw) W[++cnt] = w
@@ -11437,10 +11464,37 @@ function cw_ambiguous_launcher(b) {
 # resolved command word that carries a quote, backslash or `$` therefore makes
 # the segment ambiguous (-1) instead of trusting the split.
 function cw_tok_unsafe(t) { return (t ~ /[\047\042\\$]/) }
-# Keep expansion-bearing prefixes ambiguous when deciding whether the rm scan
-# can stop at an opaque launcher or a lookup.
-function cw_rm_unstable(t) {
-    return cw_tok_unsafe(t) || t ~ /[\140*?]/ || index(t, "[") || (t != "{" && t ~ /[{}]/)
+# Whether a word leaves the rm scan unable to stop at an opaque launcher or a
+# lookup. The scan reads shell_words() words, so a quoted word is whole and its
+# text is known when nothing in it expands: all of a single-quoted span, and a
+# double-quoted span holding no dollar, backtick or backslash. Outside quotes
+# those three, a glob character and a brace are unsettled. So is an
+# unterminated quote, and a quote character inside a span of the other kind,
+# which cw_unq() would drop from the decoded word.
+function cw_rm_unstable(t,   n, i, c, q, SQ, DQ, BQ) {
+    if (t == "{") return 0
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BQ = sprintf("%c", 96)
+    q = ""
+    n = length(t)
+    for (i = 1; i <= n; i++) {
+        c = substr(t, i, 1)
+        if (q == SQ) {
+            if (c == SQ) q = ""
+            else if (c == DQ) return 1
+            continue
+        }
+        if (c == "\\" || c == "$" || c == BQ) return 1
+        if (q == DQ) {
+            if (c == DQ) q = ""
+            else if (c == SQ) return 1
+            continue
+        }
+        if (c == SQ || c == DQ) { q = c; continue }
+        if (index("*?[{}", c)) return 1
+    }
+    return (q != "")
 }
 function cw_resolve(toks, m, rm_scan,   j, k) {
     j = cw_resolve_raw(toks, m, rm_scan)

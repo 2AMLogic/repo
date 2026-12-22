@@ -1908,6 +1908,26 @@ assert_allow "rm-scope #1507: sudo permission listing is allowed" \
     'sudo -l rm -f /dev/null' "$REPO_ROOT"
 assert_allow "rm-scope #1507: command name lookup is allowed" \
     'command -v rm -f /dev/null' "$REPO_ROOT"
+assert_allow "rm-scope #1507: sudo permission listing with a quoted option value is allowed" \
+    "sudo -u 'nobody' -l rm -f /dev/null" "$REPO_ROOT"
+assert_allow "rm-scope #1507: command name lookup with a quoted option is allowed" \
+    "command '-v' rm -f /dev/null" "$REPO_ROOT"
+assert_allow "rm-scope #1507: stderr redirection in an if/then body is not a target" \
+    'if true; then rm -f build/stale 2> /dev/null; fi' "$REPO_ROOT"
+assert_allow "rm-scope #1507: stderr redirection inside a subshell group is not a target" \
+    '(rm -f build/stale 2> /dev/null)' "$REPO_ROOT"
+
+# ---- A redirection hides neither the operand in front of it nor the one
+# ---- behind it, and an option or value the shell still has to expand keeps
+# ---- a lookup form under the scan. ----
+assert_deny_tag "rm-scope #1507: out-of-repo operand in front of a redirection denied" \
+    'if true; then rm -f /etc/hosts.bak 2> /dev/null; fi' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1507: out-of-repo operand behind a redirection denied" \
+    '(rm -f build/a > /dev/null /opt/x)' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1507: sudo listing with an expanding option value stays under the scan" \
+    'sudo -u "$U" -l rm -f /dev/null' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1507: command lookup with an expanding option stays under the scan" \
+    'command "-$F" rm -f /dev/null' "$REPO_ROOT" rm-scope-outside-repo
 
 # ---- The same text as quoted data is not a command. ----
 assert_allow "rm-scope #1507: compound rm shape as single-quoted echo data allowed" \
@@ -1995,6 +2015,26 @@ _rm1507_parser "long sudo lookup option leaves no local target" \
     'sudo --list rm -f build/stale' ""
 _rm1507_parser "clustered command lookup flags leave no local target" \
     'command -pV rm -f build/stale' ""
+_rm1507_parser "sudo listing with a quoted option value leaves no local target" \
+    "sudo -u 'nobody' -l rm -f build/stale" ""
+_rm1507_parser "command lookup with a quoted option leaves no local target" \
+    "command '-v' rm -f build/stale" ""
+_rm1507_parser "sudo listing with an expanding option value keeps its target" \
+    'sudo -u "$U" -l rm -f build/stale' 'build/stale'
+_rm1507_parser "quoted remote launcher name still consumes its payload" \
+    "sudo -n 'ssh' host rm -f build/stale" ""
+_rm1507_parser "then-body: a stderr redirection and its target are not targets" \
+    'if true; then rm -f build/stale 2> /dev/null; fi' 'build/stale'
+_rm1507_parser "subshell group: a redirection before the close is not a target" \
+    '(rm -f build/stale 2> /dev/null)' 'build/stale'
+_rm1507_parser "a redirection glued to an operand ends the operand" \
+    'rm -f build/stale>/dev/null' 'build/stale'
+_rm1507_parser "an operand behind a redirection is kept" \
+    'rm -f build/a > /dev/null build/b' $'build/a\nbuild/b'
+_rm1507_parser "a quoted or escaped angle bracket stays in its operand" \
+    'rm -f "build/a > b" build/c\>d' $'"build/a > b"\nbuild/c\\>d'
+_rm1507_parser "a redirection in front of the command word does not hide the rm" \
+    '2> /dev/null rm -rf "$D"' '"$D"'
 _rm1507_parser "rm as an argument of another command: no target" \
     'echo rm -f "$D"' ""
 _rm1507_parser "comment apostrophe: the rm on the next line is its own segment" \
