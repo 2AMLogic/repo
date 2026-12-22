@@ -221,6 +221,13 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
      local got
      got=$("$@") || return 1
      [ "$got" = "$NEW" ] || { echo "ERROR: release bump: version reads '${got:-nothing}', expected '$NEW'" >&2; return 1; }
+     if [ "$VERSION_TOOL" = cargo-release ]; then
+       local manifest workspace new_lock
+       manifest=$(cargo locate-project --workspace --message-format plain) || return 1
+       workspace=${manifest%/*}/
+       new_lock=$(git -C "$workspace" ls-files --others --exclude-standard -- Cargo.lock) || return 1
+       if [ -n "$new_lock" ]; then git -C "$workspace" add -- Cargo.lock || return 1; fi
+     fi
      git add -- CHANGELOG.md && git add -u && git commit -m "chore: release v$NEW" && git tag -a "v$NEW" -m "v$NEW"
    }
    cargo_bump_versions() {
@@ -229,7 +236,7 @@ Match `CHANGELOG.md` format (or bootstrap Keep a Changelog if absent); iterate u
      while IFS= read -r python; do
        "$python" -c 'import tomllib' 2>/dev/null && break
        python=
-     done < <(type -ap python3)
+     done < <(bash -c 'type -aP python3')
      [ -n "$python" ] || { echo "ERROR: cargo-release configuration requires Python 3.11+ on PATH as python3" >&2; return 1; }
      "$python" - "$NEW" <<'CARGO_PY'
    import json

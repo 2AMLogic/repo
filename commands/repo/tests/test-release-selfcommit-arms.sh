@@ -157,7 +157,11 @@ build_workspace_fixture() {
         printf '[package.metadata.release]\nrelease = false\n' >> "$REL/two/Cargo.toml"
     fi
     printf '/target\n' > "$REL/.gitignore"
-    (cd "$REL" && cargo generate-lockfile --offline) || exit 1
+    case "${3:-tracked}" in
+        tracked) (cd "$REL" && cargo generate-lockfile --offline) || exit 1 ;;
+        ignored) printf '/Cargo.lock\n' >> "$REL/.gitignore" ;;
+        missing) ;; # cargo-release generates the first lockfile during the bump.
+    esac
     finish_fixture
 }
 
@@ -256,19 +260,22 @@ EOF
 done
 chmod +x "$STUB/cargo-release" "$STUB/bumpversion" "$STUB/bump2version"
 
-# run_published_apply <tool> <tool-bin-dir> <new-version> -> sets APPLY_RC,
+# run_published_apply <tool> <tool-bin-dir> <new-version> [shell] -> sets APPLY_RC,
 # APPLY_OUT, NEXT_STEP_REACHED and STUB_ARGS for the current fixture.
 #
 # Fills the block's `<level>` placeholder the way the operator's Phase 3 choice
-# does, then sources it inside a subshell whose NEXT step stands in for Phase 5
+# does, then runs it in the chosen shell. Its NEXT step stands in for Phase 5
 # step 4 and Phase 6: if the block fails without ending the shell, that step is
 # reached. <tool-bin-dir> is prepended to PATH, so it holds either the stubs or
 # the directory a real tool was found in.
 run_published_apply() {
     local tool="$1" bin="$2" new="$3" block log
+    local -a apply_shell=(bash)
+    if [[ "${4:-bash}" == zsh ]]; then apply_shell=(zsh -f); fi
     block="$(dirname "$REL")/apply.sh"
     log="$(dirname "$REL")/stub-args.log"
     sed "s/<level>/patch/g" "$PUBLISHED_APPLY_BLOCK" > "$block"
+    echo 'echo NEXT_STEP_REACHED' >> "$block"
     : > "$log"
     NEXT_STEP_REACHED=0
     STUB_ARGS=""
@@ -281,11 +288,7 @@ run_published_apply() {
             export CARGO_HOME="${CARGO_HOME:-$REAL_HOME/.cargo}"
             export STUB_MODE="${STUB_MODE:-ok}"
             export STUB_LOG="$log"
-            # shellcheck disable=SC2034  # both are read by the block sourced below
-            VERSION_TOOL="$tool" NEW="$new"
-            # shellcheck disable=SC1090  # lifted from release.md at run time (repo#858)
-            . "$block"
-            echo "NEXT_STEP_REACHED"
+            VERSION_TOOL="$tool" NEW="$new" "${apply_shell[@]}" "$block"
         } </dev/null 2>&1
     )"
     APPLY_RC=$?
@@ -375,6 +378,29 @@ check_cargo_config() {
         assert_release "$label $mode" "$files"
         assert_contains "$label $mode: nested metadata is preserved" "$(git -C "$REL" show v1.0.1:one/Cargo.toml)" 'version = "3.2.1"'
     done
+}
+
+# cargo-release can create the workspace lockfile for the first time.
+check_new_cargo_lock() {
+    local bin="$1" label="$2" shell files
+    for shell in bash zsh; do
+        if ! command -v "$shell" >/dev/null 2>&1; then
+            skip "$label: new Cargo.lock under $shell" "$shell is not installed"
+            continue
+        fi
+        build_workspace_fixture "$label-new-lock-$shell" all missing
+        STUB_MODE=all run_published_apply cargo-release "$bin" 1.0.1 "$shell"
+        files="CHANGELOG.md Cargo.lock one/Cargo.toml two/Cargo.toml"
+        assert_release "$label new lock under $shell" "$files"
+        assert_contains "$label $shell: the tagged lockfile has the new version" \
+            "$(git -C "$REL" show v1.0.1:Cargo.lock 2>/dev/null)" 'version = "1.0.1"'
+    done
+
+    build_workspace_fixture "$label-ignored-lock" all ignored
+    STUB_MODE=all run_published_apply cargo-release "$bin" 1.0.1
+    assert_release "$label ignored lock" "CHANGELOG.md one/Cargo.toml two/Cargo.toml"
+    assert_contains "$label: the ignored lockfile was generated locally" \
+        "$(cat "$REL/Cargo.lock")" 'version = "1.0.1"'
 }
 
 # assert_refused_commit <label> -> a pre-commit hook rejects the release
@@ -501,6 +527,7 @@ else
 
     check_first_release cargo-release "$STUB" stub-cargo "CHANGELOG.md Cargo.lock Cargo.toml"
     check_cargo_config "$STUB" stub-cargo
+    check_new_cargo_lock "$STUB" stub-cargo
     build_workspace_fixture stub-partial all
     STUB_MODE=partial run_published_apply cargo-release "$STUB" 1.0.1
     assert_no_release "a selected package still reads the old version"
@@ -565,7 +592,10 @@ for tool in cargo-release bumpversion bump2version; do
     run_published_apply "$tool" "$real_bin" 1.0.1
     assert_release "real $tool" "$files"
     check_first_release "$tool" "$real_bin" "real-$tool" "$files"
-    if [[ "$tool" == cargo-release ]]; then check_cargo_config "$real_bin" real-cargo; fi
+    if [[ "$tool" == cargo-release ]]; then
+        check_cargo_config "$real_bin" real-cargo
+        check_new_cargo_lock "$real_bin" real-cargo
+    fi
 done
 
 # ---------------------------------------------------------------------------
