@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-## 0.29.53 (2026-12-22)
+## 0.29.54 (2026-12-22)
 
 - **`/repo:release` no longer reports an unlogged merged PR as covered when its merged-work check runs under zsh (#1502).** The published Phase 5 block iterated the release's commit list and each commit's issue numbers with unquoted scalar expansions, which Bash word-splits and zsh does not. Under `zsh -f`, two commits in the range travelled to Git as one ambiguous argument, the unchecked read looked like a filtered-out commit, and the check printed `ok: every in-scope merged PR is referenced in this release's CHANGELOG entry`; a commit citing `#12` and `#13` with only `#120` in the changelog read as covered as well. The block now reads each SHA and each number line by line from a quoted here-string, checks the subject and body reads, and prints the all-covered line only when the range and every commit were read and nothing was flagged. A refused tag, range, subject or body read emits a `warning:` line and stays advisory (exit 0). `commands/repo/tests/test-changelog-merged-work-check.sh` runs the lifted block under bash and, when installed, `zsh -f` for both reported fixtures, the positive controls and injected Git read failures: 101 assertions; 15 fail against the original block with zsh installed.
+
+## 0.29.53 (2026-12-22)
 
 - **`/repo:release` takes the previous release from the tags reachable from the checkout (#1462).** The changelog gate in Phase 1.5, the release log and diff in Phase 3 and the changelog coverage check in Phase 5 sorted every tag in the repository, so a higher tag on an unmerged branch set the baseline: the log listed commits an earlier tag had already released, the diff showed the branch's files as deleted, and the gate demanded a changelog heading for a version the default branch never shipped. All three now sort only the tags merged into HEAD, and a checkout with no reachable tag takes the first-release path. Phase 5 verifies the release tag by looking `v$NEW` up directly and requiring it to point at HEAD, whichever bump tool created it, instead of printing the highest tag of all. New suite `commands/repo/tests/test-release-reachable-tag.sh` runs the published blocks against a two-branch fixture.
 
