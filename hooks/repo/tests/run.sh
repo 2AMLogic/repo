@@ -495,6 +495,11 @@ add_suite "test-install-sidecar-untracking.sh" \
     "bash" 16 "sidecar untracking" \
     "-- install.sh tracked-sidecar untracking (delegated suite) --"
 
+add_suite "test-uninstall-gitignore-rules.sh" \
+    "$TESTS_DIR/test-uninstall-gitignore-rules.sh" \
+    "bash" 58 "uninstall .gitignore rules" \
+    "-- uninstall.sh .gitignore rules (delegated suite) --"
+
 add_suite "test-install-guard-coexistence.sh" \
     "$TESTS_DIR/test-install-guard-coexistence.sh" \
     "bash" 32 "guard-hook coexistence" \
