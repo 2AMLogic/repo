@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T01:46:37Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T06:13:56Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -23,6 +23,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#1472**: chore: resync installed Loom surfaces to v0.20.161 *(held: champion merge-risk hold)*
 - **#1474**: fix(resync): report and repair a copied hook that lost its execute bit *(held: champion merge-risk hold)*
 - **#1476**: fix(resync): keep a stale Codex skill dir that holds consumer files *(held: champion merge-risk hold)*
+- **#1480**: fix: read the branch, not a same-named tag, in the prune loss check *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -35,7 +36,6 @@ _None._
 `loom:important`; taken before unlabelled work.
 
 - **#1458**: Preserve local files beside a stale Codex skill during resync
-- **#1459**: Include untracked files when reset stashes and reviews local work
 - **#1460**: Detect and repair missing execute permissions during copy-mode resync
 - **#1464**: Refresh the tracked Loom surfaces to the current Loom release
 
@@ -71,18 +71,12 @@ Issues currently being built (`loom:building`).
 - **#1436**: Keep a copy install from writing through dev-mode symlinks into the source clone
 - **#1438**: Remove the installer's .gitignore rules on uninstall
 - **#1440**: Include the approved changelog in npm release commits
-- **#1444**: Count every job page when measuring CI runner minutes
-- **#1445**: update-tools: escape pipes in unreadable linked VERSION paths in the report
 - **#1449**: Check whether the cargo-release and bumpversion release arms stop on the approved changelog edit
 - **#1458**: Preserve local files beside a stale Codex skill during resync
-- **#1459**: Include untracked files when reset stashes and reviews local work
 - **#1460**: Detect and repair missing execute permissions during copy-mode resync
-- **#1462**: Use a reachable release tag for the changelog and diff
-- **#1463**: Count both paths of a rename when estimating documentation-only CI savings
 - **#1464**: Refresh the tracked Loom surfaces to the current Loom release
-- **#1467**: /repo:branches reports never-pushed work as unverifiable instead of unique work
+- **#1465**: Name the sudo drop-in so sudo reads it, and fail the install when it does not
 - **#1470**: Use the branch ref when local prune checks encounter a same-named tag
-- **#1497**: optimize-ci reports duplicate push runs for an anchored main-only push trigger
 
 ## PRs Awaiting Review
 
@@ -90,14 +84,8 @@ PRs waiting on Judge (`loom:review-requested`).
 
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
 - **#1451**: fix(release): commit the approved changelog with the npm version bump
-- **#1469**: fix(reset): stash untracked files with the rest of the dirty set
-- **#1475**: fix(optimize-ci): count both paths of a rename when classifying doc-only PRs
 - **#1478**: fix(release): commit the approved changelog with the cargo-release and bumpversion bumps
-- **#1479**: fix: report a never-pushed tip as unique work in /repo:branches
-- **#1485**: fix(optimize-ci): count complete job lists in runner-minute estimates
-- **#1489**: fix(release): select the release baseline from tags merged into HEAD
-- **#1494**: fix(update-tools): escape pipes in the unavailable linked VERSION path
-- **#1498**: fix(optimize-ci): withhold duplicate-push-pr for an unreadable push trigger
+- **#1501**: refactor(skills): split update-tools and optimize-ci under the 24KB skill cap
 
 ## Approved (Awaiting Merge)
 
@@ -118,6 +106,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#1472**: chore: resync installed Loom surfaces to v0.20.161 — closes #1464 *(held: champion merge-risk hold)*
 - **#1474**: fix(resync): report and repair a copied hook that lost its execute bit — closes #1460 *(held: champion merge-risk hold)*
 - **#1476**: fix(resync): keep a stale Codex skill dir that holds consumer files — closes #1458 *(held: champion merge-risk hold)*
+- **#1480**: fix: read the branch, not a same-named tag, in the prune loss check — closes #1470 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -175,16 +164,12 @@ Issues carrying `loom:curated`.
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference *(curated)*
 - **#1393**: Guard handling of whitespace in recursive storage commands *(curated)*
 - **#1409**: guard: the primary-checkout candidate grep admits only the literal spelling of the command word, so `\git commit -m x`, `""git commit -m x`, `'git' commit -m x` and `git comm\it -m x` are allowed in the primary checkout during an agent step *(curated)*
-- **#1445**: update-tools: escape pipes in unreadable linked VERSION paths in the report *(curated)*
 - **#1449**: Check whether the cargo-release and bumpversion release arms stop on the approved changelog edit *(curated)*
 - **#1465**: Name the sudo drop-in so sudo reads it, and fail the install when it does not *(curated)*
-- **#1467**: /repo:branches reports never-pushed work as unverifiable instead of unique work *(curated)*
 - **#1470**: Use the branch ref when local prune checks encounter a same-named tag *(curated)*
-- **#1497**: optimize-ci reports duplicate push runs for an anchored main-only push trigger *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#1465**: Name the sudo drop-in so sudo reads it, and fail the install when it does not *(architect)*
 - **#1423**: Remove the docker entry from .github/dependabot.yml: no Dockerfile since #766, the weekly job fails every Monday *(hermit)* *(held)*
 - **#1427**: Remove the per-PR VERSION bump and CHANGELOG cut: 101 of 165 bump commits since 2026-11-09 re-bumped a version another PR took first *(hermit)* *(held)*
 - **#1432**: Remove the pnpm and Node setup from the Linux CI job: pnpm is never called and the hand-pinned Node is two security releases behind *(hermit)* *(held)*
@@ -198,15 +183,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 15 |
+| Operator merge-risk holds | 16 |
 | Very important | 0 |
-| Important | 4 |
+| Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 28 |
-| Held, no other bucket | 28 |
-| PRs awaiting review | 10 |
-| Approved PRs awaiting merge | 15 |
-| Curated | 58 |
-| Architect / Hermit proposals | 5 |
+| In Progress (`loom:building`) | 22 |
+| Held, no other bucket | 27 |
+| PRs awaiting review | 4 |
+| Approved PRs awaiting merge | 16 |
+| Curated | 55 |
+| Architect / Hermit proposals | 4 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
