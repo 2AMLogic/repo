@@ -1863,6 +1863,73 @@ class DefaultBranchReportTests(unittest.TestCase):
         r.update(extra)
         return r
 
+    def job_page_report(self, *pages, other_run=False):
+        run = mrun(1, "2026-09-01T00:00:00Z", 70)
+        runs = [run]
+        if other_run:
+            runs.append(mrun(2, "2026-09-02T00:00:00Z", 15))
+        routes = self.routes(runs, jobs=job_route(10))
+        endpoint = "repos/o/r/actions/runs/1/jobs"
+
+        def serve(request):
+            self.assertIn("per_page=100", request)
+            match = re.search(r"[?&]page=(\d+)", request)
+            page = int(match.group(1)) if match else 1
+            return pages[page - 1] if 1 <= page <= len(pages) else 404
+
+        routes[endpoint] = serve
+        report, gh = self.report(routes, {"ci.yml": PUSH_ONLY})
+        history = report["history"]
+        return (
+            history["perWorkflow"][run["path"]],
+            history["defaultBranchRuns"][run["path"]],
+            [c for c in gh.calls if c.startswith(endpoint)],
+        )
+
+    def matrix_first_page(self):
+        job = job_route(1)["jobs"][0]
+        return {"total_count": 101, "jobs": [dict(job, name=f"shard-{i}") for i in range(100)]}
+
+    def test_job_minutes_include_the_last_matrix_job_in_both_reports(self):
+        last = {
+            "name": "integration",
+            "started_at": "2026-09-01T00:00:00Z",
+            "completed_at": "2026-09-01T01:00:00Z",
+        }
+        workflow, main, calls = self.job_page_report(
+            self.matrix_first_page(), {"total_count": 101, "jobs": [last]}
+        )
+        self.assertEqual((workflow["avgRunnerMinutesPerRun"], main["perRunMinutes"]), (160, 160))
+        self.assertEqual((workflow["sampledRuns"], main["sampledJobRuns"]), (1, 1))
+        self.assertEqual(main["costBasis"], "job-minutes")
+        self.assertEqual(workflow["jobs"]["integration"], 60)
+        self.assertEqual(workflow["jobSpread"]["integration"]["n"], 1)
+        self.assertEqual(len(calls), 2)
+
+    def test_incomplete_job_pages_fall_back_to_wall_time_in_both_reports(self):
+        for page in (502, {"total_count": 101, "jobs": []}, {}, {"jobs": [None]}):
+            with self.subTest(page=page):
+                workflow, main, _ = self.job_page_report(self.matrix_first_page(), page)
+                self.assertEqual((workflow["avgRunnerMinutesPerRun"], main["perRunMinutes"]), (70, 70))
+                self.assertEqual((workflow["sampledRuns"], main["sampledJobRuns"]), (0, 0))
+                self.assertEqual(main["costBasis"], "wall-time")
+                self.assertEqual((workflow["jobs"], workflow["jobSpread"]), ({}, {}))
+
+    def test_complete_single_page_run_still_measures_cost_beside_an_incomplete_run(self):
+        workflow, main, _ = self.job_page_report(self.matrix_first_page(), 502, other_run=True)
+        self.assertEqual((workflow["avgRunnerMinutesPerRun"], main["perRunMinutes"]), (10, 10))
+        self.assertEqual((workflow["sampledRuns"], main["sampledJobRuns"]), (1, 1))
+        self.assertEqual(main["costBasis"], "job-minutes")
+        self.assertEqual(workflow["jobs"], {"a": 10})
+
+    def test_exactly_one_full_job_page_uses_the_count_or_reads_the_empty_page(self):
+        jobs = self.matrix_first_page()["jobs"]
+        for pages in (({"total_count": 100, "jobs": jobs},), ({"jobs": jobs}, {"jobs": []})):
+            with self.subTest(page_count=len(pages)):
+                workflow, main, calls = self.job_page_report(*pages)
+                self.assertEqual((workflow["avgRunnerMinutesPerRun"], main["perRunMinutes"]), (100, 100))
+                self.assertEqual(len(calls), len(pages))
+
     def test_push_only_workflow_gets_overlap_and_replay_estimate(self):
         runs = [mrun(1, "2026-09-01T00:00:00Z", 10), mrun(2, "2026-09-01T00:02:00Z", 10),
                 mrun(3, "2026-09-01T00:04:00Z", 10)]

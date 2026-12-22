@@ -5,6 +5,7 @@
 ## 0.29.54 (2026-12-22)
 
 - **`/repo:release` includes the approved changelog in cargo-release, bumpversion and bump2version release tags (#1449).** Phase 5 stages the changelog even on a first release, verifies the bumped versions, and creates one commit and an annotated tag. The Cargo arm checks the release branch and the selected workspace packages and stops before the bump if a package requires a pre-release hook or replacements or disables tagging. All three arms stop before bumping when the project configures release signing or incompatible tag naming through its tool, or when the exact release tag already exists locally. Phase 6 retains control of the push.
+- `/repo:optimize-ci` counts jobs across every page of a sampled Actions run (#1444). The workflow and default-branch reports share the result and exclude runs with incomplete job lists from measured costs. When no complete sample remains, they use the existing wall-time fallback.
 
 ## 0.29.53 (2026-12-22)
 
