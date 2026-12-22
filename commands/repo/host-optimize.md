@@ -164,42 +164,11 @@ mdutil -s . 2>/dev/null || true
 
 #### 2.4 sudo posture — portable
 
-Detect only; **never** write to `/etc/sudoers.d/`. Run this together with
-the read-only helper fence from [[sudo]] step 1, in one Bash call. It finds
-both drop-in paths `/repo:sudo` uses — the canonical
-`/etc/sudoers.d/repo-sudo-<hex-login>` and the legacy
-`/etc/sudoers.d/<user>-nopasswd` — and reads the posture from sudo's policy
-listing. `sudo -n true` is not the test: it passes on a cached password while
-the drop-in is inert, and fails under a working scoped grant.
-
-```bash
-# host-optimize sudo posture — needs the /repo:sudo helpers (sudo.md step 1) in this call. Read-only.
-if repo_sudo_resolve; then
-    repo_sudo_state_report canonical
-    repo_sudo_state_report legacy
-    repo_sudo_effect_report all
-    repo_sudo_effect_report scoped
-else
-    echo "sudo posture: cannot resolve the login name" >&2
-fi
-```
-
-- **info**: `all: verified` — passwordless sudo for everything — or
-  `scoped: verified` — passwordless for launchctl, pkill, spctl and renice.
-  Say which scope, and at which of the two paths the managed file lives.
-- **warn**: `scoped: partial` — report the scoped commands that still require
-  a password, are denied or could not be verified. If both scopes are
-  `passwd` or `none`, report that the listing verifies neither blanket
-  access nor the four scoped commands.
-- **warn**: a managed file is `owned-all` or `owned-scoped` but marked
-  `DOES NOT READ IT`, or its scope is not `verified` — the grant is on disk
-  and not in effect (a dotted legacy name, an invalid chain, or a later rule
-  taking it back).
-- **unknown**: report it as unknown, never as a clean or a missing posture. A
-  cold session on a machine with no passwordless rule can read neither
-  `/etc/sudoers.d` nor the listing, and that is not evidence of absence.
-  `broader`, `overridden` and `ambiguous` print the rule responsible —
-  quote it in the finding.
+Detect only. **Never** write to `/etc/sudoers.d/`. Read the host posture
+check in `.claude/skills/repo/references/sudo-reference.md`
+(or `.agents/skills/repo/references/sudo-reference.md`). Run its posture fence
+with the read-only helpers in one Bash call. Report the scope and which
+managed drop-ins are active.
 
 Remediation is **delegated to `/repo:sudo` (#49)**, or the printed manual recipe —
 see step 6. Never installed here.

@@ -10,8 +10,8 @@
 # TOTAL counters and a summary block. `pnpm test` delegates to this file via
 # hooks/repo/tests/run.sh.
 #
-# Read the guard note and the actual Bash fences from sudo.md. The hook
-# must reject the complete transaction before any policy write, even in a
+# Read the guard note from sudo.md and the Bash fences from its reference.
+# The hook must reject the complete transaction before any policy write, even in a
 # repository without managed worktrees. The allowed control runs the same
 # transaction against a scratch directory with an unprivileged sudo shim.
 #
@@ -22,6 +22,7 @@ set -uo pipefail
 SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 SUDO_MD="$REPO_ROOT/commands/repo/sudo.md"
+SUDO_REF="$REPO_ROOT/skills/repo/references/sudo-reference.md"
 GUARD="$REPO_ROOT/hooks/repo/guard-destructive.sh"
 
 # Every case here is unconditional — nothing in this suite is environment- or
@@ -29,7 +30,7 @@ GUARD="$REPO_ROOT/hooks/repo/guard-destructive.sh"
 # column is kept because run.sh's delegated-suite plumbing parses the shared
 # `Skipped:` summary line when present.
 
-for f in "$SUDO_MD" "$GUARD"; do
+for f in "$SUDO_MD" "$SUDO_REF" "$GUARD"; do
     if [[ ! -f "$f" ]]; then
         echo "FATAL: required file not found at $f" >&2
         exit 1
@@ -102,7 +103,7 @@ flatten() {
         | tr -s '[:space:]' ' '
 }
 
-# fence <regex on the fence's first line> -> that bash fence of sudo.md, as
+# fence <regex on the fence's first line> -> that bash fence of the reference, as
 # written (indented fences included). The behaviour sections drive the doc's
 # real text, never a copy.
 fence() {
@@ -110,7 +111,7 @@ fence() {
         /^[[:space:]]*```bash[[:space:]]*$/ { inf = 1; buf = ""; next }
         /^[[:space:]]*```[[:space:]]*$/ { if (inf) { if (buf ~ first) { print buf; exit }; inf = 0 }; next }
         inf { buf = buf $0 "\n" }
-    ' "$SUDO_MD"
+    ' "$SUDO_REF"
 }
 F_HELPERS="$(fence '^ *# repo-sudo helpers ')"
 F_TRANSACTION="$(fence '^ *# repo-sudo transaction ')"
@@ -196,7 +197,7 @@ FENCES="$(awk '
     /^[[:space:]]*```bash[[:space:]]*$/ { f = 1; next }
     /^[[:space:]]*```[[:space:]]*$/     { f = 0; next }
     f { print }
-' "$SUDO_MD")"
+' "$SUDO_MD" "$SUDO_REF")"
 RM_COMMAND="$(sed -nE 's/^[[:space:]]*((sudo[[:space:]]+)?rm[[:space:]].*)/\1/p' <<< "$FENCES")"
 assert_eq "the published fences use the documented rm command" 'rm -f "$path"' "$RM_COMMAND"
 assert_contains "the note shows the published deletion command" "$NOTE" "`$RM_COMMAND`"
@@ -300,8 +301,9 @@ cat > "$SHIM_BIN/sudo" <<'SHIM'
 case "${1:-}" in
     --)
         shift
+        [ "${1:-}" = /bin/bash ] || exit 99
         case "${4:-}" in
-            *'REPO_SUDO_DIR="'"${FAKE_SUDOERS:?}"'"'*) exec "$@" ;;
+            *'REPO_SUDO_DIR="'"${FAKE_SUDOERS:?}"'"'*) shift; exec bash "$@" ;;
             *) echo "test shim requires the scratch sudoers directory" >&2; exit 99 ;;
         esac ;;
     -n) printf '    (ALL) PASSWD: ALL\n' ;;

@@ -15,8 +15,8 @@
 # commands/repo/sudo.md now derives an injective, sudo-readable name, proves
 # ownership from the file's exact content, and verifies the effect from
 # sudo's own policy listing. That logic lives in bash fences inside the
-# markdown, so this suite reads each fence OUT OF THE DOCUMENT and runs it,
-# the way test-sudo-rm-guard-contract.sh reads sudo.md's rm calls. Nothing is
+# command and reference, so this suite extracts each published fence and runs
+# it, the way test-sudo-rm-guard-contract.sh reads the transaction. Nothing is
 # restated here that could drift from the doc: a fence that is deleted or
 # renamed makes the extraction assertions fail instead of silently testing a
 # copy.
@@ -44,9 +44,10 @@ SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 SUDO_MD="$REPO_ROOT/commands/repo/sudo.md"
 HOST_MD="$REPO_ROOT/commands/repo/host-optimize.md"
+SUDO_REF="$REPO_ROOT/skills/repo/references/sudo-reference.md"
 FIX="$SCRIPT_DIR/fixtures/sudo"
 
-for f in "$SUDO_MD" "$HOST_MD" "$FIX/capture.sh" "$FIX/chain-dotted-legacy.txt" \
+for f in "$SUDO_MD" "$HOST_MD" "$SUDO_REF" "$FIX/capture.sh" "$FIX/chain-dotted-legacy.txt" \
     "$FIX/listing-all.txt" "$FIX/listing-scoped.txt"; do
     if [[ ! -f "$f" ]]; then
         echo "FATAL: required file not found at $f" >&2
@@ -120,7 +121,9 @@ case "$cmd" in
             exit 1
         fi
         export SHIM_PRIVILEGED="$op"
-        exec "$@" ;;
+        # Use the suite's Bash for the nested shell, too.
+        shift
+        exec bash "$@" ;;
     -l)
         if [ "${2:-}" = -U ] && [ "${SHIM_PRIVILEGED:-}" != transaction ]; then exit 99; fi
         [ -z "${SHIM_LISTING:-}" ] || cat "$SHIM_LISTING"
@@ -207,12 +210,12 @@ fence() {
         inf { buf = buf $0 "\n" }
     ' "$1" | sed "s#/etc/sudoers\\.d#$SD#g"
 }
-F_HELPERS="$(fence "$SUDO_MD" '^ *# repo-sudo helpers ')"
+F_HELPERS="$(fence "$SUDO_REF" '^ *# repo-sudo helpers ')"
 F_STATE="$(fence "$SUDO_MD" '^ *# repo-sudo state ')"
 F_STATUS="$(fence "$SUDO_MD" '^ *# repo-sudo status ')"
 F_PREVIEW="$(fence "$SUDO_MD" '^ *# repo-sudo preview ')"
-F_TRANSACTION="$(fence "$SUDO_MD" '^ *# repo-sudo transaction ')"
-F_POSTURE="$(fence "$HOST_MD" '^ *# host-optimize sudo posture ')"
+F_TRANSACTION="$(fence "$SUDO_REF" '^ *# repo-sudo transaction ')"
+F_POSTURE="$(fence "$SUDO_REF" '^ *# host-optimize sudo posture ')"
 
 # run_bash <bash text>: run it with the shims in front, record OUT and RC
 run_bash() {
