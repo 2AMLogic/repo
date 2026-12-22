@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.54 (2026-12-22)
+
 - **`/repo:release` includes the approved changelog in cargo-release, bumpversion and bump2version release tags (#1449).** Phase 5 stages the changelog even on a first release, verifies the bumped versions, and creates one commit and an annotated tag. The Cargo arm checks the release branch and the selected workspace packages and stops before the bump if a package requires a pre-release hook or replacements. All three arms stop before bumping when the project configures release signing through its tool. Phase 6 retains control of the push.
 
 ## 0.29.53 (2026-12-22)
