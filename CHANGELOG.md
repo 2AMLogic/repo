@@ -4,7 +4,7 @@
 
 ## 0.29.50 (2026-12-22)
 
-- **`/repo:release` takes the previous release from the tags reachable from the checkout (#1462).** The changelog gate in Phase 1.5, the release log and diff in Phase 3 and the changelog coverage check in Phase 5 sorted every tag in the repository, so a higher tag on an unmerged branch set the baseline: the log listed commits an earlier tag had already released, the diff showed the branch's files as deleted, and the gate demanded a changelog heading for a version the default branch never shipped. All three now sort only the tags merged into HEAD, and a checkout with no reachable tag takes the first-release path. Phase 5 verifies the release tag by looking `v$NEW` up directly and requiring it to point at HEAD, whichever bump tool created it, instead of printing the highest tag of all. New suite `commands/repo/tests/test-release-reachable-tag.sh` runs the published blocks against a two-branch fixture.
+- **`/repo:reset` now stashes non-ignored untracked files alongside tracked work (#1459).** Both working-tree checks include untracked paths even when Git is configured to hide them. Before stashing, reset reports any ignored file that a restored tracked path could overwrite, or any assumed-unchanged path whose local edits Git could omit, and leaves the original work in place. A failed or incomplete stash stops the reset before pruning or switching branches. Stash review shows staged changes, working-tree changes and saved untracked files separately, including paths present in more than one group. If inspection fails, reset keeps the stash and stops before offering Drop.
 
 ## 0.29.49 (2026-12-22)
 
