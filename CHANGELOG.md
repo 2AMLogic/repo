@@ -2,11 +2,13 @@
 
 ## Unreleased
 
+## 0.29.52 (2026-12-22)
+
+- **`/repo:update-tools` and `/repo:optimize-ci` split under Antigravity's 24 KB preload cap (#1248).** The generated per-verb Codex skills `repo-update-tools` (74,605 bytes) and `repo-optimize-ci` (28,628 bytes) exceeded the 24,000-byte `/skill` preload cap. `commands/repo/update-tools.md` (now ~21.6 KB) keeps the metadata sweep, the linked-receipt probe, every confirmation gate and `## Safety Rules` inline and moves the per-step detail into `skills/repo/references/update-tools-{discovery,versions,report,update,landing}.md`; `commands/repo/optimize-ci.md` (now ~20.3 KB) keeps the required-check rule for path filtering inline and moves the other fix shapes and the fan-out survey into `skills/repo/references/optimize-ci-{fixes,survey}.md`. Each step points at its guide ("Read before running this step") on both `.claude/` and `.agents/` installs. Moved text is verbatim; behavior is unchanged. The new guides are registered in `SHIPPED_REFERENCE_NAMES` so the Codex legacy-references migration keeps them, the update-tools tests assert against the command with its guides spliced back in, and `hooks/repo/tests/test-install-codex-skill.sh` now fails when any generated per-command skill is 24,000 bytes or more, naming the skill and its size.
+
 ## 0.29.51 (2026-12-22)
 
 - `/repo:update-tools` escapes pipes in the unavailable linked `VERSION` path (#1445). A link root named with a pipe no longer splits the report row into five cells: the Status cell keeps the channel, the consumer minimum and the host-update guidance, and the lookup still uses the literal path.
-
-- **`/repo:update-tools` and `/repo:optimize-ci` split under Antigravity's 24 KB preload cap (#1248).** The generated per-verb Codex skills `repo-update-tools` (74,605 bytes) and `repo-optimize-ci` (28,628 bytes) exceeded the 24,000-byte `/skill` preload cap. `commands/repo/update-tools.md` (now ~21.6 KB) keeps the metadata sweep, the linked-receipt probe, every confirmation gate and `## Safety Rules` inline and moves the per-step detail into `skills/repo/references/update-tools-{discovery,versions,report,update,landing}.md`; `commands/repo/optimize-ci.md` (now ~20.3 KB) keeps the required-check rule for path filtering inline and moves the other fix shapes and the fan-out survey into `skills/repo/references/optimize-ci-{fixes,survey}.md`. Each step points at its guide ("Read before running this step") on both `.claude/` and `.agents/` installs. Moved text is verbatim; behavior is unchanged. The new guides are registered in `SHIPPED_REFERENCE_NAMES` so the Codex legacy-references migration keeps them, the update-tools tests assert against the command with its guides spliced back in, and `hooks/repo/tests/test-install-codex-skill.sh` now fails when any generated per-command skill is 24,000 bytes or more, naming the skill and its size.
 
 ## 0.29.50 (2026-12-22)
 
