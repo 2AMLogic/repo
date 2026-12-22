@@ -438,6 +438,32 @@ assert_eq "--link --no-codex exits 0" "0" "$LINK_RC"
 assert_eq "two documented links are committed with --no-codex" "2" "$(awk '$1 == "120000"' <<<"$(committed_payload_modes "$C_NOCODEX")" | grep -c .)"
 if [[ ! -e "$C_NOCODEX/.agents/skills/repo" && ! -L "$C_NOCODEX/.agents/skills/repo" ]]; then ok "--no-codex writes no Codex link"; else no "--no-codex writes no Codex link"; fi
 
+check_linked_block() {
+    local file="$1/CLAUDE.md" setting="$2" paths="$3" block
+    assert_eq "$setting writes one opening marker" "1" "$(grep -Fxc '<!-- BEGIN REPO-SKILLS -->' "$file")"
+    assert_eq "$setting writes one closing marker" "1" "$(grep -Fxc '<!-- END REPO-SKILLS -->' "$file")"
+    block="$(sed -n '/^<!-- BEGIN REPO-SKILLS -->$/,/^<!-- END REPO-SKILLS -->$/p' "$file")"
+    assert_contains "$setting names the installed links in the block" "$block" "$paths are committed symlinks"
+    if [[ "$setting" == --no-codex ]]; then
+        assert_not_contains "--no-codex omits the Codex path throughout the block" "$block" '.agents/skills/repo'
+    fi
+}
+check_linked_block "$C_DEFAULT" default '`.claude/commands/repo`, `.claude/skills/repo` and `.agents/skills/repo`'
+check_linked_block "$C_NOCODEX" --no-codex '`.claude/commands/repo` and `.claude/skills/repo`'
+
+# Fresh consumers have only the managed block in CLAUDE.md. Compare every byte on re-link.
+cp "$C_NOCODEX/CLAUDE.md" "$SCRATCH/nocodex-before.md"
+link_install "$C_NOCODEX" --link --root "$ROOT" -y
+assert_eq "enabling Codex on re-link exits 0" "0" "$LINK_RC"
+cmp -s "$C_DEFAULT/CLAUDE.md" "$C_NOCODEX/CLAUDE.md"
+assert_eq "enabling Codex restores the default block" "0" "$?"
+for run in first repeated; do
+    link_install "$C_NOCODEX" --link --root "$ROOT" -y --no-codex
+    assert_eq "$run re-link with --no-codex exits 0" "0" "$LINK_RC"
+    cmp -s "$SCRATCH/nocodex-before.md" "$C_NOCODEX/CLAUDE.md"
+    assert_eq "$run re-link with --no-codex matches the original block" "0" "$?"
+done
+
 # --dry-run (C4): names the links, changes nothing anywhere.
 C_DRY="$SCRATCH/consumer-dry"; new_target "$C_DRY"
 DRY_C_BEFORE="$(tree_fingerprint "$C_DRY")"

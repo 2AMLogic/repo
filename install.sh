@@ -892,7 +892,11 @@ linked_write_claude_md_block() {
     echo "$MARKER_BEGIN"
     echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) installed in **linked"
     echo "mode** — general repository hygiene and environment commands invoked as \`/repo:<command>\`."
-    echo "\`.claude/commands/repo\`, \`.claude/skills/repo\` and \`.agents/skills/repo\` are committed symlinks"
+    if [[ "$CODEX" == true ]]; then
+      echo "\`.claude/commands/repo\`, \`.claude/skills/repo\` and \`$CODEX_SKILL_REL\` are committed symlinks"
+    else
+      echo '`.claude/commands/repo` and `.claude/skills/repo` are committed symlinks'
+    fi
     echo "into the \`$LINK_CHANNEL\` channel of this machine's link root, so the version in force is"
     echo "whatever that channel points at and nothing here changes per release. Run \`/repo:help\` for"
     echo "the command list. Managed by \`install.sh --link\` — edit outside the markers only."
