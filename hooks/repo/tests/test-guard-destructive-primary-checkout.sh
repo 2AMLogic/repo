@@ -2943,6 +2943,22 @@ pc_verdict allow "quoted command word: a quoted keyword is no keyword and stays 
     '"time" git commit -m x' "$PC_REPO" "$AGENT"
 pc_verdict allow "quoted command word: a backslashed launcher stays out of scope" \
     '\nohup git commit -m x' "$PC_REPO" "$AGENT"
+# repo#1415: one more recorded limit, a line continuation that splits the
+# command over two physical lines (`gi\<newline>t commit -m x`), is recorded
+# in the header only. Its allow is not asserted, so a reading that joins the
+# lines can deny it without touching this suite. What such a reading has to
+# keep is asserted: the ordinary commit ("git commit in primary is denied",
+# "git commit inside a worktree is allowed", both above), and help text.
+# Inside single quotes a backslash and the newline after it are printed, not
+# joined, so displaying them runs nothing in either checkout.
+PC_HELP=(
+    $'echo \'usage: git commit -m MESSAGE \\\n           --amend\''
+    $'echo \'gi\\\nt commit -m x\''
+)
+for _pc_cmd in "${PC_HELP[@]}"; do
+    pc_verdict allow "multiline help text: ${_pc_cmd//$'\n'/\\n} is allowed in the primary checkout" "$_pc_cmd" "$PC_REPO" "$AGENT"
+    pc_verdict allow "multiline help text: ${_pc_cmd//$'\n'/\\n} is allowed in a linked worktree" "$_pc_cmd" "$PC_WT" "$AGENT"
+done
 unset _pc_cmd
 
 PC_CFG=$(make_wt_repo_linked)

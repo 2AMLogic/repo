@@ -19683,7 +19683,8 @@ primary_checkout_document_only() {
 # grep ahead of this resolver and pcm_cand) admit those spellings; they
 # only grant a look at the original text. What is not read that way -- a
 # word that still needs a runtime expansion, ANSI-C quoting, a prefix word
-# in a quoted spelling -- keeps the verdict it always had: limit 8 below.
+# in a quoted spelling, a command continued over two physical lines -- keeps
+# the verdict it always had: limit 8 below.
 #
 # COMMAND SUBSTITUTIONS (#15505, #15523). `$( ...)`, backquotes and the
 # process substitutions `<( ...)` / `>( ...)` run their body as a command, in
@@ -19783,7 +19784,8 @@ primary_checkout_document_only() {
 #      keep their scope across lines (#15523); before it a `cd` inside any of
 #      them, in a pipeline element, or in the body of a heredoc moved the cwd
 #      of everything scanned after it (false allow from the primary with a
-#      worktree named, false deny the other way round).
+#      worktree named, false deny the other way round). A line continuation
+#      in ordinary command text is not this limit: see limit 8.
 #   6. Unchanged, out of scope here: (#14973) git/gh inside a child script or
 #      an interpreter argument (`bash -c '...'`); a heredoc body still has its
 #      lines scanned as commands (#15487), so prose in it that begins with
@@ -19801,11 +19803,41 @@ primary_checkout_document_only() {
 #   8. FAIL-OPEN, out of scope of repo#1409 (deliberate; each keeps the
 #      verdict it always had). A command word that still needs a runtime
 #      expansion once its quotes and backslashes are removed (`g$Xit commit
-#      -m x`), one in ANSI-C quoting pcm_word() does not read (`$'git' commit
-#      -m x`, `git $'commit' -m x`), and a prefix word in a quoted spelling
-#      (`"time"`, `\nohup`, `\command`) are not recognised, and hide the
-#      mutation behind them the way limit 6 hides it behind any other command
-#      word. Aliases and functions are not modelled either.
+#      -m x`) is not recognised. Neither are three spellings that need no
+#      expansion and that bash runs as the bare command (measured,
+#      repo#1415):
+#      - ANSI-C quoting, which pcm_word() does not read (`$'git' commit -m
+#        x`, `git $'commit' -m x`).
+#      - A prefix word in a quoted spelling (`"time" git commit -m x`,
+#        `\nohup git commit -m x`, `\command git commit -m x`). A quoted
+#        keyword is no keyword, so pcm_cmdidx() matches the prefix words as
+#        they are spelled; what bash then runs -- the external `time` or
+#        `nohup`, the `command` builtin -- is no launcher to it, and hides
+#        the mutation behind it the way limit 6 hides it behind any other
+#        command word.
+#      - A line continuation in ORDINARY command text that leaves the
+#        executable word and its subcommand on two physical lines: inside
+#        either word (`gi\<newline>t commit -m x`, `git comm\<newline>it -m
+#        x`) or between them (`git \<newline>commit -m x`, and `gh pr
+#        \<newline>checkout 5` likewise). bash joins the two lines before it
+#        reads a word. The candidate grep is line-oriented and this
+#        resolver's awk takes one physical line per record (qsplit() elides
+#        the pair only when both bytes reach it in one buffer), so nothing
+#        they read holds both words and the command is never a candidate.
+#        This is the per-line model again, but not limit 5. There a
+#        substitution body that spans lines loses its QUOTE STATE, so a
+#        `cd` or a command can be bound to the wrong scope, in both
+#        directions. Ordinary command text keeps its cwd and its `( ... )`
+#        scope across lines (`cd <worktree> && \<newline>git commit -m x` is
+#        resolved in the worktree) and reads whatever one line holds (`git
+#        commit \<newline>-m x` is denied): what it loses is the command
+#        that the continuation splits. The same reading fails CLOSED on a
+#        line that is the rest of an argument and begins with the command
+#        (`echo \<newline>git commit -m x`, or the second line of a quoted
+#        string), as a heredoc body line does in limit 6. Inside single
+#        quotes the two bytes are no continuation: `echo 'gi\<newline>t
+#        commit -m x'` prints them, and stays allowed in either checkout.
+#      Aliases and functions are not modelled either.
 # #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
 # 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
 # arm below walks them before matching `pr checkout`. Args are emitted with
