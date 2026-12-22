@@ -11,14 +11,18 @@ SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 UPDATE_MD="$REPO_ROOT/commands/repo/update-tools.md"
 FOLLOWUPS_MD="$REPO_ROOT/commands/repo/followups.md"
-# The routing detail lives in skills/repo/references/followups-*.md (repo#1230);
-# assert against the command with its guides spliced back in.
+# The routing detail lives in skills/repo/references/followups-*.md (repo#1230)
+# and the squad discovery, report and update detail in
+# skills/repo/references/update-tools-*.md (repo#1248); assert against each
+# command with its guides spliced back in.
 # shellcheck source=lib/followups-surface.sh
 source "$SCRIPT_DIR/lib/followups-surface.sh"
-SURFACE_TMP="$(mktemp)"
-trap 'rm -f "$SURFACE_TMP"' EXIT
-build_doc_surface "$FOLLOWUPS_MD" "$REPO_ROOT/skills/repo/references" "$SURFACE_TMP"
-FOLLOWUPS_MD="$SURFACE_TMP"
+SURFACE_TMP="$(mktemp -d)"
+trap 'rm -rf "$SURFACE_TMP"' EXIT
+build_doc_surface "$FOLLOWUPS_MD" "$REPO_ROOT/skills/repo/references" "$SURFACE_TMP/followups.md"
+FOLLOWUPS_MD="$SURFACE_TMP/followups.md"
+build_doc_surface "$UPDATE_MD" "$REPO_ROOT/skills/repo/references" "$SURFACE_TMP/update-tools.md"
+UPDATE_MD="$SURFACE_TMP/update-tools.md"
 
 PASS=0; FAIL=0
 flat() { tr '\n' ' ' | tr -s ' '; }
