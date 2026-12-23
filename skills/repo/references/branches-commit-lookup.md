@@ -1,14 +1,29 @@
 # Branch audit — lookup by commit (step 5b, arm 4b)
 
+## When arm 4 misses
+
+Arm 4 keys on the **branch's own
+name** as the PR head, which misses a review/scratch branch that tracks
+*someone else's* PR head — the motivating case is a local `pr-<N>-review`-style
+branch checked out to review PR #N, where PR #N was itself opened from a
+differently-named branch (e.g. `fix/...`). Once that PR squash-merges, the
+review branch matches none of arms 1–4: `<default>` has moved on so the trees
+differ, `git cherry` reports `+` (a squash never patch-id matches), and no PR
+was ever opened from the review branch's own head name — yet the work is fully
+landed.
+
+## The lookup
+
 `GET repos/{owner}/{repo}/commits/{commit_sha}/pulls` answers this directly: it
 lists every PR containing a given commit, **regardless of what head it was
-opened from**. This block resolves the local branch tip from its full ref
-before making the REST call, so it can run in a fresh shell, and prints one
-line — the count line, or nothing when the lookup could not answer:
+opened from**. The call is asked about `<branch-sha>`, the tip resolved at the
+start of step 5, so a tag sharing the branch's name is never what it sees. The
+block prints one line — the count line, or nothing when the lookup could not
+answer:
 
 ```bash
 (
-  tip=$(git rev-parse --verify "refs/heads/<branch>") || exit 1
+  tip="<branch-sha>"
   diagnostic=$(mktemp) || exit 1
   trap 'rm -f "$diagnostic"' EXIT
   if answer=$(gh api "repos/{owner}/{repo}/commits/${tip}/pulls" \
