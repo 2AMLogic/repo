@@ -10906,6 +10906,66 @@ ln -s "$WC_MAIN/src" "$WC_MAIN/dist-link-src"
 assert_wc deny "#582 control: cp into a plain main-checkout dir denies" "$WC_WT" "" "cp /tmp/a $WC_MAIN/src/f"
 assert_wc allow "#582 control: cp into the managed worktree allows" "$WC_WT" "" "cp /tmp/a $WC_WT/f"
 
+# #1532: check each write policy through hook JSON. All rows share the
+# same managed worktree, including the corresponding permitted destinations.
+_wc1532_main="$WC_MAIN/src/result.txt"
+_wc1532_reason="write to '${_wc1532_main}' resolves to the main repository checkout"
+_wc1532_env="LOOM_WORKTREE_PATH=$WC_WT"
+_wc1532_destinations() {
+    local description="$1" cwd="$2" prefix="$3" suffix="${4:-}"
+    local protected="$prefix$_wc1532_main$suffix" permitted="$prefix$WC_WT/result.txt$suffix"
+    assert_wc deny "#1532 $description: protected destination" "$cwd" "$_wc1532_env" "$protected"
+    assert_wc_reason "#1532 $description: names the protected destination" "$cwd" "$_wc1532_env" "$protected" "$_wc1532_reason"
+    assert_wc allow "#1532 $description: worktree destination" "$cwd" "$_wc1532_env" "$permitted"
+}
+_wc1532_cp=$'cp\t/tmp/source\t'
+_wc1532_destinations "tab-separated copy" "$WC_WT" "$_wc1532_cp"
+_wc1532_destinations "tab-separated move" "$WC_WT" $'mv\t/tmp/source\t'
+_wc1532_destinations "recursive copy with two sources" "$WC_WT" $'cp\t-r\t/tmp/one\t/tmp/two\t'
+_wc1532_destinations "copy after a separator" "$WC_WT" "true; $_wc1532_cp"
+_wc1532_destinations "continued copy destination" "$WC_WT" "$_wc1532_cp"$'\\\n'
+for _wc1532_redirect in '<' '>' '2>'; do
+    _wc1532_destinations "copy with $_wc1532_redirect redirection" "$WC_WT" "$_wc1532_cp" $'\t'"$_wc1532_redirect"$'\t/dev/null'
+done
+assert_wc allow "#1532 copy: scratch destination" "$WC_WT" "$_wc1532_env" "${_wc1532_cp}/tmp/result.txt"
+
+for _wc1532_reader in "python3 -c 'pass'; bash <<'DOC'" 'python3 -c "pass"; bash <<DOC' \
+    'python3 -c "pass"; $SHELL <<DOC' "python3 -m json.tool /dev/null && bash <<'DOC'" "cat <<'DOC' | python3 | bash"; do
+    _wc1532_destinations "heredoc ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_reader"$'\n'": > " $'\nDOC'
+done
+assert_wc allow "#1532 heredoc: same body read as text" "$WC_MAIN" "$_wc1532_env" \
+    "python3 -c 'pass'; cat <<'DOC'"$'\n'": > $_wc1532_main"$'\nDOC'
+assert_wc allow "#1532 heredoc: quoted pipeline text is data" "$WC_MAIN" "$_wc1532_env" \
+    "cat <<'DOC' '| bash preview'; bash -c :"$'\n'": > $_wc1532_main"$'\nDOC'
+
+_wc1532_mixed="cat <<'DOC' | python3 | bash"$'\n''Path("result.txt").write_text("sample")'$'\nDOC'
+assert_wc deny "#1532 heredoc: structured write in a mixed pipeline" "$WC_MAIN" "$_wc1532_env" "$_wc1532_mixed"
+assert_wc_reason "#1532 heredoc: structured write reason" "$WC_MAIN" "$_wc1532_env" "$_wc1532_mixed" \
+    "this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write"
+assert_wc allow "#1532 heredoc: structured write from the worktree" "$WC_WT" "$_wc1532_env" "$_wc1532_mixed"
+
+_wc1532_write='echo "$(cat > "$DEST/result.txt")"'
+_wc1532_env="-u DEST $_wc1532_env"
+assert_wc deny "#1532 assignment: destination unknown at the write" "$WC_WT" "$_wc1532_env" "$_wc1532_write; DEST=$WC_WT"
+assert_wc_reason "#1532 assignment: unresolved destination" "$WC_WT" "$_wc1532_env" "$_wc1532_write; DEST=$WC_WT" \
+    "Unresolvable write targets fail closed"
+assert_wc allow "#1532 assignment: worktree destination set before the write" "$WC_WT" "$_wc1532_env" "DEST=$WC_WT; $_wc1532_write"
+assert_wc allow "#1532 assignment: later reassignment leaves an earlier worktree write allowed" \
+    "$WC_WT" "$_wc1532_env" "DEST=$WC_WT; $_wc1532_write; DEST=$WC_MAIN"
+assert_wc deny "#1532 assignment: earlier protected destination" "$WC_WT" "$_wc1532_env" "DEST=$WC_MAIN/src; $_wc1532_write"
+assert_wc_reason "#1532 assignment: names the earlier protected destination" "$WC_WT" "$_wc1532_env" \
+    "DEST=$WC_MAIN/src; $_wc1532_write" "$_wc1532_reason"
+
+_wc1532_child_suffix='; cat > "$DEST/result.txt")"'
+_wc1532_child_main='echo "$(DEST='"$WC_MAIN/src$_wc1532_child_suffix"
+_wc1532_child_wt='echo "$(DEST='"$WC_WT$_wc1532_child_suffix"
+assert_wc deny "#1532 assignment: child-local protected destination" "$WC_WT" "$_wc1532_env" \
+    "DEST=$WC_WT; $_wc1532_child_main"
+assert_wc_reason "#1532 assignment: conflicting child binding fails closed" "$WC_WT" "$_wc1532_env" \
+    "DEST=$WC_WT; $_wc1532_child_main" "Unresolvable write targets fail closed"
+assert_wc allow "#1532 assignment: child-local worktree destination" "$WC_WT" "$_wc1532_env" \
+    "$_wc1532_child_wt; DEST=$WC_MAIN"
+
 # -- registered (unmanaged) worktrees --
 assert_wc allow "#582 registered: cp into a nested unmanaged worktree allows" "$WC_WT" "" "cp /tmp/a $WC_NEST/src/f"
 assert_wc allow "#582 registered: relative cp from the nested worktree's own cwd allows" "$WC_NEST" "" "cp /tmp/a src/f"

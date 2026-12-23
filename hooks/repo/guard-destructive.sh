@@ -2369,7 +2369,7 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
 # If prefix_end is supplied, count complete segments from that source prefix
 # before appending any synthetic substitution segments. A value past the end
 # includes the final segment even when it has no terminating separator.
-function qsplit(s, ansi_marker, prefix_end,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi, cmt, pi, prefix) {
+function qsplit(s, ansi_marker, prefix_end, outer_only,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi, cmt, pi, prefix) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
@@ -2535,7 +2535,7 @@ function qsplit(s, ansi_marker, prefix_end,   out, n, i, c, j, qc, ci, tc, inner
         prefix = out
         QS_PREFIX_SEGMENTS = gsub(/\n/, "", prefix) + (prefix_end > n)
     }
-    return out subst_inner(s, sdep, sq)
+    return outer_only ? out : out subst_inner(s, sdep, sq)
 }
 # cont_redir_record(s, n, i) — repo#1108. i indexes the backslash of a line
 # continuation qsplit() has just proved UNQUOTED. bash deletes `\`+newline
@@ -10615,7 +10615,7 @@ function _hd_pair_frames(input, k, outer,   depth, n, c, q, SQ, DQ, BT) {
     }
     return outer "a"
 }
-function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, SQ, DQ, BT) {
+function _hd_walk(line, limit, cuts, collect,   j, c, nc, t, top, q, stk, start, prefix, prev, SQ, DQ, BT) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
@@ -10710,6 +10710,11 @@ function _hd_walk(line, limit,   j, c, nc, t, top, q, stk, start, prefix, prev, 
                 if (t != "g") { prev = "x"; continue }
             } else if (c == ";" || (c == "|" && prev != ">") ||
                        (c == "&" && prev != ">" && prev != "<")) {
+                if (collect && stk == "") {
+                    if (c == "|" && nc != "|" && prev != "|") cuts[j] = "pipe"
+                    else if (c == "&" && prev == "|") cuts[j] = "pipe"
+                    else if (c != "&" || nc != ">") cuts[j] = "list"
+                }
                 prefix = ""; start = j + 1
             }
         }
@@ -10913,11 +10918,28 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
+# Starting at the heredoc, keep only the receiving pipeline. _hd_walk
+# already recognizes the quoted and escaped punctuation on this line.
+function write_heredoc_stages(line, p, segs,   cuts, i, n, first, len) {
+    len = length(line)
+    _hd_walk(line, len + 1, cuts, 1)
+    first = 1
+    for (i = 1; i <= len + 1; i++) {
+        if (i <= len && !(i in cuts)) continue
+        if (i > p) {
+            segs[++n] = substr(line, first, i - first)
+            if (cuts[i] != "pipe") break
+        }
+        first = i + 1
+    }
+    return n
+}
+function interpreter_opener_kind(line, p,   n, segs, i, seg, m, toks, j, base, kind, structured, shell, unknown) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
-    n = split(line, segs, /[;&|]+/)
+    if (HD_STK != "" || HD_QUOTE != "") p = 0
+    n = p ? write_heredoc_stages(line, p, segs) : split(line, segs, /[;&|]+/)
     for (i = 1; i <= n; i++) {
         seg = segs[i]
         sub(/^[ \t]+/, "", seg)
@@ -10953,7 +10975,7 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
         # body scanned exactly as before (the original #5351 behavior, no
         # change here).
         if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/)
-            return "shell"
+            kind = "shell"
         # STRUCTURED (non-shell) interpreters -- python/perl/ruby/node -- hand
         # the body to a language with its OWN grammar, in which a bare `>` is
         # routinely a comparison/generic operator, not a redirection (#331:
@@ -10962,18 +10984,34 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
         # redirect to a file literally named "0"). mask_heredoc_bodies_selective()
         # below applies a dedicated write-marker scan for this kind instead of
         # handing the raw body to the shell-syntax scanner.
-        if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/)
-            return "structured"
+        else if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/)
+            kind = "structured"
         # (3) Fail CLOSED on a command word that resolves to no name at all --
         # a variable / command substitution, or an empty word. See the
         # FAIL-CLOSED TAIL note above: resolvable-but-unknown command words
         # (`cat`, `tee`, a repo script) keep masking, per #5181. Treated the
         # same as "shell" (body stays fully visible, unmasked) since this
         # guard cannot prove what the resolved interpreter actually is.
-        if (base == "" || base ~ /[$`]/)
-            return "unresolvable"
+        else if (base == "" || base ~ /[$`]/)
+            kind = "unresolvable"
+        else {
+            # A plain cat is a data sink. For an unclassified reader (which
+            # can include compound shell syntax), retain any prior protection.
+            if (p && base != "cat") unknown = 1
+            continue
+        }
+        if (!p) return kind
+        if (kind == "structured") structured = 1
+        else shell = 1
     }
-    return ""
+    if (unknown) {
+        kind = interpreter_opener_kind(line, 0)
+        if (kind == "structured") structured = 1
+        else if (kind != "") shell = 1
+    }
+    if (shell && structured) return "mixed"
+    if (shell) return "shell"
+    return structured ? "structured" : ""
 }
 # Boolean wrapper over interpreter_opener_kind() -- kept so any FUTURE caller
 # that only needs "is this opener interpreter-fed at all" (the pre-#331
@@ -11227,7 +11265,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                 if (trimmed == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
-            kind = interpreter_opener_kind(line)
+            kind = interpreter_opener_kind(line, shell_only ? p : 0)
             # A captured script is shell input when it is interpreted later,
             # regardless of quoting or expansions at capture time.
             if (kind == "" && _heredoc_capture_reparsed(line, p, orig)) kind = "shell"
@@ -11244,12 +11282,15 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                     gsub(/./, MASKC, body)
                     lines[j] = body
                 }
-            } else if (shell_only && kind == "structured") {
+            } else if (shell_only && (kind == "structured" || kind == "mixed")) {
                 bodytext = ""
                 for (j = i + 1; j < closeat; j++)
                     bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
                 hasmarker = structured_body_has_write_marker(bodytext)
-                if (hasmarker) {
+                if (kind == "mixed") {
+                    # Keep the shell view and the structured write check.
+                    if (hasmarker) lines[i + 1] = "> __loom_opaque_heredoc_write__\n" lines[i + 1]
+                } else if (hasmarker) {
                     first = 1
                     for (j = i + 1; j < closeat; j++) {
                         if (first) {
@@ -13650,8 +13691,25 @@ extract_write_targets() {
     # data -- unlike `$(` and backticks, which still expand inside double
     # quotes and open a fresh unquoted level of their own. Inside plain single
     # quotes backslashes are literal, so the next SQ always closes the span.
-    function extract_proc_subst(s, ps_owned, syntax,   C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, ps_body, out_start, out, id, fr, fk, comment) {
-        if (!syntax && index(s, "<(") == 0 && index(s, ">(") == 0) return s
+    function queue_subst(body, op, closed, owned, restore,   id, marker, cmd, closer) {
+        cmd = (op == "$(" || op == BQ)
+        closer = (op == BQ ? BQ : ")")
+        if (cmd && !closed) closer = ""
+        if (body ~ /^[ \t\n]*$/) return op (cmd ? body : "") closer
+        id = ++q_tail
+        q_text[id] = body
+        q_cwd[id] = curcwd
+        owned[id] = 1
+        marker = PSMARK id PSMARK
+        if (cmd) { restore[id] = 1; restore[0] = 1 }
+        return op marker closer
+    }
+    function extract_proc_subst(s, ps_owned, syntax, restore,   bindings, C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, out_start, out, fr, fk, comment) {
+        # A command substitution expands against the bindings at this word.
+        # When the buffer both assigns and reads a variable, queue the whole
+        # child shell with the existing source-position binding/cwd snapshot.
+        bindings = !syntax && index(s, "=") && s ~ /[$][{a-zA-Z_]/ && (index(s, "$(") || index(s, BQ))
+        if (!syntax && !bindings && index(s, "<(") == 0 && index(s, ">(") == 0) return s
         n = split(s, C, "")
         split("", kind)
         split("", qs)
@@ -13681,10 +13739,21 @@ extract_write_targets() {
             # Backtick span closes at the next unescaped backtick regardless of
             # inner quoting (matching subst_depth()).
             if (c == BQ && !bs_escaped(s, i) && dep > 0 && kind[dep] == "B") {
+                if (dep == ps_dep) {
+                    out = out queue_subst(substr(s, ps_start, i - ps_start), ps_op, 1, ps_owned, restore)
+                    ps_dep = 0; out_start = i + 1
+                }
                 qs[dep] = ""
                 dep--
                 i++
                 continue
+            }
+            if (bindings && !dep && !bs_escaped(s, i) &&
+                (c == BQ || (c == "$" && C[i + 1] == "(" && C[i + 2] != "("))) {
+                out = out substr(s, out_start, i - out_start)
+                ps_dep = 1
+                ps_op = (c == BQ ? BQ : "$(")
+                ps_start = i + length(ps_op)
             }
             # Double-quoted span: only `$(` and backticks open a nested level;
             # `<(` and `>(` remain literal data.
@@ -13751,7 +13820,7 @@ extract_write_targets() {
                     if (ps_dep == 0) {
                         out = out substr(s, out_start, i - out_start)
                         ps_dep = dep
-                        ps_op = c
+                        ps_op = c "("
                         ps_start = i + 2
                     }
                     i += 2; continue
@@ -13764,16 +13833,7 @@ extract_write_targets() {
                     if (dep == ps_dep) {
                         dep--
                         ps_dep = 0
-                        ps_body = substr(s, ps_start, i - ps_start)
-                        if (ps_body !~ /^[ \t\n]*$/) {
-                            id = ++q_tail
-                            q_text[id] = ps_body
-                            q_cwd[id] = curcwd
-                            ps_owned[id] = 1
-                            out = out ps_op "(" PSMARK id PSMARK ")"
-                        } else {
-                            out = out ps_op "()"
-                        }
+                        out = out queue_subst(substr(s, ps_start, i - ps_start), ps_op, 1, ps_owned, restore)
                         out_start = i + 1
                     } else {
                         dep--
@@ -13786,16 +13846,7 @@ extract_write_targets() {
         if (syntax) return
         # Unclosed `<(` or `>(`: fail closed by queuing whatever was captured.
         if (ps_dep > 0) {
-            ps_body = substr(s, ps_start)
-            if (ps_body !~ /^[ \t\n]*$/) {
-                id = ++q_tail
-                q_text[id] = ps_body
-                q_cwd[id] = curcwd
-                ps_owned[id] = 1
-                out = out ps_op "(" PSMARK id PSMARK ")"
-            } else {
-                out = out ps_op "()"
-            }
+            out = out queue_subst(substr(s, ps_start), ps_op, 0, ps_owned, restore)
         } else {
             out = out substr(s, out_start)
         }
@@ -14809,15 +14860,27 @@ extract_write_targets() {
             scan_write_buffer(q_text[q_head], q_cwd[q_head], q_level[q_head], 0)
         }
     }
+    # The outer word still needs the original substitution spelling (for
+    # example inside a pathname). Keep the site marker until its segment
+    # has been associated with the pending child scan.
+    function restore_subst_text(s, restore,   out, p, id) {
+        while (match(s, PSMARK "[0-9]+" PSMARK)) {
+            p = RSTART + RLENGTH
+            id = substr(s, RSTART + 1, RLENGTH - 2) + 0
+            out = out substr(s, 1, p - 1) ((id in restore) ? q_text[id] : "")
+            s = substr(s, p)
+        }
+        return out s
+    }
     # Prepare the parallel segment views in caller-owned arrays before scanning.
     # BSD awk counts both declared parameters and supplied arguments against a
     # 50-slot limit, so keep temporary lexer state out of the recursive call.
     function prepare_write_buffer(text, views, seg_ps, prove_ifs,
                                   qbuf, out_buf, wbuf, gbuf, lbuf, hbuf, heads, nh, k, hw, HM,
                                   ps_before, ps_owned, has_ps, raw_segs, n_raw, ri, tmp, pid, first_head, ifs_end,
-                                  functions, checked, name) {
+                                  functions, checked, name, restore, scoped_buf, depth, quotes) {
         ps_before = q_tail
-        out_buf = extract_proc_subst(text, ps_owned)
+        out_buf = extract_proc_subst(text, ps_owned, 0, restore)
         has_ps = (q_tail > ps_before)
         # repo#1108: a line continuation inside an output redirection is
         # replaced by its same-line spelling before any text path below reads
@@ -14870,18 +14933,26 @@ extract_write_targets() {
         # byte follows a write command (#1177). Literal separator text
         # belongs in quotes -- `echo "a | b"`, or the single-quoted spelling,
         # is one inert argument to bash and to this scan alike.
+        # The placeholder view supplies only the substitutions still to scan.
+        # The outer command retains all original operands and quote context.
+        scoped_buf = out_buf
+        if (restore[0]) out_buf = cont_redir_buf(restore_subst_text(scoped_buf, restore))
         if (prove_ifs) {
             split("", functions)
             split("", checked)
             for (name in FN) functions[name] = FN[name]
             ifs_end = ifs_preserving_prefix(out_buf, functions, checked, 0, 1)
         }
-        qbuf = qsplit(out_buf, "", ifs_end)
+        qbuf = qsplit(out_buf, "", ifs_end, restore[0])
+        if (restore[0]) {
+            subst_depth(scoped_buf, depth, quotes)
+            qbuf = qbuf subst_inner(scoped_buf, depth, quotes)
+        }
         # Mark in-word newlines and adjust the IFS proof before rejoining
         # redirection ampersands (#1209, #1241).
         qbuf = nlmask(qbuf, QS_PREFIX_SEGMENTS)
         qbuf = rejoin_redir_amp(qbuf, views, NL_PREFIX_SEGMENTS)
-        hbuf = subst_heads(out_buf, HSEP)
+        hbuf = subst_heads(scoped_buf, HSEP)
 
         if (has_ps) {
             n_raw = split(qbuf, raw_segs, "\n")
@@ -16029,8 +16100,8 @@ _wt_dist_scratch_path() {
 if worktree_isolation_guard_enabled && \
    { [[ "$COMMAND_COMMENT_AMBIGUOUS" -eq 1 ]] || \
      [[ "$COMMAND_ASK_SCAN" == *">"* ]] || [[ "$COMMAND_ASK_SCAN" == *"tee"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *"cp "* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"<<"* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *cp[[:blank:]]* ]] || \
+     [[ "$COMMAND_ASK_SCAN" == *mv[[:blank:]]* ]] || [[ "$COMMAND_ASK_SCAN" == *"<<"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || [[ "$COMMAND_ASK_SCAN" == *"touch"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"ln "* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]]; }; then
     _WT_WRITE_BASE=""
