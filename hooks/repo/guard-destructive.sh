@@ -19802,42 +19802,32 @@ primary_checkout_document_only() {
 #      runs: denied from the primary checkout, allowed from a worktree.
 #   8. FAIL-OPEN, out of scope of repo#1409 (deliberate; each keeps the
 #      verdict it always had). A command word that still needs a runtime
-#      expansion once its quotes and backslashes are removed (`g$Xit commit
-#      -m x`) is not recognised. Neither are three spellings that need no
-#      expansion and that bash runs as the bare command (measured,
-#      repo#1415):
-#      - ANSI-C quoting, which pcm_word() does not read (`$'git' commit -m
-#        x`, `git $'commit' -m x`).
-#      - A prefix word in a quoted spelling (`"time" git commit -m x`,
-#        `\nohup git commit -m x`, `\command git commit -m x`). A quoted
-#        keyword is no keyword, so pcm_cmdidx() matches the prefix words as
-#        they are spelled; what bash then runs -- the external `time` or
-#        `nohup`, the `command` builtin -- is no launcher to it, and hides
-#        the mutation behind it the way limit 6 hides it behind any other
-#        command word.
+#      expansion once its quotes and backslashes are removed is not
+#      recognised. Neither are three families of spelling that need no
+#      expansion and that bash runs as the bare command (repo#1415):
+#      - ANSI-C quoting, which pcm_word() does not read.
+#      - A prefix word in a quoted spelling. A quoted keyword is no keyword,
+#        so pcm_cmdidx() matches the prefix words as they are spelled, and
+#        hides the mutation behind any other spelling the way limit 6 hides
+#        it behind any other command word.
 #      - A line continuation in ORDINARY command text that leaves the
-#        executable word and its subcommand on two physical lines: inside
-#        either word (`gi\<newline>t commit -m x`, `git comm\<newline>it -m
-#        x`) or between them (`git \<newline>commit -m x`, and `gh pr
-#        \<newline>checkout 5` likewise). bash joins the two lines before it
-#        reads a word. The candidate grep is line-oriented and this
-#        resolver's awk takes one physical line per record (qsplit() elides
-#        the pair only when both bytes reach it in one buffer), so nothing
-#        they read holds both words and the command is never a candidate.
+#        executable word and its subcommand on two physical lines. The
+#        candidate grep and this resolver's awk read one physical line at a
+#        time (qsplit() elides the pair only when both bytes reach it in one
+#        buffer), so the command is never a candidate.
 #        This is the per-line model again, but not limit 5. There a
 #        substitution body that spans lines loses its QUOTE STATE, so a
 #        `cd` or a command can be bound to the wrong scope, in both
 #        directions. Ordinary command text keeps its cwd and its `( ... )`
-#        scope across lines (`cd <worktree> && \<newline>git commit -m x` is
-#        resolved in the worktree) and reads whatever one line holds (`git
-#        commit \<newline>-m x` is denied): what it loses is the command
-#        that the continuation splits. The same reading fails CLOSED on a
-#        line that is the rest of an argument and begins with the command
-#        (`echo \<newline>git commit -m x`, or the second line of a quoted
-#        string), as a heredoc body line does in limit 6. Inside single
-#        quotes the two bytes are no continuation: `echo 'gi\<newline>t
-#        commit -m x'` prints them, and stays allowed in either checkout.
-#      Aliases and functions are not modelled either.
+#        scope across lines and reads whatever one line holds: what it loses
+#        is the command that the continuation splits. The same reading fails
+#        CLOSED on a line that is the rest of an argument and begins with the
+#        command, as a heredoc body line does in limit 6. Inside single
+#        quotes a backslash and newline are no continuation, and displaying
+#        them stays allowed in either checkout.
+#      Impact: the guard allows such a command from the primary checkout, so
+#      it can change that checkout's HEAD or history unchecked. Aliases and
+#      functions are not modelled either.
 # #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
 # 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
 # arm below walks them before matching `pr checkout`. Args are emitted with

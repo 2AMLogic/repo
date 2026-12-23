@@ -2944,9 +2944,9 @@ pc_verdict allow "quoted command word: a quoted keyword is no keyword and stays 
 pc_verdict allow "quoted command word: a backslashed launcher stays out of scope" \
     '\nohup git commit -m x' "$PC_REPO" "$AGENT"
 # repo#1415: one more recorded limit, a line continuation that splits the
-# command over two physical lines (`gi\<newline>t commit -m x`), is recorded
-# in the header only. Its allow is not asserted, so a reading that joins the
-# lines can deny it without touching this suite. What such a reading has to
+# command over two physical lines, is recorded in the header only. Its allow
+# is not asserted, so a reading that joins the lines can deny it without
+# touching this suite. What such a reading has to
 # keep is asserted: the ordinary commit ("git commit in primary is denied",
 # "git commit inside a worktree is allowed", both above), and help text.
 # Inside single quotes a backslash and the newline after it are printed, not
