@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The SQL guard denies a DDL statement that `echo` or `printf` pipes into a database client (#1533).** `echo 'DROP TABLE t;' | sqlite3 db` was allowed under the default `guards.sqlDdl`, while the same statement as an argument, a here-string or a heredoc was denied: the DDL scan reads a copy of the command in which quoted `echo`/`printf` text is blanked as inert data. A pipeline that carries `DROP TABLE`, `DROP DATABASE`, `DROP SCHEMA` or `TRUNCATE TABLE` text into `sqlite3`, `psql`, `mysql`, `mariadb`, `duckdb`, `clickhouse-client`, `sqlcmd`, `wrangler` or `turso` is now denied with the `sql-ddl` tag, including through a wrapper such as `sudo -u pg` or `docker exec`, an intermediate stage, a brace group or a line break after the pipe. The same text stays allowed when no client reads it (`echo` alone, `| tee`, `| grep`, `| gh … --body-file -`), as do read-only queries piped to a client. `guards.sqlDdl: false` and `REPO_GUARD_SQL=0` turn this check off with the rest of the SQL guard.
+
 ## 0.29.61 (2026-12-22)
 
 - **Linked installs ship the shared reference guides for Claude and Codex (#1429).** `install.sh --host` now stages every `skills/repo/references/*.md` guide, which only copy installs shipped before. Commands such as `/repo:release` read those guides at run time, so in a linked repository they pointed at files that did not exist. Advancing the host channel repairs repositories that are already linked.

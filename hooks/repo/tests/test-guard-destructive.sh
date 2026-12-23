@@ -1336,6 +1336,55 @@ assert_deny_env "LOOM_GUARD_SQL=1 overrides config-off: block DELETE FROM withou
 assert_deny_env "LOOM_GUARD_SQL=0: rm -rf / still blocked" \
     "LOOM_GUARD_SQL=0" "rm -rf /" "$SQL_ON_REPO"
 
+# --- repo#1533: DDL that echo/printf pipes to a SQL client ---
+# COMMAND_ASK_SCAN blanks quoted echo/printf data, so the DDL scan never saw a
+# statement piped to a client. The first case is row 95 of Loom's
+# guard-engine-compat-corpus.tsv (2AMLogic/loom@6f70dee8) under that row's own
+# config, which sets no guards key.
+assert_deny_tag "SQL piped #1533: echo DROP TABLE | sqlite3 denied (corpus row 95)" \
+    "echo 'DROP TABLE t;' | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: printf TRUNCATE TABLE | mysql denied" \
+    "printf '%s\n' 'TRUNCATE TABLE t;' | mysql app" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: client behind a wrapper denied" \
+    "echo 'DROP TABLE t;' | sudo -u pg psql" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: client behind docker exec denied" \
+    "echo 'DROP TABLE t;' | docker exec -i pg psql -U app" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: data passing through another stage denied" \
+    "echo 'DROP TABLE t;' | tee x.sql | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: client on the line after the pipe denied" \
+    "echo 'DROP TABLE t;' |"$'\n'"  sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: continued line and a duplicated descriptor denied" \
+    "echo 'DROP TABLE t;' 2>&1 \\"$'\n'"  | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: brace group feeding a client denied" \
+    "{ echo 'BEGIN;'; echo 'DROP TABLE t;'; echo 'COMMIT;'; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+
+# Benign controls: the same client and settings, or the same text elsewhere.
+assert_allow "SQL piped #1533: read-only query piped to the same client allowed" \
+    "echo 'SELECT * FROM t;' | sqlite3 db" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: read-only query from a brace group allowed" \
+    "{ echo '.headers on'; echo 'SELECT * FROM t;'; } | sqlite3 db" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: echoed DDL text with no pipe allowed" \
+    "echo 'about DROP TABLE'; sqlite3 db 'SELECT 1;'" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: echoed DDL text before an unrelated pipeline allowed" \
+    "echo 'about DROP TABLE'; echo 'SELECT 1;' | sqlite3 db" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: || is not a pipe" \
+    "echo 'about DROP TABLE' || sqlite3 db 'SELECT 1;'" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: DDL text piped to a file writer allowed" \
+    "echo 'about DROP TABLE' | tee -a notes.md" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: a client name that is only a search pattern allowed" \
+    "echo 'about DROP TABLE' | grep sqlite3" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: the pipeline quoted as echo data allowed" \
+    "echo \"run: echo 'DROP TABLE t;' | sqlite3 db\"" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: the pipeline in a file-write heredoc allowed" \
+    "cat > notes.md <<'EOF'"$'\n'"echo 'DROP TABLE t;' | sqlite3 db"$'\n'"EOF" "$SQL_ABSENT_REPO"
+
+# The opt-out covers this shape too, so a consumer's configuration can be told
+# apart from a missed denial.
+assert_allow "SQL piped #1533: allowed with guards.sqlDdl:false" \
+    "echo 'DROP TABLE t;' | sqlite3 db" "$SQL_OFF_REPO"
+assert_allow_env "SQL piped #1533: allowed with REPO_GUARD_SQL=0" \
+    "REPO_GUARD_SQL=0" "echo 'DROP TABLE t;' | sqlite3 db" "$SQL_ON_REPO"
+
 # Clean up temp repos created above.
 for _sql_dir in "$SQL_OFF_REPO" "$SQL_ON_REPO" "$SQL_ABSENT_REPO" "$SQL_BAD_REPO"; do
     [[ -n "$_sql_dir" && "$_sql_dir" != "/" && -d "$_sql_dir/.loom" ]] && rm -rf "$_sql_dir"
