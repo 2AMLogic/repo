@@ -11,9 +11,14 @@
 # forge), what is cut (one bump that folds every pending entry) and what is
 # refused (a dirty tree, a shallow clone, a forge lookup that fails).
 #
-# The forge is a fake `gh` first on PATH: it answers the one call the script
-# makes with the pull-request body registered for that merge commit, and runs
-# the script's own jq filter through the real jq.
+# The forge is a fake `gh` first on PATH. It answers the calls the script makes
+# — the pull request a merge commit closed, the published releases, a release's
+# creation — and runs the script's own jq filters through the real jq.
+#
+# Cases 17 on run the workflow itself: the `run:` blocks lifted from
+# .github/workflows/tag-version.yml, in order, in a fresh clone of a bare
+# origin, so the order of publishing and cutting is under test and not only
+# the script.
 #
 # Structured like commands/repo/tests/test-version-script.sh: pure bash, no
 # test framework, PASS/FAIL counters via lib/assert.sh, a scratch-git fixture.
@@ -30,6 +35,7 @@ CUT="$REPO_ROOT/scripts/cut-release.sh"
 VERSION_SH="$REPO_ROOT/scripts/version.sh"
 GATE="$REPO_ROOT/scripts/check-installed-surface-version-bump.sh"
 HEADING_CHECK="$REPO_ROOT/scripts/check-changelog-version.sh"
+WORKFLOW="$REPO_ROOT/.github/workflows/tag-version.yml"
 
 # Assertion helpers (ok/no/skip/assert_eq/assert_contains/assert_not_contains/
 # assert_matches) plus the PASS/FAIL/SKIP/TOTAL counters and color vars are
@@ -42,7 +48,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/assert.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/git-fixture.sh"
 git_fixture_scrub_env
 
-for f in "$CUT" "$VERSION_SH" "$GATE" "$HEADING_CHECK"; do
+for f in "$CUT" "$VERSION_SH" "$GATE" "$HEADING_CHECK" "$WORKFLOW"; do
     if [[ ! -f "$f" ]]; then
         echo "FATAL: $f not found" >&2
         exit 1
@@ -60,20 +66,48 @@ MARKER='<!-- loom:no-surface-change -->'
 REPO="$WORKDIR/repo"
 GHDIR="$WORKDIR/gh"
 BODIES="$WORKDIR/bodies"       # <merge sha> -> the pull request's body
+ORIGIN="$WORKDIR/origin.git"
+RUNNER="$WORKDIR/runner"
+RELEASES="$WORKDIR/releases"   # one published tag per line, oldest first
+CREATE_FAILS="$WORKDIR/create-fails"   # how many release creations still fail
 
-# The fake forge. It stands in for `gh api` only, and fails every other call,
-# so a script that starts asking the forge for anything else fails here first.
+# The fake forge. It fails every call it does not know, so a script that starts
+# asking the forge for anything else fails here first.
 mkdir -p "$GHDIR" "$BODIES"
 cat > "$GHDIR/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-[ "${1:-}" = api ] || { echo "fake gh: only 'gh api' is supported (got: $*)" >&2; exit 1; }
-path="$2"
-shift 2
-[ "${1:-}" = --jq ] || { echo "fake gh: expected --jq (got: $*)" >&2; exit 1; }
 if [ -n "${FAKE_GH_FAIL:-}" ]; then
     echo "fake gh: HTTP 502 Bad Gateway" >&2
     exit 1
+fi
+if [ "${1:-} ${2:-}" = "release create" ]; then
+    tag="$3"
+    left="$(cat "$FAKE_GH_CREATE_FAILS" 2>/dev/null || echo 0)"
+    if [ "$left" -gt 0 ]; then
+        echo $((left - 1)) > "$FAKE_GH_CREATE_FAILS"
+        echo "fake gh: HTTP 503 creating release $tag" >&2
+        exit 1
+    fi
+    # --verify-tag: the tag must be on origin already.
+    git -C "$FAKE_GH_ORIGIN" rev-parse -q --verify "refs/tags/$tag" >/dev/null \
+        || { echo "fake gh: tag $tag does not exist on origin" >&2; exit 1; }
+    ! grep -qxF "$tag" "$FAKE_GH_RELEASES" \
+        || { echo "fake gh: a release with the tag name $tag already exists" >&2; exit 1; }
+    echo "$tag" >> "$FAKE_GH_RELEASES"
+    exit 0
+fi
+[ "${1:-}" = api ] || { echo "fake gh: unsupported call: $*" >&2; exit 1; }
+shift
+[ "$1" != --paginate ] || shift
+path="$1"
+shift
+[ "${1:-}" = --jq ] || { echo "fake gh: expected --jq (got: $*)" >&2; exit 1; }
+if [[ "$path" =~ ^repos/[^/]+/[^/]+/releases\?per_page=100$ ]]; then
+    # Newest first, as the forge lists them, behind a draft that is not published.
+    jq -Rn '[{tag_name: "v9.9.9", draft: true}] + ([inputs | {tag_name: ., draft: false}] | reverse)' \
+        "$FAKE_GH_RELEASES" | jq -r "$2"
+    exit 0
 fi
 # repos/<owner>/<repo>/commits/<sha>/pulls — anything else is not the call
 # the script is supposed to make.
@@ -92,6 +126,7 @@ EOF
 chmod +x "$GHDIR/gh"
 export PATH="$GHDIR:$PATH"
 export FAKE_GH_BODIES="$BODIES"
+export FAKE_GH_ORIGIN="$ORIGIN" FAKE_GH_RELEASES="$RELEASES" FAKE_GH_CREATE_FAILS="$CREATE_FAILS"
 export GITHUB_REPOSITORY="example/repo"
 
 # make_main: a fixture main at VERSION 1.0.0 with the four scripts copied in
@@ -303,6 +338,21 @@ assert_eq "no forge: exits 0" "0" "$RC"
 assert_contains "no forge: says the commit markers decide alone" "$OUT" "commit markers decide alone"
 assert_eq "no forge: the body marker cannot be seen, so the release is cut" "1.0.1" "$(version)"
 
+# A body that only mentions the marker declares nothing. These are the two
+# mentions of #1154, a feature PR whose release they would have skipped.
+make_main
+pr_branch f
+surface_change
+land f
+with_body "## Summary
+
+   - ~~Adds the \`VERSION\` bump / \`$MARKER\` contributing section to \`AGENTS.md\`.~~ Dropped.
+
+_Note: \`AGENTS.md\` links to \`CLAUDE.md\` for the \`$MARKER\` marker._"
+run_cut
+assert_eq "a body quoting the marker in prose exits 0" "0" "$RC"
+assert_eq "a body quoting the marker in prose does not skip the release" "1.0.1" "$(version)"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- case 6: every merge since the last bump is judged; one release covers them all --"
@@ -508,7 +558,278 @@ assert_contains "an unknown argument is named" "$OUT" "--bogus"
 HELP_OUT="$("$REPO/scripts/cut-release.sh" --help 2>&1)"
 RC=$?
 assert_eq "--help exits 0" "0" "$RC"
-assert_contains "--help documents the usage" "$HELP_OUT" "cut-release.sh [--dry-run]"
+assert_contains "--help documents the usage" "$HELP_OUT" "cut-release.sh [--publish] [--dry-run]"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 15: only a commit that raised VERSION is a release --"
+# ---------------------------------------------------------------------------
+# Rewriting VERSION to the same value passes the pull-request gate, so it can
+# arrive together with an installed change. It must not count as the release
+# that covers it.
+make_main
+pr_branch w
+surface_change
+printf '1.0.0 \n' > "$REPO/VERSION"
+fragment "70-w.md" '- w (#70)'
+commit_edits "chore: trailing blank in VERSION"
+(cd "$REPO" && ./scripts/check-installed-surface-version-bump.sh --forbid-bump --base main --head pr-w >/dev/null 2>&1)
+assert_eq "same-value rewrite: the pull-request gate passes" "0" "$?"
+land w
+run_cut
+assert_eq "same-value rewrite: exits 0" "0" "$RC"
+assert_contains "same-value rewrite: its installed change is due" "$OUT" "release due"
+assert_eq "same-value rewrite: the release is cut" "1.0.1" "$(version)"
+assert_contains "same-value rewrite: the release folds the entry" "$(cat "$REPO/CHANGELOG.md")" "- w (#70)"
+
+# The same for a merge that landed before the rewrite.
+make_main
+pr_branch s
+surface_change
+land s
+pr_branch w
+printf '1.0.0 \n' > "$REPO/VERSION"
+commit_edits "chore: trailing blank in VERSION"
+land w
+run_cut
+assert_eq "same-value rewrite: a merge before it is still released" "1.0.1" "$(version)"
+
+# A VERSION broken and then repaired to the value it had released nothing.
+make_main
+surface_change
+echo "oops" > "$REPO/VERSION"
+commit_edits "chore: break VERSION"
+echo "1.0.0" > "$REPO/VERSION"
+commit_edits "chore: repair VERSION"
+run_cut
+assert_eq "a repaired VERSION does not hide the merge before it" "1.0.1" "$(version)"
+
+# VERSION lowered below a tagged release: the next version is taken, so the
+# change would stay unreleased behind a tag that does not hold it.
+make_main
+echo "1.0.1" > "$REPO/VERSION"
+sed -i.bak 's/"version": "1.0.0"/"version": "1.0.1"/' "$REPO/package.json" && rm -f "$REPO/package.json.bak"
+commit_edits "chore: bump version to 1.0.1"
+git -C "$REPO" tag v1.0.1
+echo "1.0.0" > "$REPO/VERSION"
+sed -i.bak 's/"version": "1.0.1"/"version": "1.0.0"/' "$REPO/package.json" && rm -f "$REPO/package.json.bak"
+commit_edits "chore: lower VERSION"
+surface_change
+run_cut
+assert_eq "a version that is already tagged exits 1" "1" "$RC"
+assert_contains "a version that is already tagged is named" "$OUT" "v1.0.1 is already tagged"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 16: a changelog.d/ entry that cannot be folded cuts nothing and leaves the tree clean --"
+# ---------------------------------------------------------------------------
+make_main
+pr_branch d
+surface_change
+mkdir -p "$REPO/changelog.d/entry.md"
+echo "- nested" > "$REPO/changelog.d/entry.md/a.md"
+commit_edits "docs: a directory where the entry belongs"
+land d
+BEFORE="$(head_sha)"
+run_cut
+assert_eq "an unusable entry exits 1" "1" "$RC"
+assert_contains "an unusable entry is named" "$OUT" "changelog.d/entry.md"
+assert_eq "an unusable entry leaves main where it was" "$BEFORE" "$(head_sha)"
+assert_eq "an unusable entry leaves the tree clean" "" "$(git -C "$REPO" status --porcelain)"
+
+# ---------------------------------------------------------------------------
+# The workflow, end to end.
+# ---------------------------------------------------------------------------
+
+# workflow_step <n>: the text of the workflow's <n>th `run: |` block, without
+# its indentation. Prints nothing when there are fewer.
+workflow_step() {
+    awk -v want="$1" '
+        /^        run: \|[[:space:]]*$/ { n++; on = (n == want); next }
+        on && /^          / { print substr($0, 11); next }
+        on && /^[[:space:]]*$/ { print ""; next }
+        { on = 0 }
+    ' "$WORKFLOW"
+}
+
+# make_origin <published tag...>: a bare origin holding make_main's main, on a
+# forge that has published the given releases.
+make_origin() {
+    make_main
+    rm -rf "$ORIGIN"
+    git_fixture_init "$ORIGIN" --bare
+    git -C "$ORIGIN" symbolic-ref HEAD refs/heads/main
+    git -C "$REPO" remote add origin "$ORIGIN"
+    git -C "$REPO" push -q origin main
+    : > "$RELEASES"
+    rm -f "$CREATE_FAILS"
+    local t
+    for t in "$@"; do echo "$t" >> "$RELEASES"; done
+}
+
+# land_on_origin <name> [file]: a surface PR with a changelog entry, merged
+# into origin's main as it stands now.
+land_on_origin() {
+    git -C "$REPO" checkout -q main
+    git -C "$REPO" pull -q --ff-only origin main
+    pr_branch "$1"
+    surface_change "${2:-lib/$1.sh}"
+    fragment "$1.md" "- $1"
+    commit_edits "docs: changelog entry"
+    land "$1"
+    git -C "$REPO" push -q origin main
+}
+
+# land_bump <name> <old> <new>: a PR merged into origin's main that carries its
+# own bump, as the ones opened before #1427 do.
+land_bump() {
+    pr_branch "$1"
+    echo "$3" > "$REPO/VERSION"
+    sed -i.bak "s/\"version\": \"$2\"/\"version\": \"$3\"/" "$REPO/package.json" && rm -f "$REPO/package.json.bak"
+    sed -i.bak "s/^## Unreleased\$/&\\
+\\
+## $3 (2026-01-02)/" "$REPO/CHANGELOG.md" && rm -f "$REPO/CHANGELOG.md.bak"
+    commit_edits "chore: bump version to $3"
+    land "$1"
+    git -C "$REPO" push -q origin main
+}
+
+# run_workflow: the job on a fresh runner — a new clone, each step in its own
+# `bash -e`, stopping at the first that fails. OUT holds the log, RC the job's
+# status.
+run_workflow() {
+    local n=1 step
+    RC=0
+    OUT=""
+    rm -rf "$RUNNER"
+    git clone -q "$ORIGIN" "$RUNNER"
+    git_fixture_harden "$RUNNER"
+    while step="$(workflow_step "$n")" && [[ -n "$step" && $RC -eq 0 ]]; do
+        printf '%s\n' "$step" > "$WORKDIR/step.sh"
+        OUT+="$(cd "$RUNNER" && bash -e "$WORKDIR/step.sh" 2>&1)"$'\n' || RC=$?
+        n=$((n + 1))
+    done
+}
+
+origin_version() { git -C "$ORIGIN" show main:VERSION; }
+origin_sha() { git -C "$ORIGIN" rev-parse "$1^{commit}"; }
+origin_tags() { git -C "$ORIGIN" tag -l | tr '\n' ' '; }
+published() { tr '\n' ' ' < "$RELEASES"; }
+
+echo ""
+echo "-- case 17: the workflow cuts, tags and publishes one release --"
+assert_eq "the workflow has three run blocks to lift" "3" "$(grep -c '^        run: |' "$WORKFLOW")"
+make_origin v1.0.0
+land_on_origin a
+run_workflow
+assert_eq "workflow: exits 0" "0" "$RC"
+assert_eq "workflow: main is at the release" "1.0.1" "$(origin_version)"
+assert_eq "workflow: the tag names the release commit" "$(origin_sha main)" "$(origin_sha v1.0.1)"
+assert_eq "workflow: the release is published" "v1.0.0 v1.0.1 " "$(published)"
+BEFORE="$(origin_sha main)"
+run_workflow
+assert_eq "workflow: a re-run exits 0" "0" "$RC"
+assert_eq "workflow: a re-run leaves main where it was" "$BEFORE" "$(origin_sha main)"
+assert_eq "workflow: a re-run publishes nothing twice" "v1.0.0 v1.0.1 " "$(published)"
+
+# A later merge that touches VERSION without raising it is not what gets tagged.
+make_origin
+pr_branch w
+printf '1.0.0 \n' > "$REPO/VERSION"
+commit_edits "chore: trailing blank in VERSION"
+land w
+git -C "$REPO" push -q origin main
+run_workflow
+assert_eq "workflow: a same-value rewrite exits 0" "0" "$RC"
+assert_eq "workflow: the tag names the commit that raised VERSION, not the rewrite" "$(origin_sha main^)" "$(origin_sha v1.0.0)"
+
+echo ""
+echo "-- case 18: a release that failed to publish is completed before a newer one is cut --"
+make_origin v1.0.0
+land_on_origin a
+echo 1 > "$CREATE_FAILS"
+run_workflow
+assert_eq "failed publication: the job fails" "1" "$RC"
+assert_contains "failed publication: the job names the release" "$OUT" "could not publish v1.0.1"
+assert_eq "failed publication: the release commit is on main" "1.0.1" "$(origin_version)"
+assert_eq "failed publication: the tag is on origin" "v1.0.1 " "$(origin_tags)"
+assert_eq "failed publication: nothing was published" "v1.0.0 " "$(published)"
+FIRST="$(origin_sha main)"
+
+# The forge is still down when the next feature lands: main stays where it is.
+land_on_origin b
+BEFORE="$(origin_sha main)"
+echo 1 > "$CREATE_FAILS"
+run_workflow
+assert_eq "still failing: the job fails" "1" "$RC"
+assert_eq "still failing: no newer release is cut" "$BEFORE" "$(origin_sha main)"
+
+run_workflow
+assert_eq "interleaved merge: the next run exits 0" "0" "$RC"
+assert_eq "interleaved merge: both releases are published, the older one first" "v1.0.0 v1.0.1 v1.0.2 " "$(published)"
+assert_eq "interleaved merge: the older tag still names its own release commit" "$FIRST" "$(origin_sha v1.0.1)"
+assert_eq "interleaved merge: the newer tag names the new release commit" "$(origin_sha main)" "$(origin_sha v1.0.2)"
+assert_eq "interleaved merge: main is at the newer release" "1.0.2" "$(origin_version)"
+
+# The same when the run stopped before the tag: the release commit is on main
+# and nothing else is.
+make_origin v1.0.0
+land_on_origin a
+run_cut
+git -C "$REPO" push -q origin main
+FIRST="$(origin_sha main)"
+land_on_origin b
+run_workflow
+assert_eq "untagged release: the next run exits 0" "0" "$RC"
+assert_eq "untagged release: both releases are published, the older one first" "v1.0.0 v1.0.1 v1.0.2 " "$(published)"
+assert_eq "untagged release: the older tag names its own release commit" "$FIRST" "$(origin_sha v1.0.1)"
+
+echo ""
+echo "-- case 19: what --publish publishes --"
+# Two merges that carried their own bumps, landed before one run.
+make_origin v1.0.0
+land_bump p 1.0.0 1.0.1
+land_bump q 1.0.1 1.0.2
+run_workflow
+assert_eq "two carried bumps: exits 0" "0" "$RC"
+assert_eq "two carried bumps: both are published, the older one first" "v1.0.0 v1.0.1 v1.0.2 " "$(published)"
+assert_eq "two carried bumps: the older tag names its merge" "$(origin_sha main^)" "$(origin_sha v1.0.1)"
+
+# Releases older than the newest published one stay as they are, and a forge
+# with nothing published gets the newest release only.
+make_origin v1.0.2
+land_bump p 1.0.0 1.0.1
+land_bump q 1.0.1 1.0.2
+run_workflow
+assert_eq "older gaps are history: nothing is published" "v1.0.2 " "$(published)"
+make_origin
+land_bump p 1.0.0 1.0.1
+run_workflow
+assert_eq "nothing published yet: only the newest release is" "v1.0.1 " "$(published)"
+
+# A forge that does not answer is not a release that is missing.
+make_origin v1.0.0
+land_on_origin a
+BEFORE="$(origin_sha main)"
+FAKE_GH_FAIL=1 run_workflow
+assert_eq "no answer about the releases exits 2" "2" "$RC"
+assert_eq "no answer about the releases tags nothing" "" "$(origin_tags)"
+assert_eq "no answer about the releases cuts nothing" "$BEFORE" "$(origin_sha main)"
+
+# --publish on its own: a commit that was not pushed is not a release, and
+# --dry-run writes nothing.
+make_origin v1.0.0
+land_on_origin a
+run_cut
+run_cut --publish
+assert_eq "an unpushed release commit: --publish exits 0" "0" "$RC"
+assert_eq "an unpushed release commit is not published" "v1.0.0 " "$(published)"
+git -C "$REPO" push -q origin main
+run_cut --publish --dry-run
+assert_contains "--publish --dry-run names what is outstanding" "$OUT" "v1.0.1"
+assert_eq "--publish --dry-run tags nothing" "" "$(origin_tags)"
+GITHUB_REPOSITORY='' run_cut --publish
+assert_eq "--publish without a forge exits 2" "2" "$RC"
 
 echo ""
 echo "========================================="

@@ -376,7 +376,8 @@ scripts/check-installed-surface-version-bump.sh  Installed-surface VERSION gate:
                              on a PR (--forbid-bump), does it change a version value
 scripts/cut-release.sh       The release cut on main (tag-version.yml): judges each merge since the last release
                              and bumps, folds the pending entries a PR left in changelog.d/<name>.md and verifies
-                             one release for what is due (the directory exists only while entries are pending)
+                             one release for what is due (the directory exists only while entries are pending);
+                             --publish tags and publishes what main has released, oldest first
 ```
 
 ## Adding a skill

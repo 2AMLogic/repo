@@ -747,7 +747,7 @@ add_suite "test-changelog-version-heading.sh" \
 
 add_suite "test-cut-release.sh" \
     "$REPO_TOP/commands/repo/tests/test-cut-release.sh" \
-    "bash" 6 "release cut on main" \
+    "bash" 18 "release cut on main" \
     "-- cut-release.sh release cut on main (delegated suite) --"
 
 add_suite "test-deps-security-updates-paused.sh" \
