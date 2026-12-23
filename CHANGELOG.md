@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.29.62 (2026-12-23)
+
+- The Bash hook now applies checkout-write confinement to tab-separated copy and move destinations, shell input from a here-document in a command list or pipeline, and writes inside command substitutions using the variable bindings in effect at the write (#1532).
+
 ## 0.29.61 (2026-12-22)
 
 - **Linked installs ship the shared reference guides for Claude and Codex (#1429).** `install.sh --host` now stages every `skills/repo/references/*.md` guide, which only copy installs shipped before. Commands such as `/repo:release` read those guides at run time, so in a linked repository they pointed at files that did not exist. Advancing the host channel repairs repositories that are already linked.
