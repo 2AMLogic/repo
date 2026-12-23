@@ -13,6 +13,9 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-23
 
+- **PR #1542**: feat: cut releases on main from per-PR changelog files instead of a VERSION bump on each PR
+- **Issue #1427** (closed): Remove the per-PR VERSION bump and CHANGELOG cut: 101 of 165 bump commits since 2026-11-09 re-bumped a version another PR took first
+- **Issue #1552** (closed): rm-target loop is unbounded after the head -20 cap removal (measured 10x at 2000 operands)
 - **PR #1480**: fix: read the branch, not a same-named tag, in the prune loss check
 - **Issue #1470** (closed): Use the branch ref when local prune checks encounter a same-named tag
 - **Issue #1550** (closed): repo-branches' generated skill has 47 bytes of headroom under the 24,000-byte preload cap
