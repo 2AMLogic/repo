@@ -13,6 +13,7 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-23
 
+- **Issue #1531** (closed): Record the complete release baseline for the Bash guard compatibility corpus
 - **PR #1439**: fix: ship reference guides on both linked install paths
 - **Issue #1429** (closed): Ship the shared reference guides in linked installs
 
