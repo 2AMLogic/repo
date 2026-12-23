@@ -11,8 +11,20 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-23
+
+- **Issue #1544** (closed): Reconcile the 42 checkout-write denials from the #1532 baseline that PR #1537 leaves open
+- **Issue #1534** (closed): Document dispositions for the 172 expected-allow cases flagged by the release Bash guard
+- **Issue #1531** (closed): Record the complete release baseline for the Bash guard compatibility corpus
+- **PR #1439**: fix: ship reference guides on both linked install paths
+- **Issue #1429** (closed): Ship the shared reference guides in linked installs
+
 ### 2026-12-22
 
+- **PR #1526**: test: trim the guard test harness to the helpers its one suite calls
+- **Issue #1471** (closed): Remove the 19 uncalled helpers from the guard test harness: the scope suites they were ported for were closed as superseded
+- **PR #1525**: ci: run the Linux test suite directly
+- **Issue #1432** (closed): Remove the pnpm and Node setup from the Linux CI job: pnpm is never called and the hand-pinned Node is two security releases behind
 - **PR #1520**: fix: remove the obsolete root Docker Dependabot scan
 - **PR #1478**: fix(release): commit the approved changelog with the cargo-release and bumpversion bumps
 - **Issue #1449** (closed): Check whether the cargo-release and bumpversion release arms stop on the approved changelog edit
@@ -602,10 +614,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-10-29
 - **PR #677**: feat(codex): install each command as its own repo-<verb> skill
-
-### 2026-10-23
-- **PR #672**: fix(install): warn on legacy .agents mirror and ignore its sidecar
-- **Issue #670** (closed): Installing over a legacy .agents mirror layout gives a non-canonical tree and leaves .install-local.json un-ignored
-- **PR #714**: fix(security): pin patched Node workflow runtimes
-- **Issue #713** (closed): Pin workflow Node runtime to October security releases
 
