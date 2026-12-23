@@ -54,9 +54,12 @@
 #   check-installed-surface-version-bump.sh --help
 #
 # No-surface-change marker: a change to the watched surface that VERSION did
-# not move with is exempt only where the literal string
+# not move with is exempt only where the line
 #     <!-- loom:no-surface-change -->
-# appears, and its reach depends on where that is (#1091):
+# stands alone (blanks around it aside). Text that only mentions the marker --
+# a sentence, a table row, a quoted or fenced example -- declares nothing: a
+# feature PR that described the marker in its body used to exempt itself. Its
+# reach depends on where it stands (#1091):
 #   - In the PR body: a declaration for the whole PR. Pass the body via the
 #     PR_BODY environment variable (GitHub Actions:
 #     `env: PR_BODY: ${{ github.event.pull_request.body }}`). A merge_group
@@ -90,7 +93,8 @@
 #   0 - no version value differs between merge-base(--base, --head) and --head.
 #   1 - VERSION's or package.json's version value differs (raised, lowered or
 #       removed).
-#   2 - bad usage (same as above).
+#   2 - bad usage (same as above), or a package.json whose version cannot be
+#       read (it is not valid JSON, or jq is not installed).
 
 set -euo pipefail
 
@@ -176,17 +180,18 @@ if [[ "$FORBID_BUMP" == true ]]; then
 
   # version_value <ref> <file>: the version value the file carries at <ref>, or
   # nothing when it is absent there or carries none. VERSION is stripped of
-  # whitespace; package.json's first "version" field is read the way
-  # scripts/version.sh's own fallback reads it. A file edited without its
-  # value changing (a dependency bump elsewhere in package.json) compares
-  # equal, which is the point: only the value is a release.
+  # whitespace; package.json is parsed, because only its root field is the
+  # release and a nested one (an "overrides" entry named version) may come
+  # before it. A file edited without its value changing (a dependency bump
+  # elsewhere in package.json) compares equal, which is the point: only the
+  # value is a release. Fails when package.json cannot be parsed.
   version_value() {
     local ref="$1" file="$2" content
     content="$(git show "${ref}:${file}" 2>/dev/null || true)"
     [[ -z "$content" ]] && return 0
     case "$file" in
       VERSION) tr -d '[:space:]' <<<"$content" ;;
-      package.json) grep -m1 '"version"' <<<"$content" | sed -E 's/.*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' || true ;;
+      package.json) jq -rs 'if length == 1 and (.[0] | type) == "object" then .[0].version // "" | tostring else error("not one JSON object") end' <<<"$content" ;;
     esac
   }
 
@@ -196,8 +201,10 @@ if [[ "$FORBID_BUMP" == true ]]; then
 
   CHANGED_VALUES=""
   for vf in VERSION package.json; do
-    base_val="$(version_value "$BASE_REF" "$vf")"
-    head_val="$(version_value "$HEAD" "$vf")"
+    if ! base_val="$(version_value "$BASE_REF" "$vf")" || ! head_val="$(version_value "$HEAD" "$vf")"; then
+      echo "check-installed-surface-version-bump: could not read the version in $vf (jq missing, or the file is not one JSON object)." >&2
+      exit 2
+    fi
     if [[ "$base_val" != "$head_val" ]]; then
       CHANGED_VALUES+="  $vf: $(show_value "$base_val") -> $(show_value "$head_val")"$'\n'
     fi
@@ -216,12 +223,20 @@ if [[ "$FORBID_BUMP" == true ]]; then
   echo "Releases are cut on main (#1427): .github/workflows/tag-version.yml runs" >&2
   echo "scripts/cut-release.sh after every merge and bumps VERSION there, once," >&2
   echo "so a version value on a pull request is either a duplicate of the cut to" >&2
-  echo "come or stale the moment another pull request merges first. Restore" >&2
-  echo "main's values and leave the changelog entry in its own file instead:" >&2
-  echo "    git checkout origin/main -- VERSION package.json" >&2
-  echo "    # changelog.d/<issue-or-pr-number>-<slug>.md holds the entry" >&2
-  echo "    # (.minor.md or .major.md asks for a higher release level)" >&2
-  echo "The rest of this diff is unaffected." >&2
+  echo "come or stale the moment another pull request merges first." >&2
+  echo "" >&2
+  echo "First move this branch's own entry out of CHANGELOG.md, if it has one," >&2
+  echo "into changelog.d/<issue-or-pr-number>-<slug>.md (.minor.md or .major.md" >&2
+  echo "asks for a higher release level). Then give the release files back the" >&2
+  echo "values this branch started from, which are the ones it is compared with:" >&2
+  # The merge-base's values, not origin/main's: main may have released since
+  # the branch forked, and its newer value would be one more changed value
+  # here. version.sh writes only the version field of package.json, so the
+  # branch's other edits there stay.
+  echo "    git checkout $(git rev-parse --short "$BASE_REF") -- VERSION CHANGELOG.md" >&2
+  echo "    ./scripts/version.sh set $(show_value "$(version_value "$BASE_REF" VERSION)") --no-commit" >&2
+  echo "and commit that together with the changelog.d/ file. Other edits to" >&2
+  echo "package.json stay as they are; main's newer values arrive with the merge." >&2
   exit 1
 fi
 
@@ -319,7 +334,35 @@ merge_own_paths() {
   { git diff-tree --no-renames -r --no-commit-id --name-only -z "$mtree" "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true; } | tr '\0' '\n'
 }
 
-if [[ -n "${PR_BODY:-}" ]] && grep -qF "$MARKER" <<<"$PR_BODY"; then
+# body_declares_marker: succeed when the Markdown on stdin declares the marker:
+# on a line of its own, outside a fenced code block and not indented as code.
+# A body that explains the marker, or shows it as an example, must not exempt
+# the feature it describes (#1427). A form this does not recognize costs one
+# release that was not needed; a mention taken for a declaration would leave
+# an installed change without a VERSION, and nothing would report it.
+body_declares_marker() {
+  awk -v marker="$MARKER" '
+    {
+      line = $0
+      sub(/[[:space:]]+$/, "", line)          # trailing blanks, and the CR of a CRLF body
+      if (line !~ /^ ? ? ?[^ \t]/) next       # blank, or indented code
+      sub(/^ +/, "", line)
+      c = substr(line, 1, 1)
+      if (c == "`" || c == "~") {
+        n = 1
+        while (substr(line, n + 1, 1) == c) n++
+        if (fence == "") {
+          if (n >= 3 && (c == "~" || index(substr(line, n + 1), "`") == 0)) { fence = c; width = n }
+        } else if (c == fence && n >= width && length(line) == n) fence = ""
+        next
+      }
+      if (fence == "" && line == marker) { found = 1; exit }
+    }
+    END { exit !found }
+  '
+}
+
+if [[ -n "${PR_BODY:-}" ]] && body_declares_marker <<<"$PR_BODY"; then
   echo "check-installed-surface-version-bump: OK — no-surface-change marker found in the PR body."
   exit 0
 fi
@@ -335,8 +378,9 @@ fi
 # The lookup is `git log --grep`, not `git log | grep -q`: under pipefail that
 # pipeline lost a present marker whenever grep -q closed the pipe first and
 # git log took SIGPIPE (about one run in five on the host where it was
-# measured), failing a covered PR at random.
-MARKED_COMMITS="$(git log --format=%H -F --grep="$MARKER" "${BASE}..${HEAD}" 2>/dev/null || true)"
+# measured), failing a covered PR at random. The pattern is anchored to a whole
+# line, so a message that only mentions the marker does not carry it.
+MARKED_COMMITS="$(git log --format=%H -E --grep="^[[:space:]]*${MARKER}[[:space:]]*\$" "${BASE}..${HEAD}" 2>/dev/null || true)"
 
 UNCOVERED=""        # one "<short sha>  <path>" line per unmarked watched change
 ATTRIBUTED=$'\n'    # changed watched files that some commit in base..head made
@@ -529,7 +573,8 @@ echo "and CI refuses a version value on a pull request (--forbid-bump)." >&2
 echo "" >&2
 echo "If this change genuinely does not alter installed behavior (e.g. a" >&2
 echo "comment, a test-only edit, a typo fix), declare that explicitly instead" >&2
-echo "of leaving it to be released. A marker in a commit message covers only" >&2
+echo "of leaving it to be released, on a line of its own (a sentence that only" >&2
+echo "mentions the marker declares nothing). One in a commit message covers only" >&2
 echo "the watched paths that commit changes, so every commit with a watched" >&2
 echo "change needs its own (a merge commit only when its resolution itself" >&2
 echo "changes a watched path):" >&2

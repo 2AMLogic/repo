@@ -10,9 +10,9 @@ on `main`: after a merge changes the installed surface, CI
 `changelog.d/` entries into `CHANGELOG.md`, tags and releases. A PR leaves its
 changelog entry in `changelog.d/<issue-or-PR-number>-<slug>.md` and marks a
 watched change that does not alter installed behavior with
-`<!-- loom:no-surface-change -->`; a PR that changes a version value fails the
-`PR does not change VERSION` check. The full rule, including release levels
-and the repair for a red check, is in
+`<!-- loom:no-surface-change -->` on a line of its own; a PR that changes a
+version value fails the `PR does not change VERSION` check. The full rule,
+including release levels and the repair for a red check, is in
 [CLAUDE.md, "Contributing: releases are cut on main"](CLAUDE.md#contributing-releases-are-cut-on-main).
 
 ## CI red with no job to name (`startup_failure`)

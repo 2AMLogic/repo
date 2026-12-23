@@ -23,7 +23,8 @@ After a merge, `.github/workflows/tag-version.yml` runs
 release, and for one that moved the installed surface without a
 no-surface-change marker it runs `scripts/version.sh bump`, folds the pending
 changelog entries under the new heading, tags the release commit and publishes
-the release.
+the release. A release that could not be tagged or published is completed by
+the next run, before that run cuts anything newer.
 
 **Before opening a PR, ask: does this change touch the installed surface
 above?**
@@ -33,10 +34,14 @@ above?**
   folds every pending file under its new heading, in file-name order, and
   deletes it. That release is a patch unless a pending file asks for more:
   name it `<name>.minor.md` or `<name>.major.md`, and the highest request wins.
+  Put nothing else in `changelog.d/`, not even a `.gitkeep`: any other entry
+  stops the release.
 - **Yes, but it does not change installed behavior** (a comment, a test-only
   edit, a typo fix) → add this exact marker, which tells the release cut that
-  the merge needs no `VERSION`: `<!-- loom:no-surface-change -->`. Where it
-  sits decides what it covers:
+  the merge needs no `VERSION`: `<!-- loom:no-surface-change -->`. It counts
+  only on a line of its own, without quotes and outside a code block: a
+  sentence that mentions it declares nothing. Where it sits decides what it
+  covers:
   - **A commit message** exempts only the watched paths that commit changes.
     Every commit with a watched change needs its own marker: one marked commit
     does not cover a neighbour's unmarked installed change, even in the same
@@ -55,10 +60,28 @@ CI enforces the PR side with
 whose own commits change the version value of `VERSION` or `package.json`.
 This check is a visible, non-required status — see the comment above the
 `test` job in `.github/workflows/ci.yml` for why (issue #73) — so a red run
-is a strong signal to fix, not a hard merge block. When it is red, give the
-release files back to `main` and carry the entry in its own file instead:
-`git checkout origin/main -- VERSION package.json CHANGELOG.md`, then put the
-branch's changelog entry in `changelog.d/` and commit.
+is a strong signal to fix, not a hard merge block.
+
+**When it is red**, first move the branch's own entry out of `CHANGELOG.md`
+into its `changelog.d/` file. Then give the release files back the values the
+branch started from:
+
+```bash
+git fetch origin main
+base="$(git merge-base origin/main HEAD)"
+git checkout "$base" -- VERSION CHANGELOG.md
+./scripts/version.sh set "$(git show "$base:VERSION")" --no-commit
+git add changelog.d
+git commit -m "chore: leave the release to main"
+```
+
+`version.sh set` writes only the `version` field of `package.json`, so the
+branch's other edits there stay. If the branch also corrects older text in
+`CHANGELOG.md`, leave that file out of the `git checkout` and delete only the
+entry and the heading the branch added. Do not take the files from
+`origin/main`: that drops the branch's other `package.json` edits, and once
+`main` has released again its values differ from the ones the check compares
+with, so it stays red. `main`'s newer values arrive when `main` is merged in.
 
 **Do not run `./scripts/version.sh bump` on a PR branch.** It is what
 `scripts/cut-release.sh` runs on `main`. The version-sync gate

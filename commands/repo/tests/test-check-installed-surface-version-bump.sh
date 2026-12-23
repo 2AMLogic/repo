@@ -787,6 +787,12 @@ run_forbid() {
     OUT="$(cd "$REPO" && "$SCRIPT" --forbid-bump --base "$base" --head "$head" 2>&1)" || RC=$?
 }
 
+# write_nested_package_json <override version> <version>: a package.json whose
+# "overrides" entry named version comes before the root version field.
+write_nested_package_json() {
+    printf '{\n  "name": "fixture",\n  "overrides": {\n    "version": "%s"\n  },\n  "version": "%s"\n}\n' "$1" "$2" > "$REPO/package.json"
+}
+
 # add_package_json <version>: commit a package.json carrying <version> and move
 # the base tag onto it, so a topic branch can change the value under test.
 add_package_json() {
@@ -876,6 +882,150 @@ HELP_OUT="$("$SCRIPT" --forbid-bump --help 2>&1)"
 RC=$?
 assert_eq "--forbid-bump --help exits 0" "0" "$RC"
 assert_contains "--help documents --forbid-bump" "$HELP_OUT" "--forbid-bump"
+
+# Only the root version field is a release, wherever it stands in the file.
+make_fixture
+write_nested_package_json 1.0.0 1.0.0
+git -C "$REPO" add package.json
+git -C "$REPO" commit -q -m "add package.json"
+git -C "$REPO" tag -f base >/dev/null
+git -C "$REPO" checkout -q -b topic
+write_nested_package_json 1.0.0 1.0.1
+git -C "$REPO" commit -q -am "chore: bump package.json"
+run_forbid base topic
+assert_eq "a root version changed behind a nested one exits 1" "1" "$RC"
+assert_contains "refusal names the root field's values" "$OUT" "package.json: 1.0.0 -> 1.0.1"
+write_nested_package_json 2.0.0 1.0.0
+git -C "$REPO" commit -q -am "chore: move the override, leave the version alone"
+run_forbid base topic
+assert_eq "a nested version changed on its own exits 0" "0" "$RC"
+echo '{ "version": ' > "$REPO/package.json"
+git -C "$REPO" commit -q -am "chore: break package.json"
+run_forbid base topic
+assert_eq "a package.json that cannot be parsed exits 2" "2" "$RC"
+assert_contains "a package.json that cannot be parsed is named" "$OUT" "package.json"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 38: the documented repair clears a refusal and keeps the branch's other edits (#1427) --"
+# ---------------------------------------------------------------------------
+# A branch from 1.0.0 that carries its own bump, a changelog entry and an
+# unrelated package.json edit, while main has released 1.0.2 since.
+make_stale_bump() {
+    make_fixture
+    mkdir -p "$REPO/scripts"
+    cp "$REPO_ROOT/scripts/version.sh" "$REPO/scripts/"
+    printf '# Changelog\n\n## Unreleased\n\n## 1.0.0 (2026-01-01)\n\n- base\n' > "$REPO/CHANGELOG.md"
+    printf '{\n  "name": "fixture",\n  "version": "1.0.0",\n  "private": true,\n  "license": "MIT",\n  "description": "d"\n}\n' > "$REPO/package.json"
+    git -C "$REPO" add -A
+    git -C "$REPO" commit -q -m "add the release files"
+    git -C "$REPO" checkout -q -b topic
+    commit_line "commands/repo/foo.md" "changed" "feat: change installed behavior"
+    sed -i.bak 's/"description": "d"/"description": "changed"/' "$REPO/package.json" && rm -f "$REPO/package.json.bak"
+    printf '# Changelog\n\n## Unreleased\n\n- topic (#80)\n\n## 1.0.0 (2026-01-01)\n\n- base\n' > "$REPO/CHANGELOG.md"
+    git -C "$REPO" commit -q -am "docs: describe the change"
+    "$REPO/scripts/version.sh" bump patch >/dev/null
+    git -C "$REPO" checkout -q main
+    "$REPO/scripts/version.sh" bump patch >/dev/null
+    "$REPO/scripts/version.sh" bump patch >/dev/null
+    # The fixture is its own origin, so `git fetch origin main` has an answer.
+    git -C "$REPO" remote add origin "$REPO"
+    git -C "$REPO" checkout -q topic
+    # What the instructions ask for first: the entry in its own file.
+    mkdir -p "$REPO/changelog.d"
+    echo "- topic (#80)" > "$REPO/changelog.d/80-topic.md"
+}
+
+# assert_repaired <label>: the gate passes, nothing of the branch's own is
+# lost, and main's release merges in without a conflict.
+assert_repaired() {
+    run_forbid main topic
+    assert_eq "$1: the gate passes" "0" "$RC"
+    assert_contains "$1: the package.json description survives" "$(cat "$REPO/package.json")" '"description": "changed"'
+    assert_eq "$1: the entry is in its own file" "- topic (#80)" "$(git -C "$REPO" show topic:changelog.d/80-topic.md)"
+    assert_not_contains "$1: the branch's own release heading is gone" "$(cat "$REPO/CHANGELOG.md")" "## 1.0.1"
+    assert_eq "$1: nothing is left uncommitted" "" "$(git -C "$REPO" status --porcelain)"
+    git -C "$REPO" merge -q --no-edit main >/dev/null 2>&1
+    assert_eq "$1: main merges in without a conflict" "0" "$?"
+    assert_eq "$1: the branch then holds main's VERSION" "1.0.2" "$(cat "$REPO/VERSION")"
+}
+
+make_stale_bump
+run_forbid main topic
+assert_eq "a stale bump is refused" "1" "$RC"
+printf '%s\n' "$OUT" | sed -nE 's/^    (git |\.\/)/\1/p' > "$WORKDIR/repair.sh"
+assert_eq "the refusal prints the repair's two commands" "2" "$(grep -c . "$WORKDIR/repair.sh")"
+(cd "$REPO" && bash -e "$WORKDIR/repair.sh" && git add changelog.d && git commit -q -m "chore: leave the release to main") >/dev/null 2>&1
+assert_eq "the printed repair runs" "0" "$?"
+assert_repaired "printed repair"
+
+# CLAUDE.md gives the same repair as a block to run.
+make_stale_bump
+awk '/^```bash$/ { on = 1; next } /^```$/ { on = 0 } on' "$REPO_ROOT/CLAUDE.md" > "$WORKDIR/repair.sh"
+assert_contains "CLAUDE.md's repair block is the one lifted" "$(cat "$WORKDIR/repair.sh")" "git merge-base origin/main HEAD"
+(cd "$REPO" && bash -e "$WORKDIR/repair.sh") >/dev/null 2>&1
+assert_eq "CLAUDE.md's repair runs" "0" "$?"
+assert_repaired "CLAUDE.md's repair"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 39: a marker counts only on a line of its own (#1427) --"
+# ---------------------------------------------------------------------------
+# A body or message that explains the marker must not declare it: the feature
+# it describes would then never be released, and the run would stay green.
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/foo.md" "changed" "feat: change installed behavior"
+
+# refused_body / accepted_body <label> <body>
+refused_body() {
+    run_gate base topic "$2"
+    assert_eq "PR body, $1: declares nothing" "1" "$RC"
+}
+accepted_body() {
+    run_gate base topic "$2"
+    assert_eq "PR body, $1: declares the marker" "0" "$RC"
+}
+
+refused_body "quoted in a sentence" "This adds the \`$MARKER\` section to the guide."
+refused_body "unquoted in a sentence" "I did not add $MARKER because behavior changes."
+refused_body "alone in a code span" "\`$MARKER\`"
+refused_body "in a table row" "| marker | $MARKER |"
+refused_body "in a block quote" "> $MARKER"
+refused_body "in a fenced block" "Add this:
+
+\`\`\`html
+$MARKER
+\`\`\`
+
+to the body."
+refused_body "in a tilde fence that holds a backtick fence" "~~~~
+\`\`\`
+$MARKER
+~~~
+$MARKER
+~~~~"
+refused_body "indented as code" "Add this:
+
+    $MARKER"
+accepted_body "on its own line" "Test-only edits.
+
+$MARKER"
+accepted_body "on its own line in a CRLF body" "Test-only edits."$'\r\n\r\n'"$MARKER"$'\r\n'"More."
+accepted_body "with blanks around it" "  $MARKER  "
+accepted_body "after a fenced block has closed" "\`\`\`sh
+pnpm test
+\`\`\`
+$MARKER"
+accepted_body "after a line that quotes it" "The \`$MARKER\` line below is meant.
+
+$MARKER"
+
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/foo.md" "changed" "feat: document the $MARKER marker"
+run_gate base topic
+assert_eq "a commit message that mentions the marker in a sentence declares nothing" "1" "$RC"
 
 # ---------------------------------------------------------------------------
 echo ""
