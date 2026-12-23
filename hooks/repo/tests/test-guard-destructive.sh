@@ -10974,9 +10974,38 @@ for _wc1532_reader in "python3 - <<'DOC' | bash" "python3 <<'DOC' | sh" "python3
 done
 for _wc1532_body in 'python3|x = 1 >> 2' 'python3|print(x >= 5)' 'python3|if n > cfg.max_size: print(open("/etc/hosts").read())' \
     'python3|if a > b/c: print("/tmp/x")' 'python3|cp = ConfigParser()' 'python3|cp = open("/etc/hosts").read()' \
-    'perl|print "ok" if 3 > 0;' 'perl|print "ok" if $a > $b;' 'node|if (3 > 0) console.log("ok")' 'ruby|puts "ok" if 3 > 0'; do
+    'perl|print "ok" if 3 > 0;' 'perl|print "ok" if $a > $b;' 'node|if (3 > 0) console.log("ok")' 'ruby|puts "ok" if 3 > 0' \
+    "python3|if './b' > './a': print('true')" "python3|assert name > './a'" "python3|if d['k'][1:] > './a': print('true')" \
+    "python3|if (a + b) > './a': print('true')" "python3|if 'it\\'s' > './a': print('true')" "python3|    path > './a' and" \
+    "python3|if p.name > '$WC_MAIN/src/a': print('true')" "python3|print('./b' > './a')  # don't" "python3|# a > './b'" \
+    "perl|print 'ok' if \$h{k} > './a';" "perl|print 'ok' if \$a > \$b/scale;" "ruby|puts './b' > './a'" \
+    "node|const ok = p > './a' ? 1 : 2;" "node|if ('./b' > './a') console.log('true')" "node|// it's a > './b'"; do
     assert_wc allow "#1532 heredoc: read-only source piped to bash ($_wc1532_body)" "$WC_MAIN" "$_wc1532_env" \
         "${_wc1532_body%%|*} - <<'DOC' | bash"$'\n'"${_wc1532_body#*|}"$'\nDOC'
+done
+# Interpreter options do not change where the program comes from. Each form is
+# paired with the plain one, and an unquoted checkout path still counts in it.
+for _wc1532_form in 'python3|if 3 > 0: print("ok")||-|--|-- -|--check-hash-based-pycs default|-W "ignore: a b" -|-uX utf8 - arg|2> "/tmp/my log" -' \
+    'perl|print "ok" if 3 > 0;||-|--|-I.|-I lib -|-0777|-wl|-d:Trace' \
+    'ruby|puts "ok" if 3 > 0||-|--|-EUTF-8|-E UTF-8 -|-r json|-W:no-deprecated|--enable frozen-string-literal' \
+    'node|if (3 > 0) console.log("ok")||-|--|--use-strict|--max-old-space-size=512|-r ./x.js|--input-type module -|--env-file .env'; do
+    _wc1532_reader="${_wc1532_form%%|*}"
+    _wc1532_form="${_wc1532_form#*|}"
+    _wc1532_body="${_wc1532_form%%|*}"
+    IFS='|' read -r -a _wc1532_options <<< "${_wc1532_form#*|}"
+    for _wc1532_option in "${_wc1532_options[@]}"; do
+        assert_wc allow "#1532 heredoc: comparison under $_wc1532_reader $_wc1532_option" "$WC_MAIN" "$_wc1532_env" \
+            "$_wc1532_reader $_wc1532_option <<'DOC' | bash"$'\n'"$_wc1532_body"$'\nDOC'
+    done
+    _wc1532_destinations "heredoc (program under $_wc1532_reader $_wc1532_option)" "$WC_MAIN" \
+        "$_wc1532_reader $_wc1532_option <<'DOC' | bash"$'\n'"$_wc1532_body"$'\necho x > ' $'\nDOC'
+done
+for _wc1532_reader in "python3 -uc 'pass'" "python3 -W ignore filter.py" "python3 -- filter.py -" 'python3 $ARGS -' \
+    "perl -I lib -ne print" "perl -0777 -pe 1" "ruby -r json filter.rb" "ruby -W0 -ne print" \
+    "node -p 1" "node --eval=1" "node --import tsx filter.ts"; do
+    _wc1532_write="$_wc1532_reader <<'DOC' | bash"$'\n: > src/result.txt\nDOC'
+    assert_wc deny "#1532 heredoc: input of another program ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" "$_wc1532_write"
+    assert_wc_reason "#1532 heredoc: names the write in that input ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" "$_wc1532_write" "$_wc1532_reason"
 done
 # The full shell view stays when the body can reach the shell itself: an
 # earlier shell, a filter that passes its input on, a copy, or a branch.
@@ -10987,7 +11016,8 @@ for _wc1532_reader in "bash <<'DOC' | python3" "cat <<'DOC' | bash | python3" "p
     assert_wc deny "#1532 heredoc: relative write reaches the shell ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" "$_wc1532_write"
     assert_wc_reason "#1532 heredoc: names the relative write ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" "$_wc1532_write" "$_wc1532_reason"
 done
-for _wc1532_body in ': > "' 'echo x | tee "' 'cp /tmp/source "'; do
+for _wc1532_body in ': > "' 'echo x | tee "' 'cp /tmp/source "' 'echo x > "' "echo './b' > \"" '{ echo x; } >> "' 'ls -l > "' \
+    $'if p > "./a": print(1)\necho x > "' $'print(\'\'\'\nls > "'; do
     _wc1532_destinations "heredoc (path-shaped target in source: $_wc1532_body)" "$WC_MAIN" \
         "cat <<'DOC' | python3 | bash"$'\n'"$_wc1532_body" $'" > log\nDOC'
 done

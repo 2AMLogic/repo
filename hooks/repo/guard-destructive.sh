@@ -11011,10 +11011,50 @@ function write_heredoc_stages(line, p, segs,   cuts, part, sep, depth, take, i, 
     }
     return m
 }
+# Read the shell word that starts at toks[k]: HD_WORD is its text without the
+# quotes, and the result is the index of its last token. A quoted or escaped
+# blank splits one word into several tokens here.
+function _hd_word(toks, k, m,   t) {
+    t = toks[k]
+    while (k < m && (t ~ /\\$/ || _hd_open_quote(t, "") != "")) t = t " " toks[++k]
+    gsub(sprintf("[%c%c]", 39, 34), "", t)
+    HD_WORD = t
+    return k
+}
 # Whether the structured interpreter named by toks[j] takes its program from
-# standard input. A program option, a script file, another input redirection or
-# an option not listed here means the input may be data that it passes on.
-function reads_program(base, toks, j, m,   k, t) {
+# standard input. A program option (`-c`, `-e`), a script file or another input
+# redirection means the heredoc may be data that it passes on. The options are
+# read as each interpreter reads them, since `-I lib` names no script and `-we`
+# holds a program. In a group of letters, "prog" ones supply the program,
+# "value" ones take the rest of the word or else the next word, and "text" ones
+# take only the rest of the word. "named" holds the long options that take the
+# next word, as listed by --help. An option that is not known to take a word
+# leaves that word as a script file, which keeps the full shell view.
+function reads_program(base, toks, j, m,   k, t, i, c, ended, takes, prog, value, text, named) {
+    if (base ~ /^python/) {
+        prog = "cm"; value = "WX"
+        named = " check-hash-based-pycs "
+    } else if (base == "perl") {
+        prog = "eE"; value = "I"; text = "CDFMimx:"
+    } else if (base == "ruby") {
+        prog = "e"; value = "CEIXr"; text = "FKix:"
+        named = " encoding external-encoding internal-encoding enable disable parser dump backtrace-limit crash-report "
+    } else {
+        prog = "e"; value = "Cr"
+        named = " allow-fs-read allow-fs-write build-snapshot-config conditions cpu-prof-dir cpu-prof-interval cpu-prof-name" \
+                " debug-port diagnostic-dir disable-proto disable-warning dns-result-order env-file env-file-if-exists" \
+                " experimental-config-file experimental-default-type experimental-loader experimental-package-map" \
+                " experimental-sea-config experimental-test-isolation experimental-test-tag-filter heap-prof-dir heap-prof-interval" \
+                " heap-prof-name heapsnapshot-near-heap-limit heapsnapshot-signal icu-data-dir import input-type inspect-port" \
+                " inspect-publish-uid loader localstorage-file max-http-header-size max-old-space-size-percentage" \
+                " network-family-autoselection-attempt-timeout openssl-config redirect-warnings report-dir report-directory" \
+                " report-filename report-signal require secure-heap secure-heap-min snapshot-blob test-concurrency" \
+                " test-coverage-branches test-coverage-exclude test-coverage-functions test-coverage-include test-coverage-lines" \
+                " test-global-setup test-isolation test-name-pattern test-random-seed test-reporter test-reporter-destination" \
+                " test-rerun-failures test-shard test-skip-pattern test-timeout title tls-cipher-list tls-keylog" \
+                " trace-event-categories trace-event-file-pattern trace-require-module unhandled-rejections use-largepages" \
+                " v8-pool-size watch-kill-signal watch-path "
+    }
     for (k = j + 1; k <= m; k++) {
         t = toks[k]
         sub(/[)]+$/, "", t)
@@ -11022,17 +11062,29 @@ function reads_program(base, toks, j, m,   k, t) {
         if (t ~ /[<>]/) {
             if (t ~ /<<</ || (t ~ /</ && t !~ /<</)) return 0
             if (t ~ /(<<-?|>[>|&]?)$/) k++
+            if (k <= m) k = _hd_word(toks, k, m)
             continue
         }
-        if (t == "-" || t == "/dev/stdin") return 1
-        if (base ~ /^python/) {
-            if (t ~ /^-[WX]$/) k++
-            else if (t !~ /^-([bBdEiIOPqsSuvx]+|[WX].+)$/) return 0
-        } else if (base == "perl") {
-            if (t !~ /^-([wWtTX]+|[Mm].+|C[A-Za-z0-9]*)$/) return 0
-        } else if (base == "ruby") {
-            if (t !~ /^-([wWU]+[0-2]?|r.+|-disable=.+)$/) return 0
-        } else if (t !~ /^--(input-type|no-warnings|trace-warnings|experimental-[a-z-]+)(=.*)?$/) return 0
+        k = _hd_word(toks, k, m)
+        t = HD_WORD
+        sub(/[)]+$/, "", t)
+        if (t ~ /^(-|\/dev\/(stdin|fd\/0)|\/proc\/self\/fd\/0)$/) return 1
+        if (ended || t !~ /^-/ || t ~ /^[^=]*[$`]/) return 0
+        if (t == "--") { ended = 1; continue }
+        takes = 0
+        if (t ~ /^--/) {
+            if (base ~ /^node/) {
+                gsub(/_/, "-", t)
+                if (t ~ /^--((eval|run)(=|$)|print=)/) return 0
+            }
+            takes = (index(named, " " substr(t, 3) " ") > 0)
+        } else for (i = 2; i <= length(t); i++) {
+            c = substr(t, i, 1)
+            if (index(prog, c)) return 0
+            if (index(value, c)) takes = (i == length(t))
+            if (index(value text, c)) break
+        }
+        if (takes && k < m) k = _hd_word(toks, k + 1, m)
     }
     return 1
 }
@@ -11325,24 +11377,77 @@ function _hd_open_quote(s, q,   k, n, c) {
     }
     return q
 }
+# The Python triple quote still open after LINE, when Q was open before it.
+function _hd_long_string(line, q,   any) {
+    any = sprintf("%c%c%c|%c%c%c", 39, 39, 39, 34, 34, 34)
+    while (match(line, (q == "" ? any : q))) {
+        q = (q == "" ? substr(line, RSTART, 3) : "")
+        line = substr(line, RSTART + 3)
+    }
+    return q
+}
+# Whether TEXT ends in two plain words, as a shell command and its argument do
+# (`echo x`). In source a keyword or an operator stands between two values.
+function _hd_command(text,   n, w, words) {
+    n = split(text, w, /[ \t]+/)
+    while (n && w[n] == "") n--
+    if (n < 2 || w[n - 1] !~ /[A-Za-z0-9_$]$/ || w[n] ~ /^[\[({,=<>!&|+?:]/) return 0
+    words = "and|or|not|in|is|of|if|elif|elsif|unless|while|until|when|case|then|else|do|return|yield|await|assert|raise|throw|" \
+            "print|puts|say|p|pp|die|warn|lambda|del|delete|const|let|var|my|our|local|new|typeof|void|eq|ne|lt|gt|le|ge|cmp"
+    return w[n - 1] !~ ("(^|[^A-Za-z0-9_$./-])(" words ")$") && w[n] !~ ("^(" words ")$")
+}
+# Whether the `>` that follows PRE in program source compares two values. What
+# precedes it is then one value, alone or after an operator, a bracket or a
+# keyword (`if p > "./a"`). A shell write has a command there (`echo x`,
+# `{ echo x; }`), or no value at all (`:`). An open quote is not decided here.
+function _hd_compares(pre,   SQ, DQ, s, len, inner, last) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    gsub(/\\./, "_", pre)
+    gsub(DQ "[^" DQ "]*" DQ "|" SQ "[^" SQ "]*" SQ, "_", pre)
+    if (pre ~ ("[" SQ DQ "]")) return 0
+    sub(/[ \t]+$/, "", pre)
+    # Reduce each bracketed part to one value, the innermost first.
+    while (match(pre, /[\[({][^\]\[(){}]*[\])}]/)) {
+        s = RSTART
+        len = RLENGTH
+        inner = substr(pre, s + 1, len - 2)
+        if (s + len > length(pre) && (s == 1 || substr(pre, s - 1, 1) ~ /[ \t]/) &&
+            (inner ~ /;[ \t]*$/ || _hd_command(inner))) return 0
+        pre = substr(pre, 1, s - 1) "_" substr(pre, s + len)
+    }
+    last = pre
+    sub(/^.*[ \t]/, "", last)
+    if (last !~ /[A-Za-z0-9_$][?!]?$/ || last ~ /^([.][.]?|~)?\//) return 0
+    return !_hd_command(pre)
+}
 # The shell view of one line of a "program" body. In that source `>` compares
 # and `cp = f()` assigns, so a line counts only when it names a path that no
-# comparison spells: absolute, `./`, `../`, `~/` or `$NAME/x`. A relative
+# arithmetic spells: absolute, `./`, `../`, `~/` or `$NAME/x`. A relative
 # `a/b` is also a division, so it does not count. On such a line a `>` with
-# any other operand becomes a separator.
-function _program_shell_view(line, MASKC,   path, qc, out) {
+# any other operand becomes a separator, and so does one that compares a value
+# with a quoted path or with `$NAME/x`. TEXT is set inside a triple-quoted
+# string, which holds what the program may print, so every path counts there.
+function _program_shell_view(line, MASKC, text,   path, qc, out, pre, rest, s, len) {
     qc = sprintf("%c%c", 39, 34)
     path = "([.][.]?/|~/|/[A-Za-z0-9_.~$-]|[$][{]?[A-Za-z_][A-Za-z0-9_]*[}]?/[A-Za-z_.])"
-    if (line !~ ("(^|[ \t(=>:,;|&" qc "])" path) || line ~ /^[ \t]*[A-Za-z_][A-Za-z0-9_.]*[ \t]+[-+*\/|&%]?=[ \t]/) {
+    if (line ~ /^[ \t]*(#|\/\/)/ || line !~ ("(^|[ \t(=>:,;|&" qc "])" path) ||
+        line ~ /^[ \t]*[A-Za-z_][A-Za-z0-9_.]*[ \t]+[-+*\/|&%]?=[ \t]/) {
         gsub(/./, MASKC, line)
         return line
     }
     while (match(line, />+/)) {
-        if (substr(line, RSTART + RLENGTH) ~ ("^[|&]?[ \t]*[" qc "]?" path))
-            out = out substr(line, 1, RSTART + RLENGTH - 1)
+        s = RSTART
+        len = RLENGTH
+        rest = substr(line, s + len)
+        pre = pre substr(line, 1, s - 1)
+        if (rest ~ ("^[|&]?[ \t]*[" qc "]?" path) &&
+            (text != "" || rest !~ ("^[ \t]*[" qc "$]") || !_hd_compares(pre)))
+            out = out substr(line, 1, s + len - 1)
         else
-            out = out substr(line, 1, RSTART - 1) ";" MASKC " "
-        line = substr(line, RSTART + RLENGTH)
+            out = out substr(line, 1, s - 1) ";" MASKC " "
+        pre = pre substr(line, s, len)
+        line = rest
     }
     out = out line
     # An apostrophe in prose must not hide the rest of the line.
@@ -11430,7 +11535,7 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
         }
     }
 }
-function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, quote, start) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = _hd_split(s, lines, start)
     if (nl == 0) return ""
@@ -11489,8 +11594,12 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                         _HBEF_DEPTH = 0
                         _HBEF_BTOPEN = 0
                         if (!delim_quoted) _heredoc_mark_live_lines(lines, i + 1, closeat)
-                        for (j = i + 1; j < closeat; j++)
-                            if (!_HBEF_LIVE[j]) lines[j] = _program_shell_view(lines[j], MASKC)
+                        quote = ""
+                        for (j = i + 1; j < closeat; j++) {
+                            body = lines[j]
+                            if (!_HBEF_LIVE[j]) lines[j] = _program_shell_view(body, MASKC, quote)
+                            quote = _hd_long_string(body, quote)
+                        }
                     }
                     if (hasmarker) lines[i + 1] = "> __loom_opaque_heredoc_write__\n" lines[i + 1]
                 } else if (hasmarker) {
