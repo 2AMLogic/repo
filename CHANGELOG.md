@@ -4,7 +4,7 @@
 
 ## 0.29.62 (2026-12-23)
 
-- The Bash hook now applies checkout-write confinement to tab-separated copy and move destinations, shell input from a here-document in a command list or pipeline, and writes inside command substitutions using the variable bindings in effect at the write (#1532). Here-document text stays data when a separate command on the line runs a shell, or when a later shell stage runs a literal command string or script file.
+- The Bash hook now applies checkout-write confinement to tab-separated copy and move destinations, shell input from a here-document in a command list or pipeline, and writes inside command substitutions using the variable bindings in effect at the write (#1532). Here-document text stays data when a separate command on the line runs a shell, or when a later shell stage runs a literal command string or script file. The source of a Python, Perl, Ruby or Node program piped to a shell is read as source, so a comparison in it is not a write, and an apostrophe in a here-document no longer hides a write after it.
 
 ## 0.29.61 (2026-12-22)
 

@@ -11002,8 +11002,39 @@ function write_heredoc_stages(line, p, segs,   cuts, part, sep, depth, take, i, 
                 (rest ~ /[*?$`]/ || _hd_names(rest, w))) all = 1
         }
     }
-    for (i = m = 0; i++ < n; ) if (all || (i in take)) segs[++m] = part[i]
+    HD_PLAIN = !all
+    for (i = m = 0; i++ < n; ) {
+        if (!all && !(i in take)) continue
+        segs[++m] = part[i]
+        if (i == r) HD_AT = m
+        if (depth[i]) HD_PLAIN = 0
+    }
     return m
+}
+# Whether the structured interpreter named by toks[j] takes its program from
+# standard input. A program option, a script file, another input redirection or
+# an option not listed here means the input may be data that it passes on.
+function reads_program(base, toks, j, m,   k, t) {
+    for (k = j + 1; k <= m; k++) {
+        t = toks[k]
+        sub(/[)]+$/, "", t)
+        if (t == "") continue
+        if (t ~ /[<>]/) {
+            if (t ~ /<<</ || (t ~ /</ && t !~ /<</)) return 0
+            if (t ~ /(<<-?|>[>|&]?)$/) k++
+            continue
+        }
+        if (t == "-" || t == "/dev/stdin") return 1
+        if (base ~ /^python/) {
+            if (t ~ /^-[WX]$/) k++
+            else if (t !~ /^-([bBdEiIOPqsSuvx]+|[WX].+)$/) return 0
+        } else if (base == "perl") {
+            if (t !~ /^-([wWtTX]+|[Mm].+|C[A-Za-z0-9]*)$/) return 0
+        } else if (base == "ruby") {
+            if (t !~ /^-([wWU]+[0-2]?|r.+|-disable=.+)$/) return 0
+        } else if (t !~ /^--(input-type|no-warnings|trace-warnings|experimental-[a-z-]+)(=.*)?$/) return 0
+    }
+    return 1
 }
 # Whether the shell named by toks[j] can parse its standard input as commands.
 # It cannot when literal text says what runs instead: a command string that
@@ -11050,14 +11081,25 @@ function shell_reads_stdin(line, seg, base, toks, j, m,   k, t, n, w, text, SQ, 
 }
 # With p, the offset of a heredoc on the line, only the commands that can
 # receive its body count, and "mixed" reports both kinds of interpreter.
-function interpreter_opener_kind(line, p,   n, segs, i, seg, m, toks, j, base, kind, structured, shell) {
+# "program" is the mixed pipeline whose body is the source of the structured
+# one (`python3 - <<EOF | bash`): the shell reads what that program prints. It
+# needs the heredoc on that command itself, or a plain pipeline that leads to
+# it with no earlier shell and no other place for the body to go.
+function interpreter_opener_kind(line, p,   n, segs, i, seg, m, toks, j, base, kind, structured, shell, at, plain, program) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
     if (HD_STK != "" || HD_QUOTE != "") p = 0
     n = p ? write_heredoc_stages(line, p, segs) : split(line, segs, /[;&|]+/)
+    at = p ? HD_AT : 0
+    plain = p ? HD_PLAIN : 0
     for (i = 1; i <= n; i++) {
         seg = segs[i]
+        if (plain && i > 1) {
+            base = segs[i - 1]
+            gsub(/2>[ \t]*\/dev\/null/, "", base)
+            if (base ~ /[>(]|(^|[^A-Za-z0-9_])tee([^A-Za-z0-9_]|$)/) plain = 0
+        }
         sub(/^[ \t]+/, "", seg)
         m = split(seg, toks, /[ \t]+/)
         if (m == 0) continue
@@ -11121,10 +11163,12 @@ function interpreter_opener_kind(line, p,   n, segs, i, seg, m, toks, j, base, k
             if (kind == "") continue
         }
         if (!p) return kind
-        if (kind == "structured") structured = 1
-        else shell = 1
+        if (kind == "structured") {
+            structured = 1
+            if ((i == at || (plain && !shell)) && reads_program(base, toks, j, m)) program = 1
+        } else shell = 1
     }
-    if (shell && structured) return "mixed"
+    if (shell && structured) return program ? "program" : "mixed"
     if (shell) return "shell"
     return structured ? "structured" : ""
 }
@@ -11270,6 +11314,41 @@ function _mask_heredoc_body_lines(lines, from, to, MASKC,   j, body) {
         lines[j] = body
     }
 }
+# The quote still open after s, when q was open before it.
+function _hd_open_quote(s, q,   k, n, c) {
+    n = length(s)
+    for (k = 1; k <= n; k++) {
+        c = substr(s, k, 1)
+        if (c == "\\" && q != sprintf("%c", 39)) k++
+        else if (q != "") { if (c == q) q = "" }
+        else if (c == sprintf("%c", 39) || c == sprintf("%c", 34)) q = c
+    }
+    return q
+}
+# The shell view of one line of a "program" body. In that source `>` compares
+# and `cp = f()` assigns, so a line counts only when it names a path that no
+# comparison spells: absolute, `./`, `../`, `~/` or `$NAME/x`. A relative
+# `a/b` is also a division, so it does not count. On such a line a `>` with
+# any other operand becomes a separator.
+function _program_shell_view(line, MASKC,   path, qc, out) {
+    qc = sprintf("%c%c", 39, 34)
+    path = "([.][.]?/|~/|/[A-Za-z0-9_.~$-]|[$][{]?[A-Za-z_][A-Za-z0-9_]*[}]?/[A-Za-z_.])"
+    if (line !~ ("(^|[ \t(=>:,;|&" qc "])" path) || line ~ /^[ \t]*[A-Za-z_][A-Za-z0-9_.]*[ \t]+[-+*\/|&%]?=[ \t]/) {
+        gsub(/./, MASKC, line)
+        return line
+    }
+    while (match(line, />+/)) {
+        if (substr(line, RSTART + RLENGTH) ~ ("^[|&]?[ \t]*[" qc "]?" path))
+            out = out substr(line, 1, RSTART + RLENGTH - 1)
+        else
+            out = out substr(line, 1, RSTART - 1) ";" MASKC " "
+        line = substr(line, RSTART + RLENGTH)
+    }
+    out = out line
+    # An apostrophe in prose must not hide the rest of the line.
+    if (_hd_open_quote(out, "") != "") gsub("[" qc "]", " ", out)
+    return out
+}
 # Same closed-block detection as mask_heredoc_bodies(), but SKIPS masking
 # (leaves the body visible) for any block whose opener is interpreter-fed
 # per interpreter_opener_kind() -- see KNOWN LIMITATIONS #1 above. Used by BOTH
@@ -11397,13 +11476,22 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                     gsub(/./, MASKC, body)
                     lines[j] = body
                 }
-            } else if (shell_only && (kind == "structured" || kind == "mixed")) {
+            } else if (shell_only && (kind == "structured" || kind == "mixed" || kind == "program")) {
                 bodytext = ""
                 for (j = i + 1; j < closeat; j++)
                     bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
                 hasmarker = structured_body_has_write_marker(bodytext)
-                if (kind == "mixed") {
-                    # Keep the shell view and the structured write check.
+                if (kind != "structured") {
+                    # Keep the shell view and the structured write check. The
+                    # outer shell runs a live substitution in either view.
+                    if (kind == "program") {
+                        delete _HBEF_LIVE
+                        _HBEF_DEPTH = 0
+                        _HBEF_BTOPEN = 0
+                        if (!delim_quoted) _heredoc_mark_live_lines(lines, i + 1, closeat)
+                        for (j = i + 1; j < closeat; j++)
+                            if (!_HBEF_LIVE[j]) lines[j] = _program_shell_view(lines[j], MASKC)
+                    }
                     if (hasmarker) lines[i + 1] = "> __loom_opaque_heredoc_write__\n" lines[i + 1]
                 } else if (hasmarker) {
                     first = 1
@@ -11423,6 +11511,13 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
             }
             # kind == "shell" or "unresolvable" -- leave the body fully
             # visible, byte-for-byte unchanged (original #5351 behavior).
+            # A quote left open in a visible body ends with the body: carried
+            # on, it would hide the commands after the heredoc.
+            if (shell_only && kind != "") {
+                body = ""
+                for (j = i + 1; j < closeat; j++) body = _hd_open_quote(lines[j], body)
+                if (body != "") lines[closeat - 1] = lines[closeat - 1] body
+            }
             i = closeat            # resume scanning after the delimiter line
             break
         }

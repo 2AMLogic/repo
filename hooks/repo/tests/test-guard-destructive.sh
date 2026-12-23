@@ -10962,6 +10962,43 @@ for _wc1532_reader in "bash -s" "bash -c 'cat | sh'" "bash -c 'eval \"\$(cat)\"'
         "cat <<'DOC' | python3 | $_wc1532_reader"$'\n'": > " $'\nDOC'
 done
 
+# When the here-document is the program of the structured stage, the shell after
+# it reads what that program prints. A comparison, an arrow or an assignment in
+# the source is then not a write, whatever the shell does with its input.
+for _wc1532_reader in "python3 - <<'DOC' | bash" "python3 <<'DOC' | sh" "python3 - <<DOC | bash" \
+    "timeout 60 python3 -u - a <<'DOC' 2> /dev/null | bash -s" "cat <<'DOC' | python3 | bash" \
+    "sed s/a/b/ <<'DOC' | python3 - | bash" "(cd src && python3 - <<'DOC') | bash" \
+    "python3 - <<'DOC' > /tmp/x.sh; bash /tmp/x.sh"; do
+    assert_wc allow "#1532 heredoc: Python comparison is source ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" \
+        "$_wc1532_reader"$'\n'"$_wc1532_python"
+done
+for _wc1532_body in 'python3|x = 1 >> 2' 'python3|print(x >= 5)' 'python3|if n > cfg.max_size: print(open("/etc/hosts").read())' \
+    'python3|if a > b/c: print("/tmp/x")' 'python3|cp = ConfigParser()' 'python3|cp = open("/etc/hosts").read()' \
+    'perl|print "ok" if 3 > 0;' 'perl|print "ok" if $a > $b;' 'node|if (3 > 0) console.log("ok")' 'ruby|puts "ok" if 3 > 0'; do
+    assert_wc allow "#1532 heredoc: read-only source piped to bash ($_wc1532_body)" "$WC_MAIN" "$_wc1532_env" \
+        "${_wc1532_body%%|*} - <<'DOC' | bash"$'\n'"${_wc1532_body#*|}"$'\nDOC'
+done
+# The full shell view stays when the body can reach the shell itself: an
+# earlier shell, a filter that passes its input on, a copy, or a branch.
+for _wc1532_reader in "bash <<'DOC' | python3" "cat <<'DOC' | bash | python3" "perl -pe 's/a/b/' <<'DOC' | bash" \
+    "python3 filter.py <<'DOC' | bash" "python3 -c 'pass' <<'DOC' | bash" "cat <<'DOC' | tee /tmp/x.sh | python3; bash /tmp/x.sh" \
+    "cat <<'DOC' | tee /tmp/x.sh | python3 | bash /tmp/x.sh" "{ false && python3; bash; } <<'DOC'"; do
+    _wc1532_write="$_wc1532_reader"$'\n: > src/result.txt\nDOC'
+    assert_wc deny "#1532 heredoc: relative write reaches the shell ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" "$_wc1532_write"
+    assert_wc_reason "#1532 heredoc: names the relative write ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" "$_wc1532_write" "$_wc1532_reason"
+done
+for _wc1532_body in ': > "' 'echo x | tee "' 'cp /tmp/source "'; do
+    _wc1532_destinations "heredoc (path-shaped target in source: $_wc1532_body)" "$WC_MAIN" \
+        "cat <<'DOC' | python3 | bash"$'\n'"$_wc1532_body" $'" > log\nDOC'
+done
+_wc1532_destinations "heredoc (live substitution in unquoted source)" "$WC_MAIN" \
+    $'python3 - <<DOC | bash\nx = "$(echo 1 > ' $')"\nDOC'
+# An apostrophe in the body must not hide a write after the here-document.
+for _wc1532_reader in "python3 - <<'DOC' | bash" "python3 filter.py <<'DOC' | bash" "python3 -c 'pass'; bash <<'DOC'"; do
+    _wc1532_destinations "write after a heredoc with an apostrophe ($_wc1532_reader)" "$WC_MAIN" \
+        "$_wc1532_reader"$'\n# don\'t read /etc\nDOC\necho x > '
+done
+
 # Only the receiving pipeline decides how the body is read. A command elsewhere
 # on the line counts when it names a file or variable that pipeline filled.
 for _wc1532_reader in "cat <<'DOC' | wc -l; bash -c ':'" "wc -l <<'DOC' && bash" "bash; cat <<'DOC' | wc -l" \
