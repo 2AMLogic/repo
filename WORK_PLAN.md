@@ -3,34 +3,23 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T11:45:36Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T14:36:43Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff *(held: champion merge-risk hold)*
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab *(held: champion merge-risk hold)*
-- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts *(held: champion merge-risk hold)*
-- **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore *(held: champion merge-risk hold)*
 - **#1385**: docs: fix Loom guard selection wording in README and guard reference *(held: Operator ruling requires PR #1386 to merge first)*
-- **#1396**: fix(guard): handle whitespace in recursive storage commands *(held: champion merge-risk hold)*
-- **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary *(held: champion merge-risk hold)*
-- **#1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview *(held: champion merge-risk hold)*
 - **#1446**: fix(install): replace a symlinked destination instead of writing through it *(held: champion merge-risk hold)*
 - **#1472**: chore: resync installed Loom surfaces to v0.20.161 *(held: champion merge-risk hold)*
-- **#1474**: fix(resync): report and repair a copied hook that lost its execute bit *(held: champion merge-risk hold)*
-- **#1476**: fix(resync): keep a stale Codex skill dir that holds consumer files *(held: champion merge-risk hold)*
-- **#1480**: fix: read the branch, not a same-named tag, in the prune loss check *(held: champion merge-risk hold)*
-- **#1508**: fix: name /repo:sudo's drop-in so sudo reads it and verify the grant *(held: champion merge-risk hold)*
-- **#1510**: fix(guard): resolve the rm command word behind compound keywords *(held: champion merge-risk hold)*
-- **#1514**: fix: match the copy installer pointer preview to apply *(held: champion merge-risk hold)*
-- **#1518**: docs(guard): record the line-continuation limit of the primary-checkout resolver *(held: champion merge-risk hold)*
 - **#1522**: fix(install): list only enabled symlinks in linked CLAUDE.md *(held: champion merge-risk hold)*
 - **#1536**: fix: publish read-only host version trees *(held: champion merge-risk hold)*
 - **#1537**: fix(guard): check checkout-write destinations in their shell context *(held: champion merge-risk hold)*
 - **#1538**: fix(guard): deny SQL DDL that echo or printf pipes to a client *(held: champion merge-risk hold)*
 - **#1542**: feat: cut releases on main from per-PR changelog files instead of a VERSION bump on each PR *(held: champion merge-risk hold)*
 - **#1543**: fix(guard): track a subshell written directly after a shell keyword *(held: champion merge-risk hold)*
+- **#1546**: fix(guard): accept a tab after ln in the worktree-confinement prefilter *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -93,7 +82,15 @@ Issues currently being built (`loom:building`).
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
-- **#1546**: fix(guard): accept a tab after ln in the worktree-confinement prefilter
+- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts
+- **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore
+- **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary
+- **#1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview
+- **#1474**: fix(resync): report and repair a copied hook that lost its execute bit
+- **#1476**: fix(resync): keep a stale Codex skill dir that holds consumer files
+- **#1480**: fix: read the branch, not a same-named tag, in the prune loss check
+- **#1510**: fix(guard): resolve the rm command word behind compound keywords
+- **#1518**: docs(guard): record the line-continuation limit of the primary-checkout resolver
 
 ## Approved (Awaiting Merge)
 
@@ -101,27 +98,19 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff — closes #1143 *(held: champion merge-risk hold)*
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab — closes #1303 *(held: champion merge-risk hold)*
-- **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts — closes #1339 *(held: champion merge-risk hold)*
-- **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore — closes #1377 *(held: champion merge-risk hold)*
 - **#1385**: docs: fix Loom guard selection wording in README and guard reference — closes #1383 *(held: Operator ruling requires PR #1386 to merge first)*
-- **#1396**: fix(guard): handle whitespace in recursive storage commands — closes #1393 *(held: champion merge-risk hold)*
-- **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary — closes #1297 *(held: champion merge-risk hold)*
-- **#1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview — closes #1305 *(held: champion merge-risk hold)*
+- **#1396**: fix(guard): handle whitespace in recursive storage commands — closes #1393
 - **#1446**: fix(install): replace a symlinked destination instead of writing through it — closes #1436 *(held: champion merge-risk hold)*
 - **#1472**: chore: resync installed Loom surfaces to v0.20.161 — closes #1464 *(held: champion merge-risk hold)*
-- **#1474**: fix(resync): report and repair a copied hook that lost its execute bit — closes #1460 *(held: champion merge-risk hold)*
-- **#1476**: fix(resync): keep a stale Codex skill dir that holds consumer files — closes #1458 *(held: champion merge-risk hold)*
-- **#1480**: fix: read the branch, not a same-named tag, in the prune loss check — closes #1470 *(held: champion merge-risk hold)*
-- **#1508**: fix: name /repo:sudo's drop-in so sudo reads it and verify the grant — closes #1465 *(held: champion merge-risk hold)*
-- **#1510**: fix(guard): resolve the rm command word behind compound keywords — closes #1507 *(held: champion merge-risk hold)*
-- **#1514**: fix: match the copy installer pointer preview to apply — closes #1512 *(held: champion merge-risk hold)*
-- **#1518**: docs(guard): record the line-continuation limit of the primary-checkout resolver — closes #1415 *(held: champion merge-risk hold)*
+- **#1508**: fix: name /repo:sudo's drop-in so sudo reads it and verify the grant — closes #1465
+- **#1514**: fix: match the copy installer pointer preview to apply — closes #1512
 - **#1522**: fix(install): list only enabled symlinks in linked CLAUDE.md — closes #1521 *(held: champion merge-risk hold)*
 - **#1536**: fix: publish read-only host version trees — closes #1530 *(held: champion merge-risk hold)*
 - **#1537**: fix(guard): check checkout-write destinations in their shell context — closes #1532 *(held: champion merge-risk hold)*
 - **#1538**: fix(guard): deny SQL DDL that echo or printf pipes to a client *(held: champion merge-risk hold)*
 - **#1542**: feat: cut releases on main from per-PR changelog files instead of a VERSION bump on each PR — closes #1427 *(held: champion merge-risk hold)*
 - **#1543**: fix(guard): track a subshell written directly after a shell keyword — closes #1539 *(held: champion merge-risk hold)*
+- **#1546**: fix(guard): accept a tab after ln in the worktree-confinement prefilter — closes #1545 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -188,6 +177,7 @@ Issues carrying `loom:curated`.
 - **#1533**: Reconcile the reported recursive-delete and SQL decisions with canonical guard policy *(curated)* *(held)*
 - **#1539**: Reconcile the 43 remaining expected denials in the v0.29.61 Bash guard baseline *(curated)*
 - **#1545**: guard: tab-separated `ln` skips the worktree-confinement prefilter, so the write is never checked *(curated)*
+- **#1548**: Refuse a login /repo:sudo cannot write as exactly one account in the sudoers user field *(curated)* *(held)*
 
 ## Proposed (Architect / Hermit)
 
@@ -201,15 +191,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 23 |
+| Operator merge-risk holds | 12 |
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 25 |
 | Held, no other bucket | 30 |
-| PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 23 |
-| Curated | 61 |
+| PRs awaiting review | 10 |
+| Approved PRs awaiting merge | 15 |
+| Curated | 62 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
