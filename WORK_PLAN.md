@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T01:36:44Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T06:05:55Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -77,6 +77,7 @@ Issues currently being built (`loom:building`).
 - **#1507**: rm-scope guard does not see an rm inside a case body or behind a compound keyword
 - **#1512**: Copy installer preview says CLAUDE.md is skipped when commands are tracked and skills are ignored
 - **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink
+- **#1530**: install --host: the shared payload is writable by the user sessions run as, though the contract calls it read-only
 
 ## PRs Awaiting Review
 
@@ -167,6 +168,9 @@ Issues carrying `loom:curated`.
 - **#1507**: rm-scope guard does not see an rm inside a case body or behind a compound keyword *(curated)*
 - **#1512**: Copy installer preview says CLAUDE.md is skipped when commands are tracked and skills are ignored *(curated)*
 - **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink *(curated)*
+- **#1530**: install --host: the shared payload is writable by the user sessions run as, though the contract calls it read-only *(curated)*
+- **#1531**: Record the complete release baseline for the Bash guard compatibility corpus *(curated)*
+- **#1532**: Apply checkout-write policy consistently to the three reported fixture families *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -184,11 +188,11 @@ _None._
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 20 |
-| Held, no other bucket | 28 |
+| In Progress (`loom:building`) | 21 |
+| Held, no other bucket | 29 |
 | PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 18 |
-| Curated | 56 |
+| Curated | 59 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
