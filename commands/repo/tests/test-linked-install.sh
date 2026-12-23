@@ -377,6 +377,13 @@ assert_eq "the Codex umbrella resolves through the link" "0" "$([[ -f "$C_LINK/.
 assert_eq "a per-verb Codex skill sits one level below the linked parent" "0" "$([[ -f "$C_LINK/.agents/skills/repo/repo-help/SKILL.md" ]] && echo 0 || echo 1)"
 assert_eq "the commands directory resolves through the link" "0" "$([[ -f "$C_LINK/.claude/commands/repo/help.md" ]] && echo 0 || echo 1)"
 assert_eq "the guard resolves through the link" "0" "$([[ -f "$C_LINK/.claude/skills/repo/hooks/guard-destructive.sh" ]] && echo 0 || echo 1)"
+for surface in .claude/skills/repo .agents/skills/repo; do
+    if guide_diff="$(diff -qr "$REPO_ROOT/skills/repo/references" "$C_LINK/$surface/references" 2>&1)"; then
+        ok "$surface/references exposes every shipped guide with its original contents"
+    else
+        no "$surface/references exposes every shipped guide with its original contents" "$guide_diff"
+    fi
+done
 assert_contains "the linked install reports the channel it linked" "$LINK_OUT" "channel: stable"
 
 MODES="$(committed_payload_modes "$C_LINK")"
@@ -1083,11 +1090,12 @@ echo ""
 echo "-- L7 & L8: resync, uninstall and mode switching leave no mix; what stays in the consumer --"
 L7_FAIL="$FAIL"
 
-# Adding a shipped command upstream needs no consumer change.
+# Adding a shipped command or reference guide upstream needs no consumer change.
 CL7="$SCRATCH/consumer-l7"; new_target "$CL7"
 link_install "$CL7" --link --root "$ROOT" -y
 (cd "$CL7" && git add -A >/dev/null 2>&1 && git commit -qm "linked" >/dev/null 2>&1)
 SRC3="$SCRATCH/src-three"; new_source_copy "$SRC3" "9.9.8"
+printf 'A guide added after linking.\n' >"$SRC3/skills/repo/references/new-guide.md"
 printf -- '---\nname: "zzz-new"\ndescription: "A command added after the consumer was linked"\ndomain: repo\ntype: command\n---\n\n# /repo:zzz-new\n' >"$SRC3/commands/repo/zzz-new.md"
 HOME="$FAKE_HOME" bash "$SRC3/install.sh" --host --root "$ROOT" >/dev/null 2>&1 </dev/null
 assert_eq "a new release with an added command hosts cleanly" "0" "$?"
@@ -1095,6 +1103,13 @@ host_install "$ROOT" --activate 9.9.8 --channel stable
 assert_eq "the new release is activated" "0" "$HOST_RC"
 assert_eq "the linked consumer sees the new command through the link" "0" "$([[ -f "$CL7/.claude/commands/repo/zzz-new.md" ]] && echo 0 || echo 1)"
 assert_eq "the linked consumer sees the new per-verb Codex skill through the link" "0" "$([[ -f "$CL7/.agents/skills/repo/repo-zzz-new/SKILL.md" ]] && echo 0 || echo 1)"
+for surface in .claude/skills/repo .agents/skills/repo; do
+    if cmp -s "$SRC3/skills/repo/references/new-guide.md" "$CL7/$surface/references/new-guide.md"; then
+        ok "advancing the channel delivers the new guide through $surface"
+    else
+        no "advancing the channel delivers the new guide through $surface"
+    fi
+done
 assert_eq "re-pointing the channel leaves the committed consumer with no diff" "" "$(git -C "$CL7" status --porcelain)"
 assert_eq "...and no unstaged diff" "" "$(git -C "$CL7" diff)"
 host_install "$ROOT" --activate "$VER" --channel stable

@@ -19668,6 +19668,23 @@ primary_checkout_document_only() {
 # (`time cd <dir>`, `command cd <dir>`): behind a process launcher it is an
 # external command and changes nothing.
 #
+# THE COMMAND WORD AS BASH READS IT (repo#1409). bash drops a backslash, an
+# empty quote pair and a quote pair inside a word before it looks the word
+# up, so `\git`, `""git`, `'git'`, `"git"`, `g""it`, `g''it`, `gi\t` and
+# `git""` are `git`, and `git "commit"` and `git comm\it` are `git commit`.
+# The executable word (git, gh, cd), the Git subcommand and the gh `pr` /
+# `checkout` words are therefore classified on the word with those bytes
+# removed (pcm_decoded, which reads each token shell_lex kept in its original
+# spelling), and get the verdict of the bare spelling: help, a file restore,
+# the default branch, a `-C` selector and a `cd` before the command all read
+# as before, and the operands keep their original spelling for those
+# decisions. A word that is only an argument (`echo '\git commit -m x'`) is
+# never in command position and stays inert. The two candidate gates (the
+# grep ahead of this resolver and pcm_cand) admit those spellings; they
+# only grant a look at the original text. What is not read that way -- a
+# word that still needs a runtime expansion, ANSI-C quoting, a prefix word
+# in a quoted spelling -- keeps the verdict it always had: limit 8 below.
+#
 # COMMAND SUBSTITUTIONS (#15505, #15523). `$( ...)`, backquotes and the
 # process substitutions `<( ...)` / `>( ...)` run their body as a command, in
 # a subshell that has the parent's cwd, wherever they sit: bare, in double
@@ -19781,6 +19798,14 @@ primary_checkout_document_only() {
 #      `if`, a loop -- is not told from the end of that list, so the commands
 #      inside it are judged as if the list had ended, although nothing in it
 #      runs: denied from the primary checkout, allowed from a worktree.
+#   8. FAIL-OPEN, out of scope of repo#1409 (deliberate; each keeps the
+#      verdict it always had). A command word that still needs a runtime
+#      expansion once its quotes and backslashes are removed (`g$Xit commit
+#      -m x`), one in ANSI-C quoting pcm_word() does not read (`$'git' commit
+#      -m x`, `git $'commit' -m x`), and a prefix word in a quoted spelling
+#      (`"time"`, `\nohup`, `\command`) are not recognised, and hide the
+#      mutation behind them the way limit 6 hides it behind any other command
+#      word. Aliases and functions are not modelled either.
 # #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
 # 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
 # arm below walks them before matching `pr checkout`. Args are emitted with
@@ -20456,9 +20481,28 @@ resolve_primary_mutations() {
         }
     }
 
+    # The word as bash looks it up, once the quotes and backslashes it removes
+    # from a word are gone (repo#1409); "" when the word cannot be read that
+    # way. A backslash, an empty quote pair and a quote pair inside a word all
+    # disappear before the word is looked up, so a backslashed git, an empty
+    # quote pair in front of it or inside it, a git wholly in single or
+    # double quotes and a git with an escaped letter all run `git`, and
+    # `git "commit"` / `git comm\it` is `git commit`. pcm_word() does the
+    # reading: a word that still needs a runtime expansion (a parameter
+    # between its letters), or one in ANSI-C quoting that it cannot read, is
+    # UNKNOWN, so it is no executable or subcommand here and keeps the
+    # verdict it always had.
+    function pcm_decoded(raw,    w) {
+        if (raw !~ /[\047"\\]/) return raw
+        w = pcm_word(raw, "literal")
+        return (w == UNKNOWN ? "" : w)
+    }
+
     # The index of the command word in toks[1..m]: the first `git`, `gh` or
-    # `cd` past what may precede it. Skipped on the way: assignments, the
-    # shell keywords and the command launchers cmd_is_prefix() names, and
+    # `cd` past what may precede it, each read with its quotes and backslashes
+    # removed (pcm_decoded, repo#1409). Skipped on the way: assignments, the
+    # shell keywords and the command launchers cmd_is_prefix() names -- those
+    # in their original spelling, since a quoted keyword is no keyword -- and
     # after a launcher its options, the operands of those options and its own
     # assignments (`timeout 5 git commit`, `xargs -I{} git commit`,
     # `nice -n 10 git commit`, `env -u K V=1 git commit`); a word right after
@@ -20467,11 +20511,12 @@ resolve_primary_mutations() {
     # PCM_EXT is set when a launcher was crossed: what follows runs as a
     # child process, not as a builtin of this shell. Record the two repository
     # selectors here so the Git option loop can override each one independently.
-    function pcm_cmdidx(toks, m, selectors, parsed, cwd,    j, b, prevflag, skipopts, envargs, uncertain, name, dir, envcwd, chdir_seen) {
+    function pcm_cmdidx(toks, m, selectors, parsed, cwd,    j, b, w, prevflag, skipopts, envargs, uncertain, name, dir, envcwd, chdir_seen) {
         j = 1; skipopts = 0; PCM_EXT = 0; PCM_CHILD_CWD = cwd
         while (j <= m) {
             b = toks[j]
-            if (b == "git" || b == "gh" || b == "cd") {
+            w = pcm_decoded(b)
+            if (w == "git" || w == "gh" || w == "cd") {
                 # A generic launcher may discard assignments or change cwd.
                 if (uncertain || !parsed) for (name in selectors) selectors[name] = UNKNOWN
                 if (uncertain && chdir_seen) PCM_CHILD_CWD = UNKNOWN
@@ -20568,12 +20613,17 @@ resolve_primary_mutations() {
 
     # Display commands leave the cwd and worktree paths intact, but the shell
     # can still redirect their output or evaluate their arguments first.
-    function pcm_probe_readonly(seg,    w, type, n, i) {
-        if (seg !~ /^(pwd|echo|true|false|:|command|printf|git[ \t]+status)([ \t]|$)/) return 0
+    function pcm_probe_readonly(seg,    w, type, n, i, exe) {
+        if (seg !~ /^(pwd|echo|true|false|:|command|printf|git)([ \t]|$)/ &&
+            seg !~ /^[^ \t]*[\047"\\]/) return 0
         n = shell_lex(seg, w, type, 1)
+        exe = pcm_decoded(w[1])
+        if (exe == "git") {
+            if (pcm_decoded(w[2]) != "status") return 0
+        } else if (exe !~ /^(pwd|echo|true|false|:|command|printf)$/) return 0
         for (i = 1; i <= n; i++)
             if (type[i] != "w") return 0
-        if (w[1] == "command" || w[1] == "printf") return pcm_readonly_builtin(w[1], w, n)
+        if (exe == "command" || exe == "printf") return pcm_readonly_builtin(exe, w, n)
         for (i = 2; i <= n; i++)
             if (pcm_word(w[i], "syntax", 1) == UNKNOWN) return 0
         return 1
@@ -20582,8 +20632,9 @@ resolve_primary_mutations() {
     # A literal cd step connected by && establishes the next probe directory.
     # Reject CDPATH searches and parent traversal (logical vs physical cd).
     function pcm_probe_cd(seg, cwd,    w, type, n, dir) {
-        if (seg !~ /^cd[ \t]/) return ""
+        if (seg !~ /^cd[ \t]/ && seg !~ /^[^ \t]*[\047"\\]/) return ""
         n = shell_lex(seg, w, type, 1)
+        if (type[1] != "w" || pcm_decoded(w[1]) != "cd") return ""
         if ((n != 2 && !(n == 3 && w[2] == "--")) ||
             type[n] != "w" || pcm_word(w[n], "syntax") == UNKNOWN) return ""
         dir = pcm_word(w[n], "literal")
@@ -20652,15 +20703,29 @@ resolve_primary_mutations() {
         return 0
     }
 
+    # Whether a segment may hold a `git` or `gh` executable and a `checkout`,
+    # `switch` or `commit` word (repo#1409). bash removes the quotes and
+    # backslashes of a word before it looks the command up, so they are
+    # dropped from a copy of the segment before the words are looked for:
+    # `g""it`, `gi\t` and `git comm\it` are candidates too and go through the
+    # lexer, which keeps their argument boundaries and redirections. What the
+    # words really name is decided on the original segment (pcm_cmdidx).
+    function pcm_cand(seg,    t) {
+        t = seg
+        gsub(/[\047"\\]/, "", t)
+        return (index(t, "git") || index(t, "gh")) &&
+               (index(t, "checkout") || index(t, "switch") || index(t, "commit"))
+    }
+
     # One command segment, starting in cwd: returns the cwd after it. A cd
     # there leaves PCM_CD_FAILED at 1 when its operand names a directory that
     # is not there or cannot be entered (repo#1072, repo#1137): the returned
     # cwd is then the one it named, and pcm_text decides which of the two the
     # next command runs in.
-    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
+    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name, exe) {
         if (seg == "") return cwd
         PCM_WRITES = ""
-        if ((index(seg, "git") || index(seg, "gh")) && (index(seg, "checkout") || index(seg, "switch") || index(seg, "commit")) && seg !~ /`|[$<>]\(|\$\047/)
+        if (pcm_cand(seg) && seg !~ /`|[$<>]\(|\$\047/)
             parsed = pcm_git_words(seg, toks)
         m = parsed
         if (!m) {
@@ -20680,7 +20745,8 @@ resolve_primary_mutations() {
         if (!can_probe) PCM_WRITES = UNKNOWN
         for (j = ci; j <= m; j++) toks[j - ci + 1] = toks[j]
         m -= ci - 1
-        if (toks[1] == "cd") {
+        exe = pcm_decoded(toks[1])
+        if (exe == "cd") {
             # Behind a launcher this is not the builtin: it runs in a child
             # process and the cwd of the line is whatever it was.
             if (PCM_EXT) return cwd
@@ -20706,7 +20772,7 @@ resolve_primary_mutations() {
         # PR head into the checkout and moves it there. Resolved from the
         # segment cwd (a `cd` prefix threads through above; gh has no -C
         # option). Emitted with a marker subcmd the caller denies outright.
-        if (toks[1] == "gh") {
+        if (exe == "gh") {
             for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
             if (!pcm_only_help("gh-global", 2, m, 0))
                 printf "%s\037gh-pr-checkout\037\037\037\037\037\037\n", PCM_CHILD_CWD
@@ -20733,7 +20799,7 @@ resolve_primary_mutations() {
             }
         }
         if (k > m) return cwd
-        sub_ = toks[k]
+        sub_ = pcm_decoded(toks[k])
         if (sub_ != "checkout" && sub_ != "switch" && sub_ != "commit") return cwd
         for (j = k + 1; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
         if (pcm_only_help(sub_, k+1, m, 0)) return cwd
@@ -21265,6 +21331,22 @@ primary_checkout_is_protected() {
 # "$BR"`) is resolved — before the main/master, ref and path classification,
 # so a legitimate quoted restore or return-to-default is no longer misread as
 # the #14973 catch-all (a false deny).
+# Also denied (repo#1409): the same mutation behind a command word that is
+# spelled with quotes or backslashes. bash drops a backslash, an empty quote
+# pair and a quote pair inside a word before it looks the command up, so
+# `\git commit -m x`, `""git commit -m x`, `'git' commit -m x`,
+# `g""it commit -m x`, `gi\t commit -m x`, `git comm\it -m x`,
+# `git "commit" -m x`, `\gh pr checkout 5` and `\git checkout <branch>` ran
+# the bare command in the primary checkout and were allowed: the candidate
+# grep and the resolver both compared the bare letters. Both now read the
+# executable word, the Git subcommand and the gh `pr` / `checkout` words the
+# way bash does, with the same policy as the bare spelling (help, a file
+# restore and the default branch stay allowed, a `-C` selector and a `cd`
+# before the command still resolve the cwd, and a quoted word that is only an
+# argument stays inert). The limits of that reading are recorded in the
+# resolver's header (a runtime expansion such as `g$Xit`, ANSI-C quoting, and
+# a prefix word in a quoted spelling).
+#
 # The candidate grep is the only way in to the scanner, and it reads the text
 # as it is spelled: a command word is admitted when a list operator, "(",
 # "{", a backquote, a blank or the start of the text stands directly before
@@ -21273,9 +21355,21 @@ primary_checkout_is_protected() {
 # while the class stopped at "(" the arm that #1062 taught the scanner to
 # read never reached it.
 # Gated by primary_checkout_mutation_guard_enabled(), evaluated lazily.
+#
+# The candidate grep admits the spellings above by letting quote and
+# backslash bytes stand anywhere in those words. It only admits a candidate:
+# the resolver reads the original spelling and decides what each word names.
 # =============================================================================
+_pcm_cand_q="['\"\\\\]*"
+_pcm_cand_git="g${_pcm_cand_q}i${_pcm_cand_q}t"
+_pcm_cand_gh="g${_pcm_cand_q}h"
+_pcm_cand_pr="p${_pcm_cand_q}r"
+_pcm_cand_checkout="c${_pcm_cand_q}h${_pcm_cand_q}e${_pcm_cand_q}c${_pcm_cand_q}k${_pcm_cand_q}o${_pcm_cand_q}u${_pcm_cand_q}t"
+_pcm_cand_switch="s${_pcm_cand_q}w${_pcm_cand_q}i${_pcm_cand_q}t${_pcm_cand_q}c${_pcm_cand_q}h"
+_pcm_cand_commit="c${_pcm_cand_q}o${_pcm_cand_q}m${_pcm_cand_q}m${_pcm_cand_q}i${_pcm_cand_q}t"
+_pcm_cand_re="(^|[;&|()\`{]|[[:space:]])(((${_pcm_cand_q}${_pcm_cand_git}${_pcm_cand_q}[[:space:]].*(${_pcm_cand_checkout}|${_pcm_cand_switch}|${_pcm_cand_commit}))|(${_pcm_cand_q}${_pcm_cand_gh}${_pcm_cand_q}[[:space:]].*${_pcm_cand_pr}${_pcm_cand_q}[[:space:]]+${_pcm_cand_q}${_pcm_cand_checkout})))"
 if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
-   && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|()`{]|[[:space:]])((git[[:space:]].*(checkout|switch|commit))|(gh[[:space:]].*pr[[:space:]]+checkout))' \
+   && echo "$COMMAND_NO_COMMENT" | grep -qE "$_pcm_cand_re" \
    && primary_checkout_mutation_guard_enabled \
    && ! primary_checkout_document_only "$COMMAND"; then
     _pcm_ws_common=""

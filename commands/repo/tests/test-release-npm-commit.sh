@@ -58,17 +58,9 @@ done
 SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
-# ---------------------------------------------------------------------------
-# The apply block under test — Phase 5 step 3's ```bash block exactly as
-# release.md ships it. The first sed runs from the step-3 list item through the
-# closing fence of its block, the second keeps only the fenced block, and the
-# third strips the two fence lines and the three-space list indent. The suite
-# asserts on (and runs) the published bytes, never a re-typed copy of them.
-# ---------------------------------------------------------------------------
+source "$SCRIPT_DIR/lib/release-apply.sh"
 PUBLISHED_APPLY_BLOCK="$SCRATCH/published-phase5-apply.sh"
-sed -n '/^3\. \*\*Show version-bearing files\*\*/,/^   ```$/p' "$RELEASE_MD" \
-    | sed -n '/^   ```bash$/,/^   ```$/p' \
-    | sed -e '1d' -e '$d' -e 's/^   //' > "$PUBLISHED_APPLY_BLOCK"
+release_lift_apply "$RELEASE_MD" > "$PUBLISHED_APPLY_BLOCK" || exit 1
 
 APPROVED_ENTRY="Approved entry: the release commit must carry this line."
 
