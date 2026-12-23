@@ -13,6 +13,12 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-23
 
+- **PR #1480**: fix: read the branch, not a same-named tag, in the prune loss check
+- **Issue #1470** (closed): Use the branch ref when local prune checks encounter a same-named tag
+- **Issue #1550** (closed): repo-branches' generated skill has 47 bytes of headroom under the 24,000-byte preload cap
+- **Issue #1544** (closed): Reconcile the 42 checkout-write denials from the #1532 baseline that PR #1537 leaves open
+- **Issue #1534** (closed): Document dispositions for the 172 expected-allow cases flagged by the release Bash guard
+- **Issue #1531** (closed): Record the complete release baseline for the Bash guard compatibility corpus
 - **PR #1439**: fix: ship reference guides on both linked install paths
 - **Issue #1429** (closed): Ship the shared reference guides in linked installs
 
