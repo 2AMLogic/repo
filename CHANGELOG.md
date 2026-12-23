@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.62 (2026-12-23)
+
 - **Copy-mode resync reports and repairs a copied hook that lost its execute bit (#1460).** A byte-identical hook or helper that the resync plan marks executable now counts as drift when it cannot run. Preview names the path and exits 2 without changing it. Apply stages the repair with the existing read/write permissions, leaves any other hard links to the old inode alone, and verifies that the staged file is executable before replacing the installed copy. The same check covers new and updated executable files. If the requirement cannot be met, resync reports a failed file, exits 1, and skips the success stamp. Pinned copies keep their local permissions.
 
 ## 0.29.61 (2026-12-22)
