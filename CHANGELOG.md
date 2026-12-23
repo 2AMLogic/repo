@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The worktree write-confinement guard checks a tab-separated `ln` (#1545).** The prefilter that decides whether the Bash write scan runs at all looked for `ln` followed by a literal space, so `ln<TAB>-s<TAB>/tmp/x<TAB><main checkout>/link` — the same command to the shell — skipped the scan and was allowed while a managed worktree existed. Hard links, `-t <dir>` and an `ln` after `;` were allowed the same way. The test now accepts a space or a tab after `ln`. The operand parser already read the tab-separated form, so these writes are denied as `worktree-write-confinement` with the resolved checkout path in the reason, and a tab-separated link into the worktree or `/tmp` is still allowed.
+
 ## 0.29.61 (2026-12-22)
 
 - **Linked installs ship the shared reference guides for Claude and Codex (#1429).** `install.sh --host` now stages every `skills/repo/references/*.md` guide, which only copy installs shipped before. Commands such as `/repo:release` read those guides at run time, so in a linked repository they pointed at files that did not exist. Advancing the host channel repairs repositories that are already linked.
