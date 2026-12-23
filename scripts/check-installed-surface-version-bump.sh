@@ -1,47 +1,70 @@
 #!/usr/bin/env bash
-# check-installed-surface-version-bump.sh - Fail a PR that changes this repo's
-# consumer-visible installed surface without either bumping VERSION or
-# declaring an explicit no-surface-change marker (#387).
+# check-installed-surface-version-bump.sh - Two verdicts about this repo's
+# consumer-visible installed surface and VERSION, one for each place they are
+# read: a pull request, and main.
 #
-# Why this exists: install.sh copies commands/, skills/, hooks/, lib/,
+# Why they exist: install.sh copies commands/, skills/, hooks/, lib/,
 # install.sh, uninstall.sh, and scripts/repo/ (into
 # .claude/skills/repo/scripts/) into every consumer repo, and every "am I
 # current?" check downstream (install-metadata.json, /repo:update-tools,
 # 2AMLogic/2am's compute-drift tool-version axis) compares against VERSION.
-# If a PR changes the installed surface without bumping VERSION, that signal
-# silently lies — every consumer reports "current" for changes it does not
-# have. This mirrors loom's own already-proven `defaults/` VERSION-bump CI
-# gate (loom#5874, vendored here as
-# .loom/scripts/check-defaults-version-bump.sh) but scoped to the surface
-# THIS repo actually ships: this repo has no defaults/ tree, so that script's
-# hardcoded `defaults/` watch path never fires here.
+# If the installed surface moves and VERSION does not, that signal silently
+# lies -- every consumer reports "current" for changes it does not have.
 #
-# This is a thin wrapper, not a fork of the logic: once
-# .loom/scripts/check-defaults-version-bump.sh accepts configurable watched
-# paths (rjwalters/loom#6480), retire this file and call that script directly
-# with `--watch commands/ --watch skills/ ...` (or equivalent).
+# Releases are cut on main (#1427), so the two places ask opposite questions:
+#
+#   pull request (--forbid-bump)
+#       "does this diff change a version VALUE?" Any change is refused.
+#       Until #1427 each surface PR carried its own bump (#387), so every
+#       merge took the next version number and left every other open surface
+#       PR conflicting with main in VERSION, package.json and CHANGELOG.md:
+#       most bump commits were a PR re-bumping a version another PR had taken
+#       first, each at the cost of a new head, a CI run and a review.
+#   main (default mode)
+#       "did the installed surface move without a marker saying the move need
+#       not be released?" That is a release due. scripts/cut-release.sh asks
+#       it, merge by merge, and .github/workflows/tag-version.yml cuts the
+#       release; `./scripts/version.sh bump` makes the heading.
+#
+# This mirrors loom's own `defaults/` VERSION-bump CI gate (loom#5874,
+# vendored here as .loom/scripts/check-defaults-version-bump.sh, whose
+# --forbid-bump mode loom#7743 added) but scoped to the surface THIS repo
+# actually ships: this repo has no defaults/ tree, so that script's hardcoded
+# `defaults/` watch path never fires here.
 #
 # This is deliberately NOT trying to force semantic-version inflation on
 # every doc typo or test-only edit under the watched paths -- an explicit
 # marker lets an author declare "this change does not alter installed
-# behavior" without a version bump.
+# behavior" without a release.
 #
 # Usage:
 #   check-installed-surface-version-bump.sh --base <ref> [--head <ref>]
-#     --base <ref>   Git ref/sha to diff FROM (the PR's base commit, e.g. a
-#                     fetched base sha, or origin/main for a local check).
-#                     Required.
+#     --base <ref>   Git ref/sha to diff FROM. Required.
 #     --head <ref>   Git ref/sha to diff TO. Defaults to HEAD.
+#   check-installed-surface-version-bump.sh --forbid-bump --base <ref> [--head <ref>]
+#     --forbid-bump  The pull-request verdict: FAIL (exit 1) when the extracted
+#                     version VALUE of VERSION or package.json differs between
+#                     merge-base(--base, --head) and --head -- when this pull
+#                     request's own commits change a version -- and PASS
+#                     otherwise, whatever the watched paths did. The
+#                     merge-base, not --base itself: a CI --base is the live
+#                     tip of main, which moves up under every release, and a
+#                     raw comparison would report a downgrade for a pull
+#                     request that never touched a version file (loom#7823).
 #   check-installed-surface-version-bump.sh --help
 #
-# No-surface-change marker: a change to the watched surface that did not bump
-# VERSION is exempt only where the literal string
+# No-surface-change marker: a change to the watched surface that VERSION did
+# not move with is exempt only where the line
 #     <!-- loom:no-surface-change -->
-# appears, and its reach depends on where that is (#1091):
+# stands alone (blanks around it aside). Text that only mentions the marker --
+# a sentence, a table row, a quoted or fenced example -- declares nothing: a
+# feature PR that described the marker in its body used to exempt itself. Its
+# reach depends on where it stands (#1091):
 #   - In the PR body: a declaration for the whole PR. Pass the body via the
 #     PR_BODY environment variable (GitHub Actions:
 #     `env: PR_BODY: ${{ github.event.pull_request.body }}`). A merge_group
-#     event carries no PR body, so this form is pull_request-only (#843).
+#     event carries no PR body, so this form is pull_request-only (#843);
+#     scripts/cut-release.sh supplies the body of the merged PR on main.
 #   - In a commit message: exempts only the watched paths changed by the
 #     commit that carries it. Every commit between --base and --head that
 #     changes a watched path still changed in the final diff needs its own
@@ -53,9 +76,9 @@
 #   - A watched change in the diff that no commit in that range made (the
 #     base branch moved ahead of the head, or the checkout is shallow) has no
 #     commit to cover it: coverage cannot be attributed, and the gate reports
-#     the need for a bump.
+#     the change as one still waiting for a release.
 #
-# Exit codes:
+# Exit codes (default mode):
 #   0 - nothing under the watched surface changed in the diff, OR VERSION was
 #       changed to a strictly greater value, OR the PR body carries the
 #       marker, OR every watched change in the diff is covered by a marker on
@@ -65,6 +88,13 @@
 #       least one watched change is not covered: an unmarked commit made it,
 #       or no commit in the range could be identified as its author.
 #   2 - bad usage (missing/invalid --base or --head).
+#
+# Exit codes (--forbid-bump):
+#   0 - no version value differs between merge-base(--base, --head) and --head.
+#   1 - VERSION's or package.json's version value differs (raised, lowered or
+#       removed).
+#   2 - bad usage (same as above), or a package.json whose version cannot be
+#       read (it is not valid JSON, or jq is not installed).
 
 set -euo pipefail
 
@@ -82,6 +112,7 @@ WATCHED_PATHS=(commands/ skills/ hooks/ lib/ install.sh uninstall.sh scripts/rep
 
 BASE=""
 HEAD="HEAD"
+FORBID_BUMP=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -92,6 +123,10 @@ while [[ $# -gt 0 ]]; do
     --head)
       HEAD="${2:-}"
       shift 2
+      ;;
+    --forbid-bump)
+      FORBID_BUMP=true
+      shift
       ;;
     --help|-h)
       # Everything from the title line down to the code: the header above is
@@ -121,6 +156,90 @@ if ! git rev-parse --verify --quiet "${HEAD}^{commit}" >/dev/null; then
   exit 2
 fi
 
+# --- --forbid-bump: the pull-request verdict ---------------------------------
+#
+# A separate code path, not a modifier on the default logic below: it asks a
+# different question ("does this diff change a version value at all", whatever
+# the watched paths did) than the default mode's ("did a watched path move
+# without a release or a marker").
+if [[ "$FORBID_BUMP" == true ]]; then
+  # Compare against merge-base($BASE, $HEAD), not $BASE itself (loom#7823).
+  # CI wires --base to the base branch's live tip, which differs from the point
+  # this branch diverged at as soon as any other PR merges -- and on main every
+  # surface merge is followed by a release, so a raw $BASE..$HEAD comparison
+  # reports a DOWNGRADE (base's new value -> head's older, untouched one) for a
+  # pull request whose own commits never touched a version file. The merge-base
+  # is the last commit the two agree on, so merge-base..$HEAD is exactly this
+  # pull request's own commits: base drift is invisible, a hand edit still
+  # fails. Falls back to the raw $BASE only when no merge-base resolves (a
+  # shallow checkout whose two histories do not share enough depth).
+  BASE_REF="$BASE"
+  if MB="$(git merge-base "$BASE" "$HEAD" 2>/dev/null)" && [[ -n "$MB" ]]; then
+    BASE_REF="$MB"
+  fi
+
+  # version_value <ref> <file>: the version value the file carries at <ref>, or
+  # nothing when it is absent there or carries none. VERSION is stripped of
+  # whitespace; package.json is parsed, because only its root field is the
+  # release and a nested one (an "overrides" entry named version) may come
+  # before it. A file edited without its value changing (a dependency bump
+  # elsewhere in package.json) compares equal, which is the point: only the
+  # value is a release. Fails when package.json cannot be parsed.
+  version_value() {
+    local ref="$1" file="$2" content
+    content="$(git show "${ref}:${file}" 2>/dev/null || true)"
+    [[ -z "$content" ]] && return 0
+    case "$file" in
+      VERSION) tr -d '[:space:]' <<<"$content" ;;
+      package.json) jq -rs 'if length == 1 and (.[0] | type) == "object" then .[0].version // "" | tostring else error("not one JSON object") end' <<<"$content" ;;
+    esac
+  }
+
+  # A missing value prints as a word, so a removed file is not shown as a
+  # blank that reads like an error in the report.
+  show_value() { if [[ -n "$1" ]]; then printf '%s' "$1"; else printf '(none)'; fi; }
+
+  CHANGED_VALUES=""
+  for vf in VERSION package.json; do
+    if ! base_val="$(version_value "$BASE_REF" "$vf")" || ! head_val="$(version_value "$HEAD" "$vf")"; then
+      echo "check-installed-surface-version-bump: could not read the version in $vf (jq missing, or the file is not one JSON object)." >&2
+      exit 2
+    fi
+    if [[ "$base_val" != "$head_val" ]]; then
+      CHANGED_VALUES+="  $vf: $(show_value "$base_val") -> $(show_value "$head_val")"$'\n'
+    fi
+  done
+
+  if [[ -z "$CHANGED_VALUES" ]]; then
+    echo "check-installed-surface-version-bump: OK — no version value changed in this pull request's own commits (merge-base $BASE_REF against $HEAD)."
+    exit 0
+  fi
+
+  echo "check-installed-surface-version-bump: FAIL — this pull request changes a version value:" >&2
+  echo "(comparing the merge-base of --base and --head against --head, i.e. this pull request's own commits):" >&2
+  echo "" >&2
+  printf '%s' "$CHANGED_VALUES" | sed 's/^/  /' >&2
+  echo "" >&2
+  echo "Releases are cut on main (#1427): .github/workflows/tag-version.yml runs" >&2
+  echo "scripts/cut-release.sh after every merge and bumps VERSION there, once," >&2
+  echo "so a version value on a pull request is either a duplicate of the cut to" >&2
+  echo "come or stale the moment another pull request merges first." >&2
+  echo "" >&2
+  echo "First move this branch's own entry out of CHANGELOG.md, if it has one," >&2
+  echo "into changelog.d/<issue-or-pr-number>-<slug>.md (.minor.md or .major.md" >&2
+  echo "asks for a higher release level). Then give the release files back the" >&2
+  echo "values this branch started from, which are the ones it is compared with:" >&2
+  # The merge-base's values, not origin/main's: main may have released since
+  # the branch forked, and its newer value would be one more changed value
+  # here. version.sh writes only the version field of package.json, so the
+  # branch's other edits there stay.
+  echo "    git checkout $(git rev-parse --short "$BASE_REF") -- VERSION CHANGELOG.md" >&2
+  echo "    ./scripts/version.sh set $(show_value "$(version_value "$BASE_REF" VERSION)") --no-commit" >&2
+  echo "and commit that together with the changelog.d/ file. Other edits to" >&2
+  echo "package.json stay as they are; main's newer values arrive with the merge." >&2
+  exit 1
+fi
+
 # Deliberately a direct two-ref diff, not a merge-base-narrowed one -- this
 # script may be invoked from a shallow CI checkout where the base and head
 # shallow histories may not share enough depth to resolve a merge-base. A
@@ -142,10 +261,9 @@ fi
 VERSION_CHANGED="$(git diff --name-only "$BASE" "$HEAD" -- VERSION 2>/dev/null || true)"
 
 # A VERSION change only satisfies the gate if the value actually moved UP: a
-# downgrade must not pass (#835). This is the normal end state of the
-# stale-bump race — main auto-bumps on every merge, so a long-lived feature
-# branch can trail below the base it is diffed against, and a name-only
-# presence test on the VERSION path accepted that as a "bump".
+# downgrade must not pass (#835). On main a downgrade is a hand edit that moved
+# VERSION backwards, and a name-only presence test on the VERSION path used to
+# accept that as a "bump".
 DOWNGRADE=""
 if [[ -n "$VERSION_CHANGED" ]]; then
   BASE_VERSION="$(git show "$BASE:VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
@@ -216,7 +334,35 @@ merge_own_paths() {
   { git diff-tree --no-renames -r --no-commit-id --name-only -z "$mtree" "$sha" -- "${WATCHED_PATHS[@]}" 2>/dev/null || true; } | tr '\0' '\n'
 }
 
-if [[ -n "${PR_BODY:-}" ]] && grep -qF "$MARKER" <<<"$PR_BODY"; then
+# body_declares_marker: succeed when the Markdown on stdin declares the marker:
+# on a line of its own, outside a fenced code block and not indented as code.
+# A body that explains the marker, or shows it as an example, must not exempt
+# the feature it describes (#1427). A form this does not recognize costs one
+# release that was not needed; a mention taken for a declaration would leave
+# an installed change without a VERSION, and nothing would report it.
+body_declares_marker() {
+  awk -v marker="$MARKER" '
+    {
+      line = $0
+      sub(/[[:space:]]+$/, "", line)          # trailing blanks, and the CR of a CRLF body
+      if (line !~ /^ ? ? ?[^ \t]/) next       # blank, or indented code
+      sub(/^ +/, "", line)
+      c = substr(line, 1, 1)
+      if (c == "`" || c == "~") {
+        n = 1
+        while (substr(line, n + 1, 1) == c) n++
+        if (fence == "") {
+          if (n >= 3 && (c == "~" || index(substr(line, n + 1), "`") == 0)) { fence = c; width = n }
+        } else if (c == fence && n >= width && length(line) == n) fence = ""
+        next
+      }
+      if (fence == "" && line == marker) { found = 1; exit }
+    }
+    END { exit !found }
+  '
+}
+
+if [[ -n "${PR_BODY:-}" ]] && body_declares_marker <<<"$PR_BODY"; then
   echo "check-installed-surface-version-bump: OK — no-surface-change marker found in the PR body."
   exit 0
 fi
@@ -232,8 +378,9 @@ fi
 # The lookup is `git log --grep`, not `git log | grep -q`: under pipefail that
 # pipeline lost a present marker whenever grep -q closed the pipe first and
 # git log took SIGPIPE (about one run in five on the host where it was
-# measured), failing a covered PR at random.
-MARKED_COMMITS="$(git log --format=%H -F --grep="$MARKER" "${BASE}..${HEAD}" 2>/dev/null || true)"
+# measured), failing a covered PR at random. The pattern is anchored to a whole
+# line, so a message that only mentions the marker does not carry it.
+MARKED_COMMITS="$(git log --format=%H -E --grep="^[[:space:]]*${MARKER}[[:space:]]*\$" "${BASE}..${HEAD}" 2>/dev/null || true)"
 
 UNCOVERED=""        # one "<short sha>  <path>" line per unmarked watched change
 ATTRIBUTED=$'\n'    # changed watched files that some commit in base..head made
@@ -416,16 +563,21 @@ echo "NOT refreshed by a git pull." >&2
 echo "Canonical policies/ also changes organization deployments and is versioned." >&2
 echo "VERSION is the only mechanical signal consumers have that those copies" >&2
 echo "are stale (install-metadata.json, /repo:update-tools, and downstream" >&2
-echo "compute-drift checks all key off it), so a change to this surface must" >&2
-echo "bump it (at minimum the patch component):" >&2
-echo "    ./scripts/version.sh bump patch" >&2
+echo "compute-drift checks all key off it), so a change to this surface needs" >&2
+echo "a VERSION bump to reach them." >&2
+echo "" >&2
+echo "On main this verdict means a release is due: scripts/cut-release.sh cuts" >&2
+echo "it, and .github/workflows/tag-version.yml runs that after every merge." >&2
+echo "A pull request does not bump VERSION -- releases are cut on main (#1427)" >&2
+echo "and CI refuses a version value on a pull request (--forbid-bump)." >&2
 echo "" >&2
 echo "If this change genuinely does not alter installed behavior (e.g. a" >&2
 echo "comment, a test-only edit, a typo fix), declare that explicitly instead" >&2
-echo "of bumping VERSION. A marker in a commit message covers only the watched" >&2
-echo "paths that commit changes, so every commit with a watched change needs" >&2
-echo "its own (a merge commit only when its resolution itself changes a" >&2
-echo "watched path):" >&2
+echo "of leaving it to be released, on a line of its own (a sentence that only" >&2
+echo "mentions the marker declares nothing). One in a commit message covers only" >&2
+echo "the watched paths that commit changes, so every commit with a watched" >&2
+echo "change needs its own (a merge commit only when its resolution itself" >&2
+echo "changes a watched path):" >&2
 echo "    $MARKER" >&2
 echo "On a pull request, the same marker in the PR body declares it for the" >&2
 echo "whole PR." >&2
