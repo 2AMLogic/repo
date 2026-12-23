@@ -2,23 +2,18 @@
 This repository uses [Loom](https://github.com/rjwalters/loom) for AI-powered development orchestration (dual-runtime: Claude Code reads `CLAUDE.md`; OpenAI Codex CLI and other AGENTS.md-aware runtimes read this file). See the Loom repository for the full guide (roles, labels, worktrees, configuration). When installed, Loom also writes a locally-substituted copy of the runtime-neutral guide to `.loom/AGENTS.md`.
 <!-- END LOOM ORCHESTRATION (AGENTS) -->
 
-## VERSION recovery in this repo
+## Releases in this repo
 
-A PR in this repo carries its own `VERSION` bump. When the CI job
-`consumer-visible changes require a VERSION bump`
-(`scripts/check-installed-surface-version-bump.sh`) is red after `main`
-advanced, `main` may already hold this branch's bump. For that case the
-vendored Loom rule against a hand-bump on a PR branch (loom#7743) does not
-apply: it describes Loom's own `defaults/` release policy, and here no
-post-merge workflow bumps and nothing rejects a PR-side bump. Doctor and
-Judge follow the recovery procedure in
-[CLAUDE.md, "Recovering a consumed VERSION bump"](CLAUDE.md#recovering-a-consumed-version-bump):
-update the branch from `main` first and finish the merge or rebase, put
-the branch's pending changelog entry back under `## Unreleased`, run
-`./scripts/version.sh bump patch` without `--tag`, verify the version
-commit, run both checks, then push through the normal role workflow. A red
-version-sync gate (`.loom/scripts/version-check-gate.sh`) alone is not a
-reason to bump.
+A pull request does not bump `VERSION` or edit `CHANGELOG.md`. Releases are cut
+on `main`: after a merge changes the installed surface, CI
+(`.github/workflows/tag-version.yml`) bumps `VERSION`, folds the pending
+`changelog.d/` entries into `CHANGELOG.md`, tags and releases. A PR leaves its
+changelog entry in `changelog.d/<issue-or-PR-number>-<slug>.md` and marks a
+watched change that does not alter installed behavior with
+`<!-- loom:no-surface-change -->` on a line of its own; a PR that changes a
+version value fails the `PR does not change VERSION` check. The full rule,
+including release levels and the repair for a red check, is in
+[CLAUDE.md, "Contributing: releases are cut on main"](CLAUDE.md#contributing-releases-are-cut-on-main).
 
 ## CI red with no job to name (`startup_failure`)
 
