@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Checkout-write confinement tracks a subshell written directly after a shell keyword (#1539).** Bash reads `then(cd <checkout> && echo x > file)` and `then (cd <checkout> && echo x > file)` the same way, but the guard recognized the subshell only when a blank came before the parenthesis, so the first spelling was allowed to write into the main checkout. The same applied after `if`, `elif`, `else`, `do`, `while`, `until`, `time`, `coproc` and `!`. These spellings now get the verdict of the spaced form, including its existing denial of a relative write after a leading `cd` to a scratch directory (#957).
+
 ## 0.29.61 (2026-12-22)
 
 - **Linked installs ship the shared reference guides for Claude and Codex (#1429).** `install.sh --host` now stages every `skills/repo/references/*.md` guide, which only copy installs shipped before. Commands such as `/repo:release` read those guides at run time, so in a linked repository they pointed at files that did not exist. Advancing the host channel repairs repositories that are already linked.

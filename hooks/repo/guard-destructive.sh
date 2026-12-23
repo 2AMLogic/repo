@@ -14044,9 +14044,11 @@ extract_write_targets() {
                 fn[d] = name
                 head[d] = def_start
                 # Array assignments and arithmetic parentheses are not shell
-                # scopes. Balance them without marking their delimiters.
+                # scopes. Balance them without marking their delimiters. The
+                # last reserved word needs no blank before "(": `then(` opens
+                # the same subshell as `then (` (repo#1539).
                 if (name == "" && c == "(" &&
-                    (prefix !~ /^((!|if|then|elif|else|while|until|do|time|coproc)[ \t]+)*$/ ||
+                    (prefix !~ /^((!|if|then|elif|else|while|until|do|time|coproc)[ \t]+)*(!|if|then|elif|else|while|until|do|time|coproc)?$/ ||
                      substr(s, at + 1, 1) == "(" || closer[d - 1] == "opaque")) closer[d] = "opaque"
                 first = at + 1
             } else if (d > 0 && ((c == ")" && (closer[d] == ")" || closer[d] == "opaque")) ||
