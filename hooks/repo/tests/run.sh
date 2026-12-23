@@ -695,6 +695,11 @@ add_suite "test-release-push-atomic.sh" \
     "bash" 3 "release.md Phase 6 atomic branch+tag push" \
     "-- release.md atomic branch+tag push (delegated suite) --"
 
+add_suite "test-release-selfcommit-arms.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-selfcommit-arms.sh" \
+    "bash" 4 "release.md Phase 5 self-committing tool arms" \
+    "-- release.md self-committing tool arms (delegated suite) --"
+
 add_suite "test-work-log-docs-pr-self-loop.sh" \
     "$REPO_TOP/commands/repo/tests/test-work-log-docs-pr-self-loop.sh" \
     "bash" 2 "WORK_LOG.md docs-PR self-loop contract" \
