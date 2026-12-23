@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Test suite for scripts/check-installed-surface-version-bump.sh — the CI gate
-# that fails a PR touching this repo's installed surface (commands/, skills/,
-# hooks/, lib/, install.sh, uninstall.sh, scripts/repo/) without either
-# bumping VERSION or declaring the `<!-- loom:no-surface-change -->` marker
-# (#387, #416).
+# Test suite for scripts/check-installed-surface-version-bump.sh — the gate
+# with two verdicts about this repo's installed surface (commands/, skills/,
+# hooks/, lib/, install.sh, uninstall.sh, scripts/repo/) and VERSION (#387,
+# #416). Its default mode reports a watched change that is waiting for a
+# release and not covered by the `<!-- loom:no-surface-change -->` marker —
+# what scripts/cut-release.sh asks on main; `--forbid-bump` fails a pull
+# request that changes a version value (#1427).
 #
 # Structured like .loom/scripts/tests/test-check-defaults-version-bump.sh
 # (the vendored upstream sibling this wrapper mirrors the contract of): a
@@ -147,7 +149,8 @@ RC=0
 ( cd "$REPO" && "$SCRIPT" --base base >/dev/null 2>&1 ) || RC=$?
 assert_eq "unbumped watched change exits 1" "1" "$RC"
 assert_contains "failure output lists the changed file" "$ERR_OUT" "commands/repo/foo.md"
-assert_contains "failure output suggests the version bump remediation" "$ERR_OUT" "version.sh bump patch"
+assert_contains "failure output names the release that main cuts for this change" "$ERR_OUT" "cut-release.sh"
+assert_not_contains "failure output no longer tells a pull request to bump" "$ERR_OUT" "version.sh bump patch"
 assert_contains "failure output mentions the no-surface-change marker escape hatch" "$ERR_OUT" "loom:no-surface-change"
 
 # ---------------------------------------------------------------------------
@@ -345,7 +348,7 @@ assert_eq "marked test commit then unmarked installed change exits 1" "1" "$RC"
 assert_contains "failure names the unmarked installed change" "$OUT" "hooks/repo/guard.sh"
 assert_contains "failure names the commit that made it" "$OUT" "$(short_sha HEAD)"
 assert_not_contains "failure does not report the covered test edit" "$OUT" "commands/repo/tests/inner.sh"
-assert_contains "failure suggests the version bump remediation" "$OUT" "version.sh bump patch"
+assert_contains "failure names the release that main cuts for this change" "$OUT" "cut-release.sh"
 
 # The #995 order: the marker sits in a later commit than the installed change.
 make_fixture
@@ -439,7 +442,7 @@ assert_eq "the merge is a two-parent commit" "3" "$(git -C "$REPO" rev-list --pa
 run_gate main topic ''
 assert_eq "consumed bump with a mixed history exits 1" "1" "$RC"
 assert_contains "collision failure names the uncovered installed change" "$OUT" "hooks/repo/guard.sh"
-assert_contains "collision failure suggests the version bump remediation" "$OUT" "version.sh bump patch"
+assert_contains "collision failure names the release that main cuts for this change" "$OUT" "cut-release.sh"
 assert_not_contains "collision failure does not report the covered test edit" "$OUT" "commands/repo/tests/inner.sh"
 assert_not_contains "collision failure does not blame the unwatched conflict resolution" "$OUT" "CHANGELOG.md"
 set_version 1.0.2 "chore: bump version to 1.0.2"
@@ -770,6 +773,109 @@ git -C "$REPO" checkout -q topic
 commit_line "lib/note.txt" "more" "feat: more" marked
 run_gate main topic ''
 assert_eq "an incorporated base change plus a marked edit exits 0" "0" "$RC"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 37: --forbid-bump refuses a pull request that changes VERSION (#1427) --"
+# ---------------------------------------------------------------------------
+# Releases are cut on main, so a version value on a pull request is either a
+# duplicate of the cut to come or a stale one. This mode compares the
+# extracted version VALUES of merge-base(base, head) and head, nothing else.
+run_forbid() {
+    local base="$1" head="$2"
+    RC=0
+    OUT="$(cd "$REPO" && "$SCRIPT" --forbid-bump --base "$base" --head "$head" 2>&1)" || RC=$?
+}
+
+# add_package_json <version>: commit a package.json carrying <version> and move
+# the base tag onto it, so a topic branch can change the value under test.
+add_package_json() {
+    printf '{\n  "name": "fixture",\n  "version": "%s",\n  "description": "d"\n}\n' "$1" > "$REPO/package.json"
+    git -C "$REPO" add package.json
+    git -C "$REPO" commit -q -m "add package.json"
+    git -C "$REPO" tag -f base >/dev/null
+}
+
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/foo.md" "changed" "feat: change installed behavior"
+set_version 1.0.1 "chore: bump version to 1.0.1"
+run_forbid base topic
+assert_eq "a PR that bumps VERSION exits 1" "1" "$RC"
+assert_contains "refusal names VERSION" "$OUT" "VERSION"
+assert_contains "refusal names both values" "$OUT" "1.0.0 -> 1.0.1"
+assert_contains "refusal says where releases are cut" "$OUT" "cut on main"
+assert_contains "refusal names the branch range it compared" "$OUT" "merge-base"
+
+make_fixture
+add_package_json 1.0.0
+git -C "$REPO" checkout -q -b topic
+commit_line "lib/foo.sh" "changed" "feat: change installed behavior"
+printf '{\n  "name": "fixture",\n  "version": "1.0.1",\n  "description": "d"\n}\n' > "$REPO/package.json"
+git -C "$REPO" commit -q -am "chore: bump package.json"
+run_forbid base topic
+assert_eq "a PR that bumps package.json's version exits 1" "1" "$RC"
+assert_contains "refusal names package.json" "$OUT" "package.json"
+
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/foo.md" "changed" "feat: change installed behavior"
+run_forbid base topic
+assert_eq "an installed-surface change with no version edit exits 0" "0" "$RC"
+assert_contains "pass says no version value changed" "$OUT" "no version value changed"
+
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "lib/foo.sh" "changed" "feat: change installed behavior"
+git -C "$REPO" checkout -q main
+set_version 1.0.1 "chore: bump version to 1.0.1"
+run_forbid main topic
+assert_eq "a PR whose base bumped after it branched still exits 0" "0" "$RC"
+
+make_fixture
+add_package_json 1.0.0
+git -C "$REPO" checkout -q -b topic
+sed -i.bak 's/"description": "d"/"description": "changed"/' "$REPO/package.json"
+rm -f "$REPO/package.json.bak"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "chore: edit package.json description"
+commit_line "lib/foo.sh" "changed" "feat: change installed behavior"
+run_forbid base topic
+assert_eq "a package.json edit that leaves the version alone exits 0" "0" "$RC"
+
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/foo.md" "changed" "feat: change installed behavior"
+printf '1.0.0 \n' > "$REPO/VERSION"
+git -C "$REPO" commit -q -am "chore: rewrite VERSION to the same value"
+run_forbid base topic
+assert_eq "a VERSION rewritten to the same value exits 0" "0" "$RC"
+
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/foo.md" "changed" "feat: change installed behavior"
+git -C "$REPO" rm -q VERSION
+git -C "$REPO" commit -q -m "chore: remove VERSION"
+run_forbid base topic
+assert_eq "a PR that removes VERSION exits 1" "1" "$RC"
+assert_contains "removal refusal names the lost value" "$OUT" "1.0.0 -> "
+
+make_fixture
+git -C "$REPO" checkout -q -b topic
+commit_line "commands/repo/foo.md" "changed" "feat: change installed behavior"
+set_version 0.9.9 "chore: downgrade"
+run_forbid base topic
+assert_eq "a PR that lowers VERSION exits 1" "1" "$RC"
+assert_contains "downgrade refusal names both values" "$OUT" "1.0.0 -> 0.9.9"
+
+make_fixture
+RC=0
+( cd "$REPO" && "$SCRIPT" --forbid-bump >/dev/null 2>&1 ) || RC=$?
+assert_eq "--forbid-bump without --base exits 2" "2" "$RC"
+HELP_OUT="$("$SCRIPT" --forbid-bump --help 2>&1)"
+RC=$?
+assert_eq "--forbid-bump --help exits 0" "0" "$RC"
+assert_contains "--help documents --forbid-bump" "$HELP_OUT" "--forbid-bump"
 
 # ---------------------------------------------------------------------------
 echo ""
