@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.62 (2026-12-23)
+
 - **The Codex resync keeps a stale skill directory that holds local files (#1458).** `resync-installed.sh` drops a marker-managed `.agents/skills/repo-<verb>/` whose verb is no longer in the install's command set: a `--skills=` install that a reinstall narrowed, or a verb retired upstream. The stale-verb loop checked the ownership marker on `SKILL.md` and then removed the whole directory, so a note the consumer had put beside the generated skill went with it, although the installer never created that note and C7 says resync leaves alone anything with no source counterpart. The loop now removes the directory only when it holds nothing but the generated `SKILL.md`. One that also holds consumer files or subdirectories, hidden entries included, is left whole and reported as `kept` in both `--dry-run` and apply, with the reason on its line, so the operator can inspect it. The marker stays, so a later resync cleans the directory up once the local files are gone; a kept directory counts as no change, so it does not turn `--dry-run` into a permanent drift exit, and a second run reports no pending removals. 25 new assertions in `test-resync-installed.sh` drive three stale skills through preview, apply and a second run — one bare, one with a dotfile and a nested note, one with a hidden file only — and pin the loop's new gate; 14 fail against the unmodified script.
 
 ## 0.29.61 (2026-12-22)
