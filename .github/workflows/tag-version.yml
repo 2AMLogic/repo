@@ -20,8 +20,9 @@ name: Cut release
 # the release are made in the same job as the bump.
 #
 # Idempotent: a run that finds nothing unreleased pushes nothing, and a run
-# whose newest VERSION is already tagged skips the tag and the release; both
-# exit 0.
+# whose newest VERSION is already tagged and released makes neither; both exit
+# 0. A run that tagged and then failed before publishing is completed by its
+# re-run.
 
 on:
   push:
@@ -108,11 +109,17 @@ jobs:
           fi
           tag="v$new"
           if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
-            echo "$tag already exists; nothing to do."
+            echo "$tag already exists."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" "$target" -m "Release $tag"
+            git push origin "refs/tags/$tag"
+          fi
+          # A run that tagged and then failed before publishing is completed
+          # here on its re-run rather than left as a tag without a release.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; nothing to do."
             exit 0
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$tag" "$target" -m "Release $tag"
-          git push origin "refs/tags/$tag"
           gh release create "$tag" --verify-tag --title "$tag" --generate-notes
