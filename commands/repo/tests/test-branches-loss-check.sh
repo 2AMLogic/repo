@@ -90,6 +90,11 @@ fi
 SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
+# Exercise the published lookup at the step that references it.
+source "$SCRIPT_DIR/lib/followups-surface.sh"
+build_doc_surface "$BRANCHES_MD" "$REPO_ROOT/skills/repo/references" "$SCRATCH/branches.md" || exit 1
+BRANCHES_MD="$SCRATCH/branches.md"
+
 # ---------------------------------------------------------------------------
 # The only verdict that can destroy work is SAFE. UNSAFE and KEEP are both
 # "do not delete", so most assertions care about that boundary, not which of

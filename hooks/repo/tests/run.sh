@@ -495,6 +495,11 @@ add_suite "test-install-sidecar-untracking.sh" \
     "bash" 16 "sidecar untracking" \
     "-- install.sh tracked-sidecar untracking (delegated suite) --"
 
+add_suite "test-uninstall-gitignore-rules.sh" \
+    "$TESTS_DIR/test-uninstall-gitignore-rules.sh" \
+    "bash" 58 "uninstall .gitignore rules" \
+    "-- uninstall.sh .gitignore rules (delegated suite) --"
+
 add_suite "test-install-guard-coexistence.sh" \
     "$TESTS_DIR/test-install-guard-coexistence.sh" \
     "bash" 32 "guard-hook coexistence" \
@@ -684,6 +689,11 @@ add_suite "test-release-push-atomic.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-push-atomic.sh" \
     "bash" 3 "release.md Phase 6 atomic branch+tag push" \
     "-- release.md atomic branch+tag push (delegated suite) --"
+
+add_suite "test-release-selfcommit-arms.sh" \
+    "$REPO_TOP/commands/repo/tests/test-release-selfcommit-arms.sh" \
+    "bash" 4 "release.md Phase 5 self-committing tool arms" \
+    "-- release.md self-committing tool arms (delegated suite) --"
 
 add_suite "test-work-log-docs-pr-self-loop.sh" \
     "$REPO_TOP/commands/repo/tests/test-work-log-docs-pr-self-loop.sh" \

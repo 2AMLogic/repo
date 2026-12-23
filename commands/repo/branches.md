@@ -23,9 +23,8 @@ findings and waits for confirmation before deleting anything.
 
 ### 1. Inventory
 
-Run the name inventory in Bash. It prints a shell-quoted assignment for the
-default branch and one for each local branch. If the default cannot be read,
-stop before classifying branches.
+Run the name inventory in Bash. It prints shell-quoted assignments for the
+default and each local branch. If the default cannot be read, stop.
 
 ```bash
 default_ref=$(git symbolic-ref refs/remotes/origin/HEAD) || exit 1
@@ -39,10 +38,9 @@ esac
 git for-each-ref --shell --format='branch=%(refname:lstrip=2)' refs/heads/
 ```
 
-Start **each fresh Bash call** that uses a name with the corresponding
-assignment lines copied verbatim from this output. For example,
-`branch='release/$VERSION'` preserves the literal dollar sign. Use
-`"$branch"` and `"$default"` in the commands below.
+Start **each fresh Bash call** that uses a name with its assignment lines copied
+verbatim from this output (`branch='release/$VERSION'` keeps the literal dollar
+sign), and use `"$branch"` and `"$default"` in the commands below.
 
 ```bash
 # Count local branches
@@ -58,10 +56,9 @@ git worktree list --porcelain | grep '^branch ' | sed 's|branch refs/heads/||'
 ### 2. Categorize branches
 
 For PR lookups, read the repository owner once with
-`gh api 'repos/{owner}/{repo}' --jq .owner.login` and supply that login as
-`owner` in each shell making a head-name query. If the owner cannot be read,
-treat the forge as unavailable. Passing the head filter as a raw GET field
-lets `gh` URL-encode the literal branch name.
+`gh api 'repos/{owner}/{repo}' --jq .owner.login` and set `owner` to it in each
+shell making a head-name query (unreadable: the forge is unavailable). The raw
+GET field lets `gh` URL-encode the literal branch name.
 
 For every local branch, classify it into one of these buckets:
 
@@ -187,9 +184,8 @@ fired:
 | `unique work: N commits found nowhere else` | no arm could establish containment | 5b exhausted → KEEP |
 | `unverifiable: <reason>` | a check errored or could not run | 5c → KEEP |
 
-The `no unique commits` and `landed` tags authorize pruning only at the
-candidate commit that earned the tag. The last two classify UNKNOWN and are
-never auto-removed, `--prune` or not.
+`no unique commits` and `landed` tags authorize pruning only at the commit that
+earned them. The last two are UNKNOWN, never auto-removed, `--prune` or not.
 
 ### 5. If `--prune` flag is set
 
@@ -197,20 +193,15 @@ never auto-removed, `--prune` or not.
 worktree is removed until it passes — irreversible removal of work that exists
 nowhere else is never acceptable, `--prune` or not.
 
-The check resolves its two branches once, up front, then runs in two stages,
-plus one fixed rule about which way it fails.
+The check resolves its two branches once, then runs in two stages, plus a fixed
+failure direction.
 
-**Resolve both refs before 5a.** From here to the end of 5b the candidate
-branch and the local default branch are named by the commit IDs their full
-`refs/heads/…` refs point to, never by a short name. Git resolves a short name
-against `refs/tags/<name>` **before** `refs/heads/<name>`, so once a tag shares
-the branch's name, `<branch>` *is the tag*: `git log <branch>`, `git merge-tree
-… <branch>`, `git diff … <branch>` and `git cherry … <branch>` all read the
-tag's commit, while `git branch -D <branch>` at the end of this step deletes the
-branch. A tag is routinely left at the commit a squash-merge landed from, and
-that commit's content is exactly what `<default>` already holds — so 5a and
-arms 1–3 would prove the *tag* carries nothing unique and clear a branch that
-has since gained a commit nothing else holds. Run this block once per candidate.
+**Resolve both refs before 5a.** Through the end of 5b, name the candidate and
+the local default branch by the commit IDs of their full `refs/heads/…` refs,
+never by a short name: Git resolves a short name against `refs/tags/<name>`
+**before** `refs/heads/<name>`. A tag sharing the branch's name, left where a
+squash-merge landed from, would pass 5a and arms 1–3 while `git branch -D`
+deleted the branch's newer commits. Run this block once per candidate.
 
 ```bash
 branch_sha=$(git show-ref --verify --hash "refs/heads/$branch") || {
@@ -224,25 +215,18 @@ default_sha=$(git show-ref --verify --hash "refs/heads/$default") || {
 printf '%s %s\n' "$branch_sha" "$default_sha"
 ```
 
-`$branch` is the branch's own name — the part after `refs/heads/` in its full
-ref, as step 1 lists the names — and `$default` the **local** default branch,
-the name step 1 read from `origin/HEAD` resolved under `refs/heads/`.
-On success, stdout contains two full commit IDs on one line. In each subsequent
-call, replace `<branch-sha>` with the first printed ID and
-`<default-sha>` with the second. Use the same pair for this candidate even when
-the calls run in separate shells. For every SAFE result from 5a or 5b, retain
-the branch name, its original `<branch-sha>`, and its tag together through the
-report and confirmation. The tag clears only that commit.
+`$branch` is the name after `refs/heads/`, as step 1 lists it; `$default` is the
+**local** default branch named by `origin/HEAD`. In every later call, even in a
+separate shell, replace `<branch-sha>` with the first printed ID and
+`<default-sha>` with the second. For every SAFE result, keep the branch name,
+its `<branch-sha>` and its tag together through the report and confirmation.
+The tag clears only that commit.
 
-If either lookup fails, the block exits non-zero without printing IDs. Stop
-checking this candidate. That is **5c** — tag the branch
+If either lookup fails, stop checking this candidate. That is **5c**: tag it
 `unverifiable: cannot resolve refs/heads/<name>` and KEEP it; 5a and every arm
-stay unrun. An identically named tag is not a stand-in: `--verify` accepts
-exactly that one ref — a tag, a remote-tracking ref or a longer path never
-satisfies it — and `--hash` prints a full object ID, which every command below
-takes as a commit with no name lookup left to go wrong. The short name survives
-only where a string is wanted and no ref is resolved: the PR head-name filter
-in arm 4, the report, and the deletion command.
+stay unrun. An identically named tag is not a stand-in. The
+short name survives only where no ref is resolved: arm 4's PR head-name filter,
+the report and the deletion command.
 
 #### 5a. Ancestry — does the branch carry commits that exist nowhere else?
 
@@ -258,21 +242,16 @@ git log --oneline "<branch-sha>" --not "<default-sha>" --remotes
 - **Exit 0, non-empty output** → go to 5b.
 - **Non-zero exit** → go to 5c and KEEP the branch.
 
-`"<branch-sha>"` and `"<default-sha>"` are the IDs resolved above, handed to Git
-as commits: nothing in this command looks a name up, so a same-named tag
-cannot redirect it. `--not` is a **toggle**, not a per-argument negation: it
-flips the sense of every ref that follows it, up to the next `--not`. Both
-exclusions must therefore sit after a **single** `--not`. Writing it as
-`"<branch-sha>" --not --remotes --not "<default-sha>"` flips the sense back to
-positive and folds all of `<default>`'s own commits into the output, so the
-exclusion silently stops working — the check then reports commits the branch
-never had, and returns empty only when unrelated refs happen to cover the tip.
-**Never add a second `--not`.**
+`--not` is a **toggle**, not a per-argument negation: it flips the sense of every
+ref that follows it, up to the next `--not`. Both exclusions must therefore sit
+after a **single** `--not`. Writing it as
+`"<branch-sha>" --not --remotes --not "<default-sha>"` folds all of
+`<default>`'s own commits into the output, so the exclusion silently stops
+working. **Never add a second `--not`.**
 
-If only the origin default should be excluded alongside the local default,
-resolve its exact remote-tracking ref in the same call. A local branch or tag
-named `origin/<default>` can otherwise conceal unique commits. A failed lookup
-is 5c.
+If only the origin default should be excluded alongside the local one, resolve
+its exact remote-tracking ref in the same call (a local branch or tag named
+`origin/<default>` can conceal unique commits). A failed lookup is 5c.
 
 ```bash
 remote_sha=$(git show-ref --verify --hash "refs/remotes/origin/$default") || exit 1
@@ -346,12 +325,10 @@ gh api "repos/{owner}/{repo}/pulls" -X GET -f state=all -f "head=${owner:?}:${br
   --jq '[.[] | select(.merged_at != null and .head.sha == "<branch-sha>")] | "\(length) \(.[0].number // "") \((.[0].merged_at // "")[0:10])"'
 ```
 
-`gh` substitutes `{owner}` and `{repo}` from the current repository; `$branch`
-is the branch name, a string the forge matches PR head refs against — no ref
-is resolved here, so this is one of the places the short name is kept.
-`<branch-sha>` is the full candidate ID printed before 5a. Substitute it
+`gh` substitutes `{owner}` and `{repo}` from the current repository; the forge
+matches `$branch` against PR head refs as a string. Substitute `<branch-sha>`
 directly inside the jq string. A leading count `>= 1` means the work landed
-through that PR. The same line supplies the number and date for its report tag.
+through that PR, and the line supplies the number and date for its report tag.
 Empty output or a non-zero exit is 5c.
 
 **A merged PR proves only the head it recorded.** `.head.sha` is the commit the
@@ -380,113 +357,9 @@ closed-but-unmerged PR on the same head.
 **Arm 4b — commit containment via forge** → `landed (squash), merged PR #N via <head-ref> (<date>)`
 
 Only run when arm 4 finds nothing: no merged PR was opened from the branch's
-name, or none recorded at the branch's tip. Arm 4 keys on the **branch's own
-name** as the PR head, which misses a review/scratch branch that tracks
-*someone else's* PR head — the motivating case is a local `pr-<N>-review`-style
-branch checked out to review PR #N, where PR #N was itself opened from a
-differently-named branch (e.g. `fix/...`). Once that PR squash-merges, the
-review branch matches none of arms 1–4: `<default>` has moved on so the trees
-differ, `git cherry` reports `+` (a squash never patch-id matches), and no PR
-was ever opened from the review branch's own head name — yet the work is fully
-landed.
+name, or none recorded at the branch's tip.
 
-`GET repos/{owner}/{repo}/commits/{commit_sha}/pulls` answers this directly: it
-lists every PR containing a given commit, **regardless of what head it was
-opened from**. The call is asked about `<branch-sha>`, the tip resolved at the
-start of this step, so a tag sharing the branch's name is never what it sees.
-
-```bash
-(
-  tip="<branch-sha>"
-  diagnostic=$(mktemp) || exit 1
-  trap 'rm -f "$diagnostic"' EXIT
-  if answer=$(gh api "repos/{owner}/{repo}/commits/${tip}/pulls" \
-    --jq '
-      def valid_timestamp:
-        if type != "string" then false
-        else . as $ts | (try (fromdateiso8601 | todateiso8601) catch null) == $ts
-        end;
-      def valid_pr:
-        if type != "object" then false
-        elif (has("merged_at") | not) then false
-        elif .merged_at == null then true
-        else
-          (.merged_at | valid_timestamp) and
-          (.number | type == "number" and . > 0 and floor == .) and
-          (.head | type == "object" and
-            (.ref | type == "string" and length > 0 and
-              (test("[[:space:][:cntrl:]]") | not)))
-        end;
-      if type != "array" then error("Expected a commit-pulls array")
-      elif all(.[]; valid_pr) then
-        map(select(.merged_at != null)) |
-        "\(length) \(.[0].number // "") \(.[0].head.ref // "") \((.[0].merged_at // "")[0:10])"
-      else error("Invalid PR in commit-pulls response")
-      end' \
-    2>"$diagnostic"); then
-    cat "$diagnostic" >&2
-  elif grep -qF "No commit found for SHA: ${tip} (HTTP 422)" "$diagnostic"; then
-    answer="0   "    # never pushed: the forge has no such commit, zero matches
-  else
-    if [ -n "$answer" ]; then
-      printf '%s\n' "$answer" >&2
-    fi
-    cat "$diagnostic" >&2
-    exit 1
-  fi
-  positive_result='^[1-9][0-9]* [1-9][0-9]* [^[:space:]]+ [0-9]{4}-[0-9]{2}-[0-9]{2}$'
-  if [[ "$answer" != "0   " && ! "$answer" =~ $positive_result ]]; then
-    printf '%s\n' 'Unparseable commit-pulls lookup result' >&2
-    exit 1
-  fi
-  printf '%s\n' "$answer"
-)
-```
-
-The jq program validates the raw array before filtering or formatting it.
-Each entry must be an object with an explicit `merged_at` field. A null merge
-time is an unmerged PR. For every merged PR, require a UTC timestamp in
-`YYYY-MM-DDTHH:MM:SSZ` form that round-trips through the date parser, a positive
-integer PR number, and a nonempty string head ref without whitespace or control
-characters. A missing field or invalid value anywhere in the array fails the
-lookup. Only then filter the merged PRs and shorten the date for the report.
-
-The block also validates the entire count line before reading its fields:
-accept the zero-match line or a complete positive result with the count, PR
-number, head ref and date. Shell word splitting can shift fields when metadata
-is missing. Incomplete or malformed output goes to 5c.
-
-A validated positive result means the branch's tip commit is contained in a
-merged PR and can be safely deleted. The report names the PR number, the head
-branch it was actually opened from (`.head.ref`), and the merge date. The
-`via <head-ref>` field identifies containment through the commit lookup:
-`landed (squash), merged PR #N via <head-ref> (<date>)`.
-
-A branch arm 4 turned away for its head is settled here too. A tip *behind* the
-head its PR merged at is one of that PR's commits, so it clears, and
-`<head-ref>` is then the branch's own name. A tip carrying a commit added
-*after* the merge clears only if the forge finds that commit in a merged PR.
-
-**A tip the forge has never received is a count of 0, not a failed lookup.**
-When the commit was never pushed the forge has no such object, and the call
-exits non-zero with `gh: No commit found for SHA: <tip> (HTTP 422)`. That is a
-definite answer — no merged PR contains this commit — so the block turns it
-into the same zero line a commit in no merged PR produces. It is recognised by
-**both** halves of that line, the `422` status and the diagnostic naming the
-very `$tip` the call asked about, so nothing else slips in under it. The branch
-is kept, and ends at the `unique work: N commits found nowhere else` below
-like any other branch no arm could place: the work exists nowhere else, and
-here the forge has said so. `unverifiable` is for a lookup that could not
-answer; this one did.
-
-On a successful lookup stdout carries only the count line, even if `gh` writes
-diagnostics such as a `GH_DEBUG=api` trace to stderr. Those diagnostics stay on
-stderr. The missing-commit match inspects the captured diagnostic only after a
-non-zero exit.
-
-Every other non-zero exit is still a failure, and the block prints no line and
-leaves the reason on stderr: a 422 that names some other SHA or says something
-else, a 404, rate limiting, no network, `gh` missing or unauthenticated.
+**Read before running this lookup:** `.claude/skills/repo/references/branches-commit-lookup.md` (or `.agents/skills/repo/references/branches-commit-lookup.md`). Run the documented block against `<branch-sha>`, the tip resolved at the start of this step. Only a validated positive result proves containment.
 
 Same failure direction as every other arm: a non-zero exit or unparseable
 output is 5c (`unverifiable: ...`), never SAFE. A tip that did not resolve is
@@ -543,10 +416,10 @@ If the operator wants to retry past a submodule problem, `git status
 explicit, operator-chosen retry — named as a fallback that hides submodule
 state. Never apply it implicitly.
 
-Then delete the branches that passed the loss check. For each SAFE record,
-copy its step 1 branch assignment, then substitute its original
-`<branch-sha>` and the `<delete-flag>` for its tag (`-d` for `no unique commits`,
-`-D` for a `landed` tag). Run the entire block in one call after confirmation.
+Then delete the branches that passed the loss check. After confirmation, run
+this block in one call per SAFE record, with its step 1 branch assignment, its
+original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
+`no unique commits`, `-D` for a `landed` tag).
 
 ```bash
 if ! current_tip=$(git show-ref --verify --hash "refs/heads/$branch") ||
@@ -557,9 +430,9 @@ fi
 git branch <delete-flag> -- "$branch"
 ```
 
-A changed or missing ref invalidates the verdict. Report KEEP. Any later
-attempt starts at the resolver and runs the loss check again. The final read
-and `git branch` are separate Git operations. If another writer is active on
+A changed or missing ref invalidates the verdict: report KEEP, and rerun the
+loss check from the resolver before any later attempt. The final read and
+`git branch` are separate Git operations. If another writer is active on
 the ref during deletion, KEEP it until that writer is finished.
 
 > **`git branch -d` is not the classifier — and `-D` is not the fix.**
