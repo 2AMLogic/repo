@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T18:20:44Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T01:36:44Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -16,7 +16,6 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#1396**: fix(guard): handle whitespace in recursive storage commands *(held: champion merge-risk hold)*
 - **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary *(held: champion merge-risk hold)*
 - **#1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview *(held: champion merge-risk hold)*
-- **#1439**: fix: ship reference guides on both linked install paths *(held: champion merge-risk hold)*
 - **#1446**: fix(install): replace a symlinked destination instead of writing through it *(held: champion merge-risk hold)*
 - **#1472**: chore: resync installed Loom surfaces to v0.20.161 *(held: champion merge-risk hold)*
 - **#1474**: fix(resync): report and repair a copied hook that lost its execute bit *(held: champion merge-risk hold)*
@@ -69,15 +68,12 @@ Issues currently being built (`loom:building`).
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference
 - **#1393**: Guard handling of whitespace in recursive storage commands
 - **#1415**: guard: document and test static command spelling limitations in the primary-checkout resolver
-- **#1429**: Ship the shared reference guides in linked installs
-- **#1432**: Remove the pnpm and Node setup from the Linux CI job: pnpm is never called and the hand-pinned Node is two security releases behind
 - **#1436**: Keep a copy install from writing through dev-mode symlinks into the source clone
 - **#1458**: Preserve local files beside a stale Codex skill during resync
 - **#1460**: Detect and repair missing execute permissions during copy-mode resync
 - **#1464**: Refresh the tracked Loom surfaces to the current Loom release
 - **#1465**: Name the sudo drop-in so sudo reads it, and fail the install when it does not
 - **#1470**: Use the branch ref when local prune checks encounter a same-named tag
-- **#1471**: Remove the 19 uncalled helpers from the guard test harness: the scope suites they were ported for were closed as superseded
 - **#1507**: rm-scope guard does not see an rm inside a case body or behind a compound keyword
 - **#1512**: Copy installer preview says CLAUDE.md is skipped when commands are tracked and skills are ignored
 - **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink
@@ -87,8 +83,6 @@ Issues currently being built (`loom:building`).
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
-- **#1525**: ci: run the Linux test suite directly
-- **#1526**: test: trim the guard test harness to the helpers its one suite calls
 
 ## Approved (Awaiting Merge)
 
@@ -102,7 +96,6 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#1396**: fix(guard): handle whitespace in recursive storage commands — closes #1393 *(held: champion merge-risk hold)*
 - **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary — closes #1297 *(held: champion merge-risk hold)*
 - **#1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview — closes #1305 *(held: champion merge-risk hold)*
-- **#1439**: fix: ship reference guides on both linked install paths — closes #1429 *(held: champion merge-risk hold)*
 - **#1446**: fix(install): replace a symlinked destination instead of writing through it — closes #1436 *(held: champion merge-risk hold)*
 - **#1472**: chore: resync installed Loom surfaces to v0.20.161 — closes #1464 *(held: champion merge-risk hold)*
 - **#1474**: fix(resync): report and repair a copied hook that lost its execute bit — closes #1460 *(held: champion merge-risk hold)*
@@ -187,14 +180,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 19 |
+| Operator merge-risk holds | 18 |
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 23 |
+| In Progress (`loom:building`) | 20 |
 | Held, no other bucket | 28 |
-| PRs awaiting review | 3 |
-| Approved PRs awaiting merge | 19 |
+| PRs awaiting review | 1 |
+| Approved PRs awaiting merge | 18 |
 | Curated | 56 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 0 |
