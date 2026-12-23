@@ -1,11 +1,10 @@
 name: CI
 
-# Runs the repository's full test suite (`pnpm test` -> hooks/repo/tests/run.sh,
-# the ~532-case guard/handoff/loss-check suite) on every pull request, on every
-# push to the default branch, and on every merge-group commit when a GitHub
-# merge queue evaluates a batch (#841). Before this workflow the suite only ran
-# when a human remembered to run it locally, so `gh pr checks` reported "no
-# checks reported" and PRs merged unverified (issue #48).
+# Runs the full guard/handoff/loss-check suite (hooks/repo/tests/run.sh)
+# on every pull request, push to the default branch, and merge-group commit
+# (#841). Before this workflow the suite only ran when a human remembered to
+# run it locally, so `gh pr checks` reported "no checks reported" and PRs
+# merged unverified (issue #48).
 #
 # The suite is exercised on every push AND every PR (not split): it takes ~60s,
 # well within a single job's budget, so there is no reason to split coverage and
@@ -106,21 +105,9 @@ jobs:
       - name: Report git version
         run: git --version
 
-      - name: Install pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 9
-
-      - name: Set up Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22.23.4"
-
-      # Runs ./hooks/repo/tests/run.sh via the package.json "test" script and
-      # fails the job on any nonzero exit (a failing assertion turns the check
-      # red — verified by fault injection, per #48's acceptance criteria).
+      # The version-script tests use Node from the runner image.
       - name: Run test suite
-        run: pnpm test
+        run: ./hooks/repo/tests/run.sh
 
   # macOS (bash 3.2, BSD userland) run of the FULL hooks/repo/tests/run.sh suite
   # (#805; supersedes the single-suite job from #771, a follow-up to #754 / #762).
@@ -133,8 +120,7 @@ jobs:
   # Bash decision: invoke run.sh with /bin/bash, the system bash 3.2 that a
   # stock Mac has, NOT Homebrew bash 5. It is the worst case: a script passing
   # on 3.2 passes on 5. Runner images may put Homebrew bash first on PATH, so
-  # the interpreter is named explicitly instead of relying on `env bash`. We
-  # call run.sh directly rather than `pnpm test` so no Node/pnpm is needed.
+  # the interpreter is named explicitly instead of relying on `env bash`.
   #
   # Visible, NON-required check, same policy as the `test` job (#73): do not add
   # this to required status checks. A `paths:` filter is workflow-wide (it would
