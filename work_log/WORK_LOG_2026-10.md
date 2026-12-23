@@ -2,6 +2,12 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-23
+- **PR #672**: fix(install): warn on legacy .agents mirror and ignore its sidecar
+- **Issue #670** (closed): Installing over a legacy .agents mirror layout gives a non-canonical tree and leaves .install-local.json un-ignored
+- **PR #714**: fix(security): pin patched Node workflow runtimes
+- **Issue #713** (closed): Pin workflow Node runtime to October security releases
+
 ### 2026-10-22
 - **Issue #681** (closed): Adopt one canonical remote-exec with provenance-by-construction (2run?) — retire hand-managed box clones
 - **Issue #680** (closed): remote-run: refuse dirty tracked tree + record/stamp the synced HEAD SHA (remote-exec provenance)
