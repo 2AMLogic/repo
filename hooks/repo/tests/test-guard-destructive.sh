@@ -10944,6 +10944,54 @@ assert_wc_reason "#1532 heredoc: structured write reason" "$WC_MAIN" "$_wc1532_e
     "this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write"
 assert_wc allow "#1532 heredoc: structured write from the worktree" "$WC_WT" "$_wc1532_env" "$_wc1532_mixed"
 
+
+# A shell stage whose command string or script file is literal does not parse
+# its input, so a Python comparison above it is not a redirection.
+_wc1532_python=$'if 3 > 0:\n    print("ok")\nDOC'
+for _wc1532_reader in "bash -c ':'" "sh -euo pipefail -c 'wc -l'" "sudo bash ./report.sh" "bash ./report.sh 2> /dev/null"; do
+    assert_wc allow "#1532 heredoc: Python comparison piped to $_wc1532_reader" "$WC_MAIN" "$_wc1532_env" \
+        "python3 - <<'DOC' | $_wc1532_reader"$'\n'"$_wc1532_python"
+done
+_wc1532_mixed="python3 - <<'DOC' | bash -c ':'"$'\n''Path("result.txt").write_text("sample")'$'\nDOC'
+assert_wc deny "#1532 heredoc: structured write above an inert shell" "$WC_MAIN" "$_wc1532_env" "$_wc1532_mixed"
+assert_wc_reason "#1532 heredoc: structured write above an inert shell, reason" "$WC_MAIN" "$_wc1532_env" "$_wc1532_mixed" \
+    "this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write"
+for _wc1532_reader in "bash -s" "bash -c 'cat | sh'" "bash -c 'eval \"\$(cat)\"'" "bash /dev/stdin" \
+    'bash 2> "/tmp/my log"' "xargs -I% sh -c %"; do
+    _wc1532_destinations "heredoc (python3 | $_wc1532_reader)" "$WC_MAIN" \
+        "cat <<'DOC' | python3 | $_wc1532_reader"$'\n'": > " $'\nDOC'
+done
+
+# Only the receiving pipeline decides how the body is read. A command elsewhere
+# on the line counts when it names a file or variable that pipeline filled.
+for _wc1532_reader in "cat <<'DOC' | wc -l; bash -c ':'" "wc -l <<'DOC' && bash" "bash; cat <<'DOC' | wc -l" \
+    "cat <<'DOC' | { :; wc -l; }; bash" "{ :; wc -l; } <<'DOC'; bash" "{ cat <<'DOC'; bash; } | wc -l" \
+    "cat <<'DOC' | wc -l > /dev/null; bash > /dev/null"; do
+    assert_wc allow "#1532 heredoc: counted text beside a separate shell ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" \
+        "$_wc1532_reader"$'\nexample > report.txt\nDOC'
+done
+for _wc1532_reader in "cat <<'DOC' | wc -l | bash; true" "cat <<'DOC' | { :; bash; }; true" "{ :; bash; } <<'DOC'" \
+    "{ :; cat <<'DOC'; } | bash" "cat > /tmp/x.sh <<'DOC'; bash /tmp/x.sh" "tee /tmp/x.sh <<'DOC' && bash /tmp/x.sh" \
+    "cat > /tmp/x.sh <<'DOC'; bash /tmp/*.sh"; do
+    _wc1532_destinations "heredoc ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_reader"$'\n'": > " $'\nDOC'
+done
+
+# The scan must also complete under each awk in use: gawk 5.2.1 aborted on
+# every heredoc, which denied inert text with an incomplete-scan reason. Read
+# the raw output, where an awk diagnostic cannot pass for an allow.
+for _wc1532_awk in gawk mawk; do
+    _wc1532_bin=$(command -v "$_wc1532_awk") || continue
+    mkdir -p "$WC_BASE/$_wc1532_awk"
+    ln -s "$_wc1532_bin" "$WC_BASE/$_wc1532_awk/awk"
+    _wc1532_out=$(make_input $'cat <<\'DOC\'\nexample > report.txt\nDOC' "$WC_MAIN" |
+        env PATH="$WC_BASE/$_wc1532_awk:$PATH" LOOM_WORKTREE_PATH="$WC_WT" "$GUARD" 2>&1) || true
+    dl_assert "#1532 $_wc1532_awk: inert heredoc is silent" "$([[ -z "$_wc1532_out" ]]; echo $?)" "$_wc1532_out"
+    _wc1532_out=$(make_input $'bash <<\'DOC\'\n: > '"$_wc1532_main"$'\nDOC' "$WC_MAIN" |
+        env PATH="$WC_BASE/$_wc1532_awk:$PATH" LOOM_WORKTREE_PATH="$WC_WT" "$GUARD" 2>&1) || true
+    dl_assert "#1532 $_wc1532_awk: shell heredoc names the protected destination" \
+        "$([[ "$_wc1532_out" == "{"*"$_wc1532_reason"* ]]; echo $?)" "$_wc1532_out"
+done
+
 _wc1532_env="-u DEST $_wc1532_env"
 for _wc1532_inner in 'cat > "$DEST/result.txt"' 'cp /tmp/source "$DEST/result.txt"'; do
     _wc1532_write='echo "$('"$_wc1532_inner"')"'

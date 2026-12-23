@@ -10918,23 +10918,139 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-# Starting at the heredoc, keep only the receiving pipeline. _hd_walk
-# already recognizes the quoted and escaped punctuation on this line.
-function write_heredoc_stages(line, p, segs,   cuts, i, n, first, len) {
+# Net compound-command depth a segment adds, from its leading reserved words:
+# `{ cat` opens one, `} | bash` and `done <<EOF` close one, `do cat` neither.
+function _hd_compound(seg,   w, d) {
+    while (match(seg, /^[ \t]*[^ \t]+/)) {
+        w = substr(seg, 1, RLENGTH)
+        seg = substr(seg, RLENGTH + 1)
+        sub(/^[ \t]+/, "", w)
+        sub(/[<>].*$/, "", w)
+        if (w ~ /^([{]|if|while|until|for|select|case)$/) d++
+        else if (w ~ /^([}]|fi|done|esac)$/) d--
+        else if (w !~ /^(then|do|else|elif|!|time)$/) break
+    }
+    return d + 0
+}
+# True when TEXT holds NAME as a whole file or variable name.
+function _hd_names(text, name,   w, n, i) {
+    n = split(text, w, /[^A-Za-z0-9_.+-]+/)
+    for (i = 1; i <= n; i++) if (w[i] == name) return 1
+    return 0
+}
+# Collect in segs the commands that can receive the body of the heredoc at p,
+# and return how many there are. _hd_walk already recognizes the quoted and
+# escaped punctuation on this line.
+#
+# That is the receiving pipeline: every stage from the heredoc on, a compound
+# stage through its closer (`| { :; bash; }`), the whole compound when the
+# heredoc redirects one (`{ :; bash; } <<EOF`), and what an enclosing compound
+# is piped into (`{ cat <<EOF; } | bash`). Another command on the line gets
+# none of it, except by a name the pipeline shares: a file it wrote
+# (`tee x.sh <<EOF; bash x.sh`), a variable it read, or a function the line
+# defines. All commands count then, and also when an expansion or a glob
+# (`bash *.sh`) could spell such a name.
+function write_heredoc_stages(line, p, segs,   cuts, part, sep, depth, take, i, k, n, m, r, first, len, d, words, w, rest, all, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
     len = length(line)
+    split("", cuts)
     _hd_walk(line, len + 1, cuts, 1)
     first = 1
     for (i = 1; i <= len + 1; i++) {
         if (i <= len && !(i in cuts)) continue
-        if (i > p) {
-            segs[++n] = substr(line, first, i - first)
-            if (cuts[i] != "pipe") break
-        }
+        part[++n] = substr(line, first, i - first)
+        sep[n] = (i <= len ? cuts[i] : "")
+        depth[n] = depth[n - 1] + _hd_compound(part[n])
+        if (!r && i > p) r = n
         first = i + 1
     }
-    return n
+    # A closer carries the redirections of its compound: go back to the opener.
+    for (i = r; i > 1 && depth[i - 1] > depth[r]; i--) take[i - 1] = 1
+    take[r] = 1
+    i = r
+    d = depth[r]
+    while (i < n) {
+        if (sep[i] == "pipe") {
+            do take[++i] = 1; while (i < n && depth[i] > d)
+        } else {
+            while (i <= n && depth[i] >= d) i++
+            if (i > n) break
+            take[i] = 1
+            d = depth[i]
+        }
+    }
+    all = (line ~ /[A-Za-z0-9_][ \t]*[(][ \t]*[)]|(^|[ \t;&|])(function|alias)[ \t]/)
+    for (i = 1; i <= n; i++) if (!(i in take)) rest = rest " " part[i]
+    for (i = 1; i <= n && !all && rest != ""; i++) {
+        if (!(i in take)) continue
+        if (part[i] ~ /(^|[ \t])(read|mapfile|readarray)([ \t]|$)/) all = 1
+        m = split(part[i], words, /[ \t]+/)
+        d = 0
+        for (k = 1; k <= m && !all; k++) {
+            w = words[k]
+            # The first word is the command, and `<< EOF` names no file.
+            if (w == "" || (!d++ && w !~ /[<>]/)) continue
+            if (w ~ /<<-?$/) k++
+            sub(/<<-?[^<>]*/, "", w)
+            gsub("[" SQ DQ "{}$]", "", w)
+            sub(/^.*[<>=]/, "", w)
+            sub(/\/+$/, "", w)
+            if (w ~ /^\/dev\/(null|stdout|stderr)$/) continue
+            sub(/^.*\//, "", w)
+            if (w ~ /^[A-Za-z0-9_.+][A-Za-z0-9_.+-]*$/ && w !~ /^([0-9]+|[.]+)$/ &&
+                (rest ~ /[*?$`]/ || _hd_names(rest, w))) all = 1
+        }
+    }
+    for (i = m = 0; i++ < n; ) if (all || (i in take)) segs[++m] = part[i]
+    return m
 }
-function interpreter_opener_kind(line, p,   n, segs, i, seg, m, toks, j, base, kind, structured, shell, unknown) {
+# Whether the shell named by toks[j] can parse its standard input as commands.
+# It cannot when literal text says what runs instead: a command string that
+# names no interpreter (`bash -c :`), or a script file the rest of the line
+# does not also name (`bash ./report.sh`). Its input is then data for that
+# command, as it is for any other reader. Everything unproven counts as yes.
+function shell_reads_stdin(line, seg, base, toks, j, m,   k, t, n, w, text, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    # xargs turns its input into the arguments, so it can supply either one.
+    if (seg ~ /xargs|\/dev\/(stdin|fd)|\/proc\//) return 1
+    k = j + 1
+    if (base !~ /^(eval|source|\.)$/) {
+        for (; k <= m && toks[k] ~ /^[-+]/; k++) {
+            if (toks[k] ~ /^--(norc|noprofile|posix|login)$/) continue
+            if (toks[k] !~ /^[-+][A-Za-z]+$/ || toks[k] ~ /s/) return 1
+            if (toks[k] ~ /^-.*c/) { base = "eval"; k++; break }
+            if (toks[k] ~ /[oO]$/) k++
+        }
+    }
+    if (base == "eval") {
+        if (k > m || toks[k] ~ /[<>]/) return 1
+        for (; k <= m; k++) text = text " " toks[k]
+        gsub("[" SQ DQ "]", "", text)
+        if (text ~ /[[$`\\*?{]/) return 1
+        return text ~ /(^|[ \t;&|(!=\/])((ba|z|da|k|mk|a|fi|c|tc)?sh|eval|source|python[0-9.]*|perl|ruby|node|nodejs)([^A-Za-z0-9_.-]|$)/ ||
+               text ~ /(^|[ \t;&|(!])[.][ \t]/
+    }
+    for (; k <= m; k++) {
+        t = toks[k]
+        # A quoted or escaped blank splits one word into several tokens here.
+        if (gsub("[" SQ DQ "]", "", t) % 2 || t ~ /\\/) return 1
+        if (t ~ /[<>]/) {
+            if (t ~ /[<>&|-]$/ && gsub("[" SQ DQ "]", "", toks[++k]) % 2) return 1
+            continue
+        }
+        if (t !~ /^[A-Za-z0-9_.\/~+@%,:][A-Za-z0-9_.\/~+@%,:=-]*$/) return 1
+        sub(/^.*\//, "", t)
+        n = split(line, w, /[^A-Za-z0-9_.+-]+/)
+        for (k = j = 0; k++ < n; ) j += (w[k] == t)
+        return j > 1
+    }
+    return 1
+}
+# With p, the offset of a heredoc on the line, only the commands that can
+# receive its body count, and "mixed" reports both kinds of interpreter.
+function interpreter_opener_kind(line, p,   n, segs, i, seg, m, toks, j, base, kind, structured, shell) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -10974,8 +11090,10 @@ function interpreter_opener_kind(line, p,   n, segs, i, seg, m, toks, j, base, k
         # idioms extract_write_targets() looks for -- so this kind keeps the
         # body scanned exactly as before (the original #5351 behavior, no
         # change here).
-        if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/)
+        if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/) {
+            if (p && !shell_reads_stdin(line, seg, base, toks, j, m)) continue
             kind = "shell"
+        }
         # STRUCTURED (non-shell) interpreters -- python/perl/ruby/node -- hand
         # the body to a language with its OWN grammar, in which a bare `>` is
         # routinely a comparison/generic operator, not a redirection (#331:
@@ -10995,19 +11113,16 @@ function interpreter_opener_kind(line, p,   n, segs, i, seg, m, toks, j, base, k
         else if (base == "" || base ~ /[$`]/)
             kind = "unresolvable"
         else {
-            # A plain cat is a data sink. For an unclassified reader (which
-            # can include compound shell syntax), retain any prior protection.
-            if (p && base != "cat") unknown = 1
-            continue
+            # A plain cat is a data sink. An unclassified reader can carry
+            # compound shell syntax or a quoted command list, so apply the
+            # position-independent test to that one segment.
+            if (!p || base == "cat") continue
+            kind = interpreter_opener_kind(seg, 0)
+            if (kind == "") continue
         }
         if (!p) return kind
         if (kind == "structured") structured = 1
         else shell = 1
-    }
-    if (unknown) {
-        kind = interpreter_opener_kind(line, 0)
-        if (kind == "structured") structured = 1
-        else if (kind != "") shell = 1
     }
     if (shell && structured) return "mixed"
     if (shell) return "shell"
@@ -14936,15 +15051,17 @@ extract_write_targets() {
         # The placeholder view supplies only the substitutions still to scan.
         # The outer command retains all original operands and quote context.
         scoped_buf = out_buf
-        if (restore[0]) out_buf = cont_redir_buf(restore_subst_text(scoped_buf, restore))
+        # Test membership: gawk 5.2.1 corrupts its heap when an unassigned
+        # element such as restore[0] is passed to a function.
+        if (0 in restore) out_buf = cont_redir_buf(restore_subst_text(scoped_buf, restore))
         if (prove_ifs) {
             split("", functions)
             split("", checked)
             for (name in FN) functions[name] = FN[name]
             ifs_end = ifs_preserving_prefix(out_buf, functions, checked, 0, 1)
         }
-        qbuf = qsplit(out_buf, "", ifs_end, restore[0])
-        if (restore[0]) {
+        qbuf = qsplit(out_buf, "", ifs_end, (0 in restore))
+        if (0 in restore) {
             subst_depth(scoped_buf, depth, quotes)
             qbuf = qbuf subst_inner(scoped_buf, depth, quotes)
         }
