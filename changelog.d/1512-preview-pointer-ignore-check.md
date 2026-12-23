@@ -1,0 +1,1 @@
+- Copy installs now use the same Git ignore check for the `CLAUDE.md` pointer during preview and apply. The preview lists the block when commands are included but skills are ignored, and reports a skip when `.claude/commands/repo/help.md` is ignored (#1512).
