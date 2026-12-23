@@ -21,6 +21,7 @@
 #
 # The contract under test:
 #   5a  git log --oneline <branch> --not <default> --remotes   (ONE --not)
+#       — with both refs resolved from refs/heads/ to commit IDs up front
 #   5b  content containment + forge merge state, NOT SHA ancestry. Four arms,
 #       tried in order: merge-tree / diff --quiet / git cherry / merged-PR
 #   5c  any error or ambiguity classifies KEEP, never SAFE — save arm 4b's
@@ -44,6 +45,12 @@
 # branch of that name holds today. The "one merged PR, three local tips" block
 # drives the classifier and a prune run over that case, and the block after it
 # runs the jq branches.md publishes over a REST-shaped answer.
+#
+# Since repo#1470 the classifier resolves refs/heads/<branch> and
+# refs/heads/<default> to commit IDs before 5a and hands those IDs to every
+# local check: Git resolves a short name against refs/tags/<name> first, so a
+# tag sharing the branch's name made 5a and arms 1-3 read the tag's commit. The
+# "same-named tag" block drives the classifier and a prune run over that shape.
 #
 # Since repo#1467 one non-zero exit of arm 4b's commit lookup is an answer. A
 # tip that was never pushed is an object the forge does not have, and gh fails
@@ -154,7 +161,7 @@ pr_merged_lookup() {  # <branch> <tip>
 # raw -> run the published arm 4b block against RAW_RESPONSE through its gh stub.
 COMMIT_LOOKUP_MODE="none"
 COMMIT_LOOKUP_ABSENT_SHA="1111111111111111111111111111111111111111"
-commit_pulls_lookup() {  # <sha> <branch>
+commit_pulls_lookup() {  # <sha>
     case "$COMMIT_LOOKUP_MODE" in
         merged)    echo "1 6214 fix/w-improvement 2026-08-19" ;;
         merged_warning) echo "gh: warning: HTTP trace" >&2
@@ -171,7 +178,7 @@ commit_pulls_lookup() {  # <sha> <branch>
         missing_head) echo "1 6214  2026-08-19" ;;
         invalid_number) echo "1 bad fix/w-improvement 2026-08-19" ;;
         invalid_date) echo "1 6214 fix/w-improvement bad-date" ;;
-        raw)       run_doc_arm_4b raw "$2" "$REPO" ;;
+        raw)       run_doc_arm_4b raw "$1" "$REPO" ;;
         fail)      return 7 ;;
         *)         echo "0   " ;;
     esac
@@ -191,11 +198,27 @@ commit_pulls_missing() {  # <sha>
 #   KEEP   : ambiguous or errored (5c) — must be treated exactly like UNSAFE
 # The tag is the branches.md step-4 report label naming the check that fired.
 classify() {
-    local branch="$1" unique mt tree lookup n num date cherry
+    local branch="$1" branch_sha default_sha
+
+    # -- Resolve both refs before any check (repo#1470). A short name resolves
+    #    to a same-named TAG first, so 5a and arms 1-3 were reading the tag's
+    #    commit while the branch held later work. Either ref missing is 5c:
+    #    no arm runs, and a tag never stands in for the branch.
+    if ! branch_sha=$(git -C "$REPO" show-ref --verify --hash "refs/heads/$branch" 2>/dev/null); then
+        echo "KEEP|unverifiable: cannot resolve refs/heads/$branch"; return   # 5c
+    fi
+    if ! default_sha=$(git -C "$REPO" show-ref --verify --hash "refs/heads/$DEFAULT" 2>/dev/null); then
+        echo "KEEP|unverifiable: cannot resolve refs/heads/$DEFAULT"; return   # 5c
+    fi
+    classify_at_tips "$branch" "$branch_sha" "$default_sha"
+}
+
+classify_at_tips() {
+    local branch="$1" branch_sha="$2" default_sha="$3" unique mt tree lookup n num date cherry
     local n_commits tip hits hn hnum hhead hdate diagnostic positive_result
 
     # -- 5a: ancestry. ONE --not, both exclusions after it.
-    if ! unique=$(git -C "$REPO" log --oneline "$branch" --not "$DEFAULT" --remotes 2>/dev/null); then
+    if ! unique=$(git -C "$REPO" log --oneline "$branch_sha" --not "$default_sha" --remotes 2>/dev/null); then
         echo "KEEP|unverifiable: 5a ancestry lookup failed"; return   # 5c
     fi
     if [[ -z "$unique" ]]; then
@@ -204,8 +227,8 @@ classify() {
     n_commits=$(printf '%s\n' "$unique" | grep -c .)
 
     # -- 5b arm 1: tree containment (merge-tree), not SHA ancestry.
-    if mt=$(git -C "$REPO" merge-tree --write-tree "$DEFAULT" "$branch" 2>/dev/null); then
-        if ! tree=$(git -C "$REPO" rev-parse "$DEFAULT^{tree}" 2>/dev/null); then
+    if mt=$(git -C "$REPO" merge-tree --write-tree "$default_sha" "$branch_sha" 2>/dev/null); then
+        if ! tree=$(git -C "$REPO" rev-parse "$default_sha^{tree}" 2>/dev/null); then
             echo "KEEP|unverifiable: cannot resolve $DEFAULT^{tree}"; return   # 5c
         fi
         if [[ "$mt" == "$tree" ]]; then
@@ -213,24 +236,22 @@ classify() {
             echo "SAFE|landed (squash), content-verified (merge-tree)"; return
         fi
     # -- 5b arm 2: exact tree match (the git < 2.38 / conflicted-merge fallback).
-    elif git -C "$REPO" diff --quiet "$DEFAULT" "$branch" 2>/dev/null; then
+    elif git -C "$REPO" diff --quiet "$default_sha" "$branch_sha" 2>/dev/null; then
         echo "SAFE|landed, identical tree"; return
     fi
 
     # -- 5b arm 3: patch-id equivalence. Proven only when the output is non-empty
     #    and EVERY line is '-'. One '+' means a patch that is not in <default>.
-    if cherry=$(git -C "$REPO" cherry "$DEFAULT" "$branch" 2>/dev/null); then
+    if cherry=$(git -C "$REPO" cherry "$default_sha" "$branch_sha" 2>/dev/null); then
         if [[ -n "$cherry" ]] && ! grep -q '^+' <<< "$cherry"; then
             echo "SAFE|landed (squash), patch-id equivalent (git cherry)"; return
         fi
     fi
 
     # -- The commit both forge arms are asked about (repo#1442): what
-    #    refs/heads/<branch> points to now, i.e. what a prune would delete.
-    #    Resolved from the full ref so a same-named tag cannot stand in for it.
-    if ! tip=$(git -C "$REPO" rev-parse --verify "refs/heads/$branch" 2>/dev/null); then
-        echo "KEEP|unverifiable: cannot resolve $branch tip"; return   # 5c
-    fi
+    #    refs/heads/<branch> points to now, i.e. what a prune would delete —
+    #    the tip resolved before 5a, the same commit every local check read.
+    tip="$branch_sha"
 
     # -- 5b arm 4: forge merge state — a PR from the branch's own head name
     #    that merged AT $tip. A merged PR recorded at any other commit counts
@@ -260,7 +281,7 @@ classify() {
     #    zero-match lookup. Both halves must match, the status and the queried
     #    tip. Inspect stderr on failure and keep it out of the count on success.
     diagnostic="$SCRATCH/commit-lookup-stderr.txt"
-    if hits=$(commit_pulls_lookup "$tip" "$branch" 2>"$diagnostic"); then
+    if hits=$(commit_pulls_lookup "$tip" 2>"$diagnostic"); then
         cat "$diagnostic" >&2
     elif grep -qF "No commit found for SHA: $tip (HTTP 422)" "$diagnostic"; then
         hits="0   "
@@ -293,7 +314,7 @@ safe_to_delete_set() {
     while read -r b; do
         [[ -z "$b" || "$b" == "$DEFAULT" ]] && continue
         [[ "$(loss_check "$b")" == "SAFE" ]] && echo "$b"
-    done < <(git -C "$REPO" for-each-ref --format='%(refname:short)' refs/heads/)
+    done < <(local_branches)
     return 0
 }
 
@@ -475,24 +496,182 @@ build_pr_head_fixture() {  # <name>
     )
 }
 
-# prune_run: what `--prune` does once the report is out — a transcription of the
-# deletion rule that closes branches.md step 5. The flag follows the tag: `-d`
-# for `no unique commits`, `-D` for a `landed (...)` tag, and nothing at all for
-# any other verdict. Echoes one "DELETED|KEPT <branch> — <tag>" line per branch.
+# build_tag_collision_fixture <name> (repo#1470): one repository in which a TAG
+# shares a candidate branch's name and sits at the commit a squash-merge landed
+# from, while the branch itself has since moved on — one later commit, adding a
+# file, that was never pushed. Git resolves a short name against refs/tags/
+# before refs/heads/, so every check that names the branch as `topic` reads the
+# tag: its tree is exactly main's tree, which let 5a and arms 1-3 prove the TAG
+# landed and clear a branch holding the only copy of the file. `control` is a
+# branch that really landed and never moved, tagged at the same place, and must
+# keep clearing.
+#
+# Called once per git the checks run under, into $SCRATCH/tag-collision/<name>/
+# repo: the host git (`real`), the merge-tree-less shim (`shim`), and a copy
+# that later gets a tag named like the default branch (`default-tag`). Each
+# tag is written after its branch is done, so nothing in the construction
+# meets an ambiguous name.
+build_tag_collision_fixture() {  # <name>
+    local root="$SCRATCH/tag-collision/$1" r landed
+    r="$root/repo"
+    mkdir -p "$root"
+    git_fixture_init "$root/origin.git" --bare
+    git_fixture_init "$r" -b main
+    git -C "$r" config user.email "test@example.invalid"
+    git -C "$r" config user.name "Loss Check Test"
+    git -C "$r" remote add origin "$root/origin.git"
+
+    echo base > "$r/base.txt"
+    git -C "$r" add -A && git -C "$r" commit -qm "M0: base"
+    git -C "$r" push -q origin main
+
+    # The control: one commit, squash-merged. main then edits the same file,
+    # so merge-tree conflicts and the trees differ, and only patch-id
+    # equivalence can clear it — on the host git and under the shim alike.
+    git -C "$r" checkout -q -b control
+    echo ctl > "$r/ctl.txt"
+    git -C "$r" add -A && git -C "$r" commit -qm "K1: add ctl"
+    landed="$(git -C "$r" rev-parse refs/heads/control)"
+    git -C "$r" checkout -q main
+    git -C "$r" merge --squash -q control >/dev/null
+    git -C "$r" commit -qm "squash: add ctl (#7)"
+    git -C "$r" tag control "$landed"
+    echo ctl-v2 > "$r/ctl.txt"
+    git -C "$r" add -A && git -C "$r" commit -qm "main: ctl=v2"
+    git -C "$r" push -q origin main
+
+    # The candidate: one commit, squash-merged and not pushed since, so the
+    # tag's tree stays identical to main's tree.
+    git -C "$r" checkout -q -b topic
+    echo change > "$r/f.txt"
+    git -C "$r" add -A && git -C "$r" commit -qm "T1: change"
+    landed="$(git -C "$r" rev-parse refs/heads/topic)"
+    git -C "$r" checkout -q main
+    git -C "$r" merge --squash -q topic >/dev/null
+    git -C "$r" commit -qm "squash: change (#8)"
+
+    # ...and then extended by a commit that exists on no remote. The tag is
+    # left at the commit the squash landed from, where a release tag would sit.
+    git -C "$r" checkout -q topic
+    echo "$COLLISION_UNIQUE" > "$r/only-on-branch.txt"
+    git -C "$r" add -A && git -C "$r" commit -qm "T2: unique work, never pushed"
+    git -C "$r" tag topic "$landed"
+    git -C "$r" checkout -q main
+}
+
+# local_branches -> one branch name per line: the part after refs/heads/ in the
+# full ref, read from %(refname) and stripped as text — the way branches.md
+# step 1 lists names (repo#1470). NOT %(refname:short): for a branch that a tag
+# shares its name with, that prints `heads/<name>`, which resolves to nothing
+# under refs/heads/ and which `git branch -D` rejects.
+local_branches() {
+    git -C "$REPO" for-each-ref --format='%(refname)' refs/heads/ | sed 's|^refs/heads/||'
+}
+
+# ---------------------------------------------------------------------------
+# Lifts published commands out of branches.md and runs them as written.
+# ---------------------------------------------------------------------------
+
+# doc_block_after <anchor> -> the first ```bash block after the first line that
+# starts with <anchor>.
+doc_block_after() {  # <anchor>
+    awk -v anchor="$1" '
+        index($0, anchor) == 1 { seen = 1 }
+        seen && $0 == "```bash" { block = 1; next }
+        block && $0 == "```" { exit }
+        block { print }
+    ' "$BRANCHES_MD"
+}
+
+# run_published <repo> <text>: the text in a fresh bash, as an agent pasting
+# the block would run it, with names supplied as data by the caller.
+run_published() (  # <repo> <text>
+    cd "$1" || exit 1
+    BASH_ENV=/dev/null bash -c 'source /dev/stdin' <<< "$2"
+)
+
+# The resolver and each probe run in separate shells. Only the resolver's
+# stdout (candidate ID, default ID) is available to fill the next command.
+doc_resolve() {  # <repo> <branch> <default>
+    branch="$2" default="$3" run_published "$1" "$(doc_block_after '**Resolve both refs')"
+}
+
+doc_probe() {  # <repo> <branch> <IDs from resolver> <published block>
+    local candidate_id default_id block
+    read -r candidate_id default_id <<< "$3"
+    block=${4//<branch-sha>/$candidate_id}
+    block=${block//<default-sha>/$default_id}
+    branch="$2" default="$DEFAULT" owner=fixture PATH="$SCRATCH/doc-bin:$PATH" \
+        run_published "$1" "$block"
+}
+
+# Record which endpoint the published command reaches. For the landed review
+# branch fixture, return a merged PR only for its exact commit endpoint.
+mkdir -p "$SCRATCH/doc-bin"
+cat > "$SCRATCH/doc-bin/gh" <<'SH'
+#!/usr/bin/env bash
+if [[ "$2" == 'repos/{owner}/{repo}/pulls' ]]; then
+    [[ $# == 10 && "$3" == -X && "$4" == GET && "$5" == -f && "$7" == -f && "$9" == --jq ]] || exit 1
+    if [[ -z "${REVIEW_TIP:-}" ]]; then
+        printf '%s %s\n' "$6" "$8"
+    elif [[ "$6" == state=all && "$8" == head=fixture:pr-6214-review ]]; then
+        echo 0
+    else
+        exit 1
+    fi
+elif [[ -z "${REVIEW_TIP:-}" ]]; then
+    printf '%s %s\n' "$1" "$2" >&2
+    printf '0   \n'
+elif [[ "$2" == "repos/{owner}/{repo}/commits/$REVIEW_TIP/pulls" ]]; then
+    echo '1 6214 fix/w-improvement 2026-08-19'
+else
+    exit 1
+fi
+SH
+chmod +x "$SCRATCH/doc-bin/gh"
+
+doc_prune() {  # <repo> <branch> <IDs used for the verdict> <-d|-D>
+    local block
+    block="$(doc_block_after 'Then delete the branches')" || return 1
+    [[ -n "$block" ]] || return 1
+    doc_probe "$1" "$2" "$3" "${block//<delete-flag>/$4}"
+}
+
+assert_stale_prune_keeps() {  # <repo> <branch> <IDs used for the verdict> <-d|-D> <label>
+    local result
+    if result="$(doc_prune "$1" "$2" "$3" "$4" 2>&1)"; then
+        no "$5" "prune reported success"
+    else
+        assert_contains "$5" "$result" "KEEP $2: unverifiable:"
+    fi
+}
+
+# Exercise the published deletion block using the IDs that earned the SAFE tag.
 prune_run() {
-    local b result verdict tag
+    local b ids branch_sha default_sha result verdict tag flag
     while read -r b; do
         [[ -z "$b" || "$b" == "$DEFAULT" ]] && continue
-        result="$(classify "$b")"
+        if ! ids=$(doc_resolve "$REPO" "$b" "$DEFAULT"); then
+            echo "KEPT $b — unverifiable: cannot resolve branch tips"
+            continue
+        fi
+        read -r branch_sha default_sha <<< "$ids"
+        result="$(classify_at_tips "$b" "$branch_sha" "$default_sha")"
         verdict="${result%%|*}"; tag="${result#*|}"
         if [[ "$verdict" == "SAFE" && "$tag" == "no unique commits" ]]; then
-            git -C "$REPO" branch -q -d "$b" >/dev/null 2>&1 && echo "DELETED $b — $tag"
+            flag=-d
         elif [[ "$verdict" == "SAFE" && "$tag" == landed* ]]; then
-            git -C "$REPO" branch -q -D "$b" >/dev/null 2>&1 && echo "DELETED $b — $tag"
+            flag=-D
         else
             echo "KEPT $b — $tag"
+            continue
         fi
-    done < <(git -C "$REPO" for-each-ref --format='%(refname:short)' refs/heads/)
+        if doc_prune "$REPO" "$b" "$ids" "$flag" >/dev/null; then
+            echo "DELETED $b — $tag"
+        else
+            echo "KEPT $b — unverifiable: deletion refused"
+        fi
+    done < <(local_branches)
     return 0
 }
 
@@ -711,10 +890,13 @@ assert_not_contains "degraded mode: pr-merged branch not offered for deletion" \
 assert_not_contains "degraded mode: unpushed branch not offered for deletion" \
     "$SAFE_SET" "feature/unpushed"
 
-# 5a itself erroring (unknown ref) must classify KEEP.
+# A candidate with no local ref (an unknown name) must classify KEEP, before
+# 5a or any arm runs, whatever the forge would have said.
 PR_LOOKUP_MODE="merged"
 assert_eq "unknown ref -> KEEP even with a merged-PR answer available" \
     "KEEP" "$(loss_check no/such/branch)"
+assert_eq "its tag names the ref that did not resolve" \
+    "unverifiable: cannot resolve refs/heads/no/such/branch" "$(loss_tag no/such/branch)"
 PR_LOOKUP_MODE="none"
 
 # ---------------------------------------------------------------------------
@@ -959,15 +1141,64 @@ assert_contains "behind tip: cleared under arm 4b's tag" "$(loss_tag "$PR_BRANCH
 assert_not_contains "behind tip: never under arm 4's tag" \
     "$(loss_tag "$PR_BRANCH")" "merged PR #150 (2026-06-28)"
 
-# Run the published fallback on its own. A tag at the recorded head shares
-# the branch name, so the request must resolve the full local branch ref.
-ARM_4B="$(awk '
-    index($0, "**Arm 4b ") == 1 { arm = 1 }
-    arm && $0 == "```bash" { block = 1; next }
-    block && $0 == "```" { exit }
-    block { print }
-' "$BRANCHES_MD")"
-# run_doc_arm_4b <gh-answer> <branch>: source the block in a fresh shell with
+# Run the published arm 4b in the documented order: step 5's resolution first,
+# then the arm's call. A tag at the recorded head shares the branch name, so the
+# request must carry the commit refs/heads/<branch> points to.
+ARM_4B="$(doc_block_after '**Arm 4b ')"
+git -C "$BEHIND_REPO" tag "$PR_BRANCH" "$PR_HEAD_1442" || exit 1
+BEHIND_IDS="$(doc_resolve "$BEHIND_REPO" "$PR_BRANCH" main)"
+assert_eq "documented arm 4b asks about the branch tip, not the same-named tag, in a fresh shell" \
+    "api repos/{owner}/{repo}/commits/$BEHIND_TIP/pulls" \
+    "$(doc_probe "$BEHIND_REPO" "$PR_BRANCH" "$BEHIND_IDS" "$ARM_4B" 2>&1 >/dev/null)"
+
+# Exercise the landed branch that only the commit lookup can clear. Supply the
+# two printed IDs to the independent forge calls just as the command requires.
+REVIEW_IDS="$(doc_resolve "$MAIN_REPO" pr-6214-review main)"
+LANDED_TIP="$(git -C "$MAIN_REPO" rev-parse refs/heads/pr-6214-review)"
+ARM_4="$(doc_block_after '**Arm 4 ')"
+assert_eq "documented arm 4 finds no merged PR under the review branch name" "0" \
+    "$(REVIEW_TIP="$LANDED_TIP" doc_probe "$MAIN_REPO" pr-6214-review "$REVIEW_IDS" "$ARM_4")"
+assert_eq "documented arm 4b finds the landed review tip in a fresh shell" \
+    "1 6214 fix/w-improvement 2026-08-19" \
+    "$(REVIEW_TIP="$LANDED_TIP" doc_probe "$MAIN_REPO" pr-6214-review "$REVIEW_IDS" "$ARM_4B")"
+
+# The ref moves between calls. The forge still clears the originally checked
+# tip; the prune block must discard that SAFE verdict and preserve the new file.
+MOVED_REPO="$SCRATCH/moved-review"
+cp -R "$MAIN_REPO" "$MOVED_REPO" || exit 1
+git -C "$MOVED_REPO" checkout -q pr-6214-review || exit 1
+echo 'written during the loss check' > "$MOVED_REPO/during-check.txt"
+git -C "$MOVED_REPO" add during-check.txt && git -C "$MOVED_REPO" commit -qm "advance review branch" || exit 1
+MOVED_TIP="$(git -C "$MOVED_REPO" rev-parse HEAD)"
+git -C "$MOVED_REPO" checkout -q main || exit 1
+git -C "$MOVED_REPO" tag pr-6214-review "$LANDED_TIP" || exit 1
+assert_eq "arm 4b can still clear the old tip after the branch moves" \
+    "1 6214 fix/w-improvement 2026-08-19" \
+    "$(REVIEW_TIP="$LANDED_TIP" doc_probe "$MOVED_REPO" pr-6214-review "$REVIEW_IDS" "$ARM_4B")"
+assert_stale_prune_keeps "$MOVED_REPO" pr-6214-review "$REVIEW_IDS" -D \
+    "the forge verdict for the old tip refuses forced deletion"
+assert_eq "pruning the old tip leaves the advanced branch at its new commit" \
+    "$MOVED_TIP" "$(git -C "$MOVED_REPO" show-ref --verify --hash refs/heads/pr-6214-review)"
+assert_eq "the file added during the loss check survives pruning" 'written during the loss check' \
+    "$(git -C "$MOVED_REPO" show refs/heads/pr-6214-review:during-check.txt)"
+git -C "$MOVED_REPO" branch -m pr-6214-review moved-away || exit 1
+assert_stale_prune_keeps "$MOVED_REPO" pr-6214-review "$REVIEW_IDS" -D \
+    "a disappeared branch invalidates its verdict despite the matching tag"
+
+# Both tips would pass git branch -d; only the shared guard can refuse the
+# old ancestry verdict. Reclassifying the actual tip still permits pruning.
+git -C "$MOVED_REPO" branch merged main || exit 1
+MERGED_IDS="$(doc_resolve "$MOVED_REPO" merged main)"
+assert_eq "ancestry clears the original merged tip" "SAFE|no unique commits" \
+    "$(REPO="$MOVED_REPO" classify merged)"
+git -C "$MOVED_REPO" branch -f merged main~1 || exit 1
+assert_stale_prune_keeps "$MOVED_REPO" merged "$MERGED_IDS" -d \
+    "the ancestry verdict for the old tip refuses ordinary deletion"
+assert_eq "prune deletes the merged branch after a fresh ancestry check" \
+    "DELETED merged — no unique commits" \
+    "$(REPO="$MOVED_REPO" prune_run | grep '^DELETED merged ')"
+
+# run_doc_arm_4b <gh-answer> <resolved tip>: source the block in a fresh shell with
 # `gh` standing in for the real one. The answers model stdout, stderr and
 # exit status together, as observed
 # for repo#1467:
@@ -982,7 +1213,7 @@ ARM_4B="$(awk '
 #   not_found   -> 404
 #   offline     -> no network
 #   raw         -> run the published jq on RAW_RESPONSE
-run_doc_arm_4b() (  # <gh-answer> <branch> [repo]
+run_doc_arm_4b() (  # <gh-answer> <resolved tip> [repo]
     cd "${3:-$BEHIND_REPO}" || exit 1
     unset tip
     GH_ANSWER="$1" GH_STUB_HEAD="$PR_BRANCH" GH_RAW_RESPONSE="${RAW_RESPONSE:-}" \
@@ -1016,18 +1247,12 @@ run_doc_arm_4b() (  # <gh-answer> <branch> [repo]
             return 1
         }
         source /dev/stdin
-    ' <<< "${ARM_4B//<branch>/$2}"
+    ' <<< "${ARM_4B//<branch-sha>/$2}"
 )
 
-git -C "$BEHIND_REPO" tag "$PR_BRANCH" "$PR_HEAD_1442" || exit 1
 ARM_4B_STDERR="$SCRATCH/arm-4b-stderr.txt"
-if run_doc_arm_4b echo "$PR_BRANCH" >/dev/null 2>"$ARM_4B_STDERR"; then
-    assert_eq "documented arm 4b requests the branch tip in a fresh shell" \
-        "api repos/{owner}/{repo}/commits/$BEHIND_TIP/pulls" "$(cat "$ARM_4B_STDERR")"
-else
-    no "documented arm 4b requests the branch tip in a fresh shell" "command failed"
-fi
-if run_doc_arm_4b echo missing-branch >/dev/null 2>"$ARM_4B_STDERR"; then
+if (ids=$(doc_resolve "$BEHIND_REPO" missing-branch main) &&
+    run_doc_arm_4b echo "${ids%% *}") >/dev/null 2>"$ARM_4B_STDERR"; then
     no "documented arm 4b stops before calling gh when the branch is missing" "command succeeded"
 else
     assert_not_contains "documented arm 4b stops before calling gh when the branch is missing" \
@@ -1037,34 +1262,34 @@ fi
 # The same block over the answers the forge gives (repo#1467). The two
 # successful ones pass through as the count line the report reads. The
 # missing-commit answer carries the SHA from the request, so it matches only
-# when the diagnostic names the tip the block itself resolved.
-rc=0; ARM_4B_OUT="$(run_doc_arm_4b merged "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+# when the diagnostic names the tip supplied by the resolver.
+rc=0; ARM_4B_OUT="$(run_doc_arm_4b merged "${BEHIND_IDS%% *}" 2>"$ARM_4B_STDERR")" || rc=$?
 assert_eq "documented arm 4b: a merged PR prints its number, head and date" \
     "1 150 $PR_BRANCH 2026-06-28" "$ARM_4B_OUT"
 assert_eq "documented arm 4b: a merged PR exits 0" "0" "$rc"
-rc=0; ARM_4B_OUT="$(run_doc_arm_4b none "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+rc=0; ARM_4B_OUT="$(run_doc_arm_4b none "${BEHIND_IDS%% *}" 2>"$ARM_4B_STDERR")" || rc=$?
 assert_eq "documented arm 4b: no merged PR prints a zero count" "0   " "$ARM_4B_OUT"
 assert_eq "documented arm 4b: no merged PR exits 0" "0" "$rc"
-rc=0; ARM_4B_OUT="$(run_doc_arm_4b merged_warning "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+rc=0; ARM_4B_OUT="$(run_doc_arm_4b merged_warning "${BEHIND_IDS%% *}" 2>"$ARM_4B_STDERR")" || rc=$?
 assert_eq "documented arm 4b: merged reply with stderr warning prints only its count" \
     "1 150 $PR_BRANCH 2026-06-28" "$ARM_4B_OUT"
 assert_eq "documented arm 4b: merged reply with stderr warning exits 0" "0" "$rc"
 assert_eq "documented arm 4b: merged reply preserves its warning on stderr" \
     "gh: warning: HTTP trace" "$(cat "$ARM_4B_STDERR")"
-rc=0; ARM_4B_OUT="$(run_doc_arm_4b none_warning "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+rc=0; ARM_4B_OUT="$(run_doc_arm_4b none_warning "${BEHIND_IDS%% *}" 2>"$ARM_4B_STDERR")" || rc=$?
 assert_eq "documented arm 4b: zero reply with stderr warning prints only its count" \
     "0   " "$ARM_4B_OUT"
 assert_eq "documented arm 4b: zero reply with stderr warning exits 0" "0" "$rc"
 assert_eq "documented arm 4b: zero reply preserves its warning on stderr" \
     "gh: warning: HTTP trace" "$(cat "$ARM_4B_STDERR")"
-rc=0; ARM_4B_OUT="$(run_doc_arm_4b missing_tip "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+rc=0; ARM_4B_OUT="$(run_doc_arm_4b missing_tip "${BEHIND_IDS%% *}" 2>"$ARM_4B_STDERR")" || rc=$?
 assert_eq "documented arm 4b: a tip the forge never received prints the same zero count" \
     "0   " "$ARM_4B_OUT"
 assert_eq "documented arm 4b: the missing-commit answer exits 0, it is not a failure" "0" "$rc"
 assert_eq "documented arm 4b: the missing-commit answer leaves nothing on stderr" \
     "" "$(cat "$ARM_4B_STDERR")"
 if command -v jq >/dev/null 2>&1; then
-    rc=0; ARM_4B_OUT="$(run_doc_arm_4b incomplete "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+    rc=0; ARM_4B_OUT="$(run_doc_arm_4b incomplete "${BEHIND_IDS%% *}" 2>"$ARM_4B_STDERR")" || rc=$?
     assert_eq "documented arm 4b: incomplete merged PR prints no count line" "" "$ARM_4B_OUT"
     if [[ "$rc" -ne 0 ]]; then
         ok "documented arm 4b: incomplete merged PR exits non-zero"
@@ -1075,7 +1300,7 @@ else
     skip "documented arm 4b: incomplete merged PR fixture" "jq not installed"
 fi
 for answer in other_422 other_sha not_found offline; do
-    rc=0; ARM_4B_OUT="$(run_doc_arm_4b "$answer" "$PR_BRANCH" 2>"$ARM_4B_STDERR")" || rc=$?
+    rc=0; ARM_4B_OUT="$(run_doc_arm_4b "$answer" "${BEHIND_IDS%% *}" 2>"$ARM_4B_STDERR")" || rc=$?
     assert_eq "documented arm 4b: $answer prints no count line" "" "$ARM_4B_OUT"
     if [[ "$rc" -ne 0 ]]; then
         ok "documented arm 4b: $answer exits non-zero"
@@ -1096,8 +1321,9 @@ if command -v jq >/dev/null 2>&1; then
     REPO="$MAIN_REPO"
     PR_LOOKUP_MODE="none"
     COMMIT_LOOKUP_MODE="raw"
+    unpushed_ids=$(doc_resolve "$REPO" feature/unpushed "$DEFAULT") || exit 1
     while IFS='|' read -r label RAW_RESPONSE; do
-        rc=0; ARM_4B_OUT="$(run_doc_arm_4b raw feature/unpushed "$REPO" 2>"$ARM_4B_STDERR")" || rc=$?
+        rc=0; ARM_4B_OUT="$(run_doc_arm_4b raw "${unpushed_ids%% *}" "$REPO" 2>"$ARM_4B_STDERR")" || rc=$?
         assert_eq "$label: raw lookup prints no count" "" "$ARM_4B_OUT"
         if [[ "$rc" -ne 0 ]]; then
             ok "$label: raw lookup exits non-zero"
@@ -1168,7 +1394,7 @@ echo "-- the documented same-name filter, run over a REST-shaped answer (repo#14
 # The stubs above stand in for the forge AND for the jq that filters its answer,
 # so they cannot show that the jq branches.md publishes does what they do. This
 # block takes the `--jq` programs straight out of branches.md — every one that
-# follows a same-name `pulls?state=all&head=` read: step 2's inventory count,
+# follows a same-name `state=all` pulls query: step 2's inventory count,
 # then arm 4's verdict line — and runs them over the list the REST endpoint
 # returns for the fixture above.
 SAME_NAME_JQS=()
@@ -1176,8 +1402,8 @@ while IFS= read -r line; do
     SAME_NAME_JQS+=("$line")
 done < <(awk -v q="'" '
     # index(), not a regex: the read is matched as a fixed string, so no awk
-    # dialect has to agree on how ?, { and } are escaped.
-    index($0, "pulls?state=all&head={owner}:<branch>") && /\\$/ { want = 1; next }
+    # dialect has to agree on how the endpoint placeholders are escaped.
+    index($0, "repos/{owner}/{repo}/pulls") && index($0, "-f state=all") && /\\$/ { want = 1; next }
     want && /^[ \t]*--jq / {
         sub("^[ \t]*--jq[ \t]*" q, ""); sub(q "[ \t]*$", "")
         print; want = 0; next
@@ -1187,28 +1413,47 @@ assert_eq "branches.md makes two same-name PR reads (step 2 inventory, arm 4 ver
     "2" "${#SAME_NAME_JQS[@]}"
 
 # What the shell hands jq: the doc closes the single-quoted program, splices the
-# tip in, and reopens it — '"$tip"' in the source. tip_spliced does the same,
-# and leaves a program that carries no splice exactly as written.
+# resolved SHA in, and reopens it — '"$tip"' in step 2's inventory, which reads
+# the tip from the full ref itself. Arm 4 substitutes the printed ID for
+# <branch-sha> directly in the jq string. tip_spliced does the same for
+# either, and leaves a program carrying neither exactly as written.
 TIP_SPLICE=\'\"\$tip\"\'
+SHA_SPLICE='<branch-sha>'
 tip_spliced() {  # <program-as-written> <tip>
-    local program=$1 before after
-    case "$program" in
-        *"$TIP_SPLICE"*)
-            before=${program%%"$TIP_SPLICE"*}
-            after=${program#*"$TIP_SPLICE"}
-            printf '%s%s%s' "$before" "$2" "$after" ;;
-        *)  printf '%s' "$program" ;;
-    esac
+    local program=$1 before after splice
+    for splice in "$TIP_SPLICE" "$SHA_SPLICE"; do
+        case "$program" in
+            *"$splice"*)
+                before=${program%%"$splice"*}
+                after=${program#*"$splice"}
+                printf '%s%s%s' "$before" "$2" "$after"
+                return ;;
+        esac
+    done
+    printf '%s' "$program"
 }
 UNSPLICED=""
 for prog in ${SAME_NAME_JQS[@]+"${SAME_NAME_JQS[@]}"}; do
-    [[ "$prog" == *'.merged_at != null and .head.sha == "'"$TIP_SPLICE"'"'* ]] || UNSPLICED+="[$prog] "
+    case "$prog" in
+        *'.merged_at != null and .head.sha == "'"$TIP_SPLICE"'"'* | \
+        *'.merged_at != null and .head.sha == "'"$SHA_SPLICE"'"'*) ;;
+        *)  UNSPLICED+="[$prog] " ;;
+    esac
 done
 if [[ -z "$UNSPLICED" && "${#SAME_NAME_JQS[@]}" -gt 0 ]]; then
     ok "every same-name read requires merged AND recorded at the branch's tip, on one PR"
 else
     no "every same-name read requires merged AND recorded at the branch's tip, on one PR" \
         "no tip condition in: ${UNSPLICED:-<no program extracted>}"
+fi
+
+# Arm 4 is handed the tip step 5 resolved before 5a — not a second lookup,
+# which would be one more place for a name to be read the wrong way.
+if [[ "${#SAME_NAME_JQS[@]}" -eq 2 ]]; then
+    assert_contains "arm 4's filter is handed the tip resolved at the start of step 5" \
+        "${SAME_NAME_JQS[1]}" "$SHA_SPLICE"
+    assert_contains "the inventory count keeps its own full-ref tip lookup" \
+        "${SAME_NAME_JQS[0]}" "$TIP_SPLICE"
 fi
 
 # The REST list for head=<owner>:fix/123-parser-crash, newest first. #151 is the
@@ -1251,6 +1496,303 @@ else
     # An unresolved tip splices in as the empty string and must match no PR.
     assert_eq "arm 4 verdict: an empty tip matches nothing" "0  " "$(run_same_name_jq 1 "")"
 fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- same-named tag: the local checks must read the branch, not the tag (repo#1470) --"
+# ---------------------------------------------------------------------------
+# Git resolves a short name against refs/tags/<name> before refs/heads/<name>,
+# so once a tag shares a branch's name, the short name IS the tag. Step 5 used
+# to pass the short name to 5a and to arms 1-3. With the tag left at the commit
+# a squash-merge landed from, those checks read the tag — whose content is
+# exactly what main holds — proved the TAG landed, and cleared a branch that
+# had since gained a commit nothing else holds. The check now resolves
+# refs/heads/<branch> and refs/heads/<default> to commit IDs first and hands
+# those IDs to every local check.
+#
+# Three copies of one repository, one per git the checks run under: the host
+# git, the merge-tree-less shim, and a copy that also gets a tag named like the
+# default branch. `topic` is the candidate; `control` really landed and never
+# moved. Both carry a tag at the commit their squash-merge landed from.
+COLLISION_UNIQUE="written on topic after its squash-merge, never pushed"
+for variant in real shim default-tag; do build_tag_collision_fixture "$variant"; done
+PR_LOOKUP_MODE="none"
+COMMIT_LOOKUP_MODE="none"
+
+REPO="$SCRATCH/tag-collision/real/repo"
+TOPIC_TIP="$(git -C "$REPO" rev-parse --verify refs/heads/topic)"
+TOPIC_LANDED="$(git -C "$REPO" rev-parse --verify refs/tags/topic)"
+MAIN_TIP="$(git -C "$REPO" rev-parse --verify refs/heads/main)"
+MAIN_TREE="$(git -C "$REPO" rev-parse "$MAIN_TIP^{tree}")"
+if [[ -n "$TOPIC_TIP" && "$TOPIC_TIP" != "$TOPIC_LANDED" ]]; then
+    ok "fixture: the branch and its same-named tag point at different commits"
+else
+    no "fixture: the branch and its same-named tag point at different commits" \
+       "branch [$TOPIC_TIP], tag [$TOPIC_LANDED]"
+fi
+
+# The trap, read-only, through the short name: 5a loses the branch's later
+# commit, and each local arm is handed the tag, whose content main holds.
+SHORT_5A="$(git -C "$REPO" log --oneline topic --not main --remotes 2>/dev/null)"
+assert_contains "the short name reports the tag's commit to 5a" "$SHORT_5A" "T1: change"
+assert_not_contains "the short name hides the branch's later commit from 5a" "$SHORT_5A" "T2: unique work"
+if [[ "$HAS_MERGE_TREE" == 1 ]]; then
+    assert_eq "the short name lets merge-tree prove the tag's content landed" \
+        "$MAIN_TREE" "$(git -C "$REPO" merge-tree --write-tree main topic 2>/dev/null)"
+    BRANCH_MT="$(git -C "$REPO" merge-tree --write-tree "$MAIN_TIP" "$TOPIC_TIP" 2>/dev/null)"
+    if [[ -n "$BRANCH_MT" && "$BRANCH_MT" != "$MAIN_TREE" ]]; then
+        ok "handed the two tips, merge-tree sees the branch's content is not in main"
+    else
+        no "handed the two tips, merge-tree sees the branch's content is not in main" \
+           "merge-tree said [$BRANCH_MT]; main's tree is [$MAIN_TREE]"
+    fi
+else
+    skip "the short name lets merge-tree prove the tag's content landed" \
+         "git merge-tree --write-tree unsupported (git < 2.38)"
+    skip "handed the two tips, merge-tree sees the branch's content is not in main" \
+         "git merge-tree --write-tree unsupported (git < 2.38)"
+fi
+rc=0; git -C "$REPO" diff --quiet main topic 2>/dev/null || rc=$?
+assert_eq "the short name makes the exact-tree diff exit 0 for the tag" "0" "$rc"
+rc=0; git -C "$REPO" diff --quiet "$MAIN_TIP" "$TOPIC_TIP" 2>/dev/null || rc=$?
+assert_eq "handed the two tips, the exact-tree diff differs" "1" "$rc"
+assert_not_contains "the short name gives git cherry only the landed patch" \
+    "$(git -C "$REPO" cherry main topic 2>/dev/null)" "+ "
+assert_contains "handed the two tips, git cherry reports the unmatched later commit" \
+    "$(git -C "$REPO" cherry "$MAIN_TIP" "$TOPIC_TIP" 2>/dev/null)" "+ "
+
+# The classifier, with the forge supplying no containment proof: the later
+# commit is counted in 5a and no arm clears the branch.
+assert_eq "tag collision: no forge proof -> UNSAFE, never SAFE" "UNSAFE" "$(loss_check topic)"
+assert_eq "tag collision: 5a counted both branch commits, the later one included" \
+    "unique work: 2 commits found nowhere else" "$(loss_tag topic)"
+# The forge arms are asked about the branch's tip, the commit a prune would
+# delete. A PR recorded at the tag's commit — where the squash-merge landed —
+# says nothing about a branch that has moved past it.
+PR_LOOKUP_MODE="merged"
+PR_MERGED_HEAD="$TOPIC_LANDED"
+assert_eq "tag collision: a merged PR recorded at the tag's commit does not clear the later tip" \
+    "UNSAFE" "$(loss_check topic)"
+PR_MERGED_HEAD="$TOPIC_TIP"
+assert_eq "tag collision: a merged PR recorded at the branch's own tip still clears it" \
+    "SAFE|landed (squash), merged PR #150 (2026-06-28)" "$(classify topic)"
+PR_LOOKUP_MODE="fail"
+assert_eq "tag collision: forge unavailable -> KEEP, never SAFE" \
+    "KEEP|unverifiable: forge lookup failed" "$(classify topic)"
+PR_LOOKUP_MODE="none"
+
+# The control: resolving refs/heads/control gives the commit the tag names,
+# so a branch that really landed is cleared exactly as before.
+assert_eq "tag collision: the landed control, tagged at its tip, still clears" \
+    "SAFE|landed (squash), patch-id equivalent (git cherry)" "$(classify control)"
+SAFE_SET="$(safe_to_delete_set | tr '\n' ' ')"
+assert_not_contains "tag collision: the extended branch is not offered for deletion" "$SAFE_SET" "topic"
+assert_contains "tag collision: the landed control is offered for deletion" "$SAFE_SET" "control"
+# The prune run itself: the branch, its tip and the file all survive, and the
+# control is deleted exactly as before.
+PRUNE_OUT="$(prune_run)"
+assert_contains "tag collision: a prune run keeps the extended branch" \
+    "$PRUNE_OUT" "KEPT topic — unique work: 2 commits found nowhere else"
+assert_not_contains "tag collision: a prune run deletes nothing named topic" "$PRUNE_OUT" "DELETED topic"
+assert_contains "tag collision: a prune run still deletes the landed control" \
+    "$PRUNE_OUT" "DELETED control — landed (squash), patch-id equivalent (git cherry)"
+assert_eq "tag collision: the branch still points at the later commit after the prune run" \
+    "$TOPIC_TIP" "$(git -C "$REPO" rev-parse --verify --quiet refs/heads/topic)"
+assert_eq "tag collision: the file is still readable through the branch ref" \
+    "$COLLISION_UNIQUE" "$(git -C "$REPO" show refs/heads/topic:only-on-branch.txt 2>/dev/null)"
+
+# The same shape under a git without merge-tree --write-tree. The tree diff
+# and patch-equivalence fallback must keep the branch too: through the short
+# name, `git diff --quiet main topic` exited 0 for the tag — the
+# "identical tree" verdict — and the prune run deleted the branch.
+REPO="$SCRATCH/tag-collision/shim/repo"
+TOPIC_TIP="$(git -C "$REPO" rev-parse --verify refs/heads/topic)"
+assert_eq "fallback: tag collision -> UNSAFE, not the identical-tree verdict" \
+    "UNSAFE" "$(mt_unsupported_loss_check topic)"
+assert_eq "fallback: tag collision counts both branch commits" \
+    "unique work: 2 commits found nowhere else" "$( PATH="$SHIM_DIR:$PATH"; loss_tag topic )"
+assert_eq "fallback: the landed control still clears under the shim" \
+    "SAFE|landed (squash), patch-id equivalent (git cherry)" \
+    "$( PATH="$SHIM_DIR:$PATH"; classify control )"
+PRUNE_OUT="$( PATH="$SHIM_DIR:$PATH"; prune_run )"
+assert_contains "fallback: a prune run keeps the extended branch" "$PRUNE_OUT" "KEPT topic"
+assert_not_contains "fallback: a prune run deletes nothing named topic" "$PRUNE_OUT" "DELETED topic"
+assert_contains "fallback: a prune run still deletes the landed control" "$PRUNE_OUT" "DELETED control"
+assert_eq "fallback: the branch still points at the later commit after the prune run" \
+    "$TOPIC_TIP" "$(git -C "$REPO" rev-parse --verify --quiet refs/heads/topic)"
+assert_eq "fallback: the file is still readable through the branch ref" \
+    "$COLLISION_UNIQUE" "$(git -C "$REPO" show refs/heads/topic:only-on-branch.txt 2>/dev/null)"
+
+# A tag named like the default branch, left at the first commit. Through the
+# short name, 5a excluded the tag's history instead of main's, and reported
+# main's own unpushed commit as work a branch at main's tip holds "nowhere
+# else". The resolved default is the local branch, so that branch carries
+# nothing unique, and the other two verdicts do not move.
+REPO="$SCRATCH/tag-collision/default-tag/repo"
+FIRST_COMMIT="$(git -C "$REPO" rev-list --max-parents=0 refs/heads/main)"
+git -C "$REPO" tag main "$FIRST_COMMIT"
+git -C "$REPO" branch main-holds-it refs/heads/main
+assert_contains "default tag: the short name leaks main's own unpushed commit into 5a" \
+    "$(git -C "$REPO" log --oneline refs/heads/main-holds-it --not main --remotes 2>/dev/null)" \
+    "squash: change (#8)"
+assert_eq "default tag: a branch main already contains is still 'no unique commits'" \
+    "SAFE|no unique commits" "$(classify main-holds-it)"
+assert_eq "default tag: the candidate's verdict is unchanged by the tag named main" \
+    "UNSAFE|unique work: 2 commits found nowhere else" "$(classify topic)"
+assert_eq "default tag: the control's verdict is unchanged by the tag named main" \
+    "SAFE|landed (squash), patch-id equivalent (git cherry)" "$(classify control)"
+
+# A name that is a tag and not a branch. The prune loop enumerates refs/heads/,
+# so it never offers one; the classifier is asked directly, for a candidate the
+# inventory handed over that is gone by the time step 5 runs. Its content has
+# landed, which the short name was happy to confirm.
+git -C "$REPO" tag tags-only "$(git -C "$REPO" rev-parse refs/tags/control)"
+TAG_ONLY_KEEP="KEEP|unverifiable: cannot resolve refs/heads/tags-only"
+assert_eq "tag-only candidate: KEEP, unverifiable — the tag is not the branch" \
+    "$TAG_ONLY_KEEP" "$(classify tags-only)"
+assert_eq "tag-only candidate: a merged-PR answer at the tag's commit changes nothing" \
+    "$TAG_ONLY_KEEP" \
+    "$( PR_LOOKUP_MODE=merged PR_MERGED_HEAD="$(git -C "$REPO" rev-parse refs/tags/tags-only)"; classify tags-only )"
+# The default, missing locally, with a tag of that name: the same 5c, whatever
+# the forge would have said about the candidate.
+git -C "$REPO" tag trunk "$FIRST_COMMIT"
+TOPIC_TIP="$(git -C "$REPO" rev-parse --verify refs/heads/topic)"
+assert_eq "missing default: KEEP, unverifiable — the tag named trunk is not refs/heads/trunk" \
+    "KEEP|unverifiable: cannot resolve refs/heads/trunk" "$( DEFAULT=trunk; classify topic )"
+assert_eq "missing default: still KEEP with a merged PR recorded at the candidate's tip" \
+    "KEEP|unverifiable: cannot resolve refs/heads/trunk" \
+    "$( DEFAULT=trunk PR_LOOKUP_MODE=merged PR_MERGED_HEAD="$TOPIC_TIP"; classify topic )"
+
+# The published commands, lifted out of branches.md and run as written against
+# this copy, which carries a tag named like the candidate, one named like the
+# default branch, one named like a branch that does not exist, and one for the
+# default under a name no local branch has.
+MAIN_TIP="$(git -C "$REPO" rev-parse --verify refs/heads/main)"
+TOPIC_IDS="$(doc_resolve "$REPO" topic main)"
+assert_eq "documented resolver prints both exact branch IDs in order" \
+    "$TOPIC_TIP $MAIN_TIP" "$TOPIC_IDS"
+for missing in tags-only trunk; do
+    if [[ "$missing" == tags-only ]]; then
+        candidate=tags-only; base=main
+    else
+        candidate=topic; base=trunk
+    fi
+    if output="$(doc_resolve "$REPO" "$candidate" "$base" 2>"$SCRATCH/resolve-error")"; then
+        no "documented resolver rejects missing refs/heads/$missing" "command succeeded"
+    else
+        assert_eq "a missing $missing ref returns no partial IDs" "" "$output"
+        assert_contains "a missing $missing ref reports the step 5c reason" \
+            "$(cat "$SCRATCH/resolve-error")" "unverifiable: cannot resolve refs/heads/$missing"
+    fi
+done
+
+FIVE_A="$(doc_block_after '#### 5a.')"
+DOC_5A="$(doc_probe "$REPO" topic "$TOPIC_IDS" "$FIVE_A")"
+assert_contains "documented 5a finds the later commit" "$DOC_5A" "T2: unique work"
+assert_eq "documented 5a counts both branch commits" "2" "$(printf '%s\n' "$DOC_5A" | grep -c .)"
+for arm in 1 2; do
+    if [[ "$arm" == 1 && "$HAS_MERGE_TREE" != 1 ]]; then
+        skip "documented arm 1 tree comparison" "git merge-tree --write-tree unsupported"
+        continue
+    fi
+    rc=0
+    doc_probe "$REPO" topic "$TOPIC_IDS" "$(doc_block_after "**Arm $arm ")" || rc=$?
+    assert_eq "documented arm $arm detects the different tree in a fresh shell" "1" "$rc"
+done
+ARM_3="$(doc_block_after '**Arm 3 ')"
+assert_contains "documented arm 3 reports the later commit as not in main" \
+    "$(doc_probe "$REPO" topic "$TOPIC_IDS" "$ARM_3")" "+ "
+CONTROL_IDS="$(doc_resolve "$REPO" control main)"
+assert_matches "documented arm 3 still clears the landed control" \
+    "$(doc_probe "$REPO" control "$CONTROL_IDS" "$ARM_3")" '^-[[:space:]][[:xdigit:]]+$'
+assert_eq "documented arm 4 filters on the branch's own name" \
+    "state=all head=fixture:topic" \
+    "$(doc_probe "$REPO" topic "$TOPIC_IDS" "$ARM_4")"
+assert_eq "documented arm 4b asks about the resolved branch tip, not the same-named tag" \
+    "api repos/{owner}/{repo}/commits/$TOPIC_TIP/pulls" \
+    "$(doc_probe "$REPO" topic "$TOPIC_IDS" "$ARM_4B" 2>&1 >/dev/null)"
+
+# Run the published name inventory, including its shell quoting.
+INVENTORY="$(doc_block_after '### 1. Inventory')"
+git -C "$REPO" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main || exit 1
+assert_eq "inventory gives exact assignments even for branches that share a tag name" \
+    "$(printf '%s\n' default=main "branch='control'" "branch='main'" "branch='main-holds-it'" "branch='topic'")" \
+    "$(run_published "$REPO" "$INVENTORY")"
+assert_contains "the shortened inventory would name the shadowed branch heads/<name>" \
+    "$(run_published "$REPO" "git for-each-ref --format='%(refname:short)' refs/heads/" | paste -sd ' ' -)" \
+    "heads/topic"
+
+# In both collisions, the short name origin/main points at topic's unique
+# commit. Only the real remote-tracking ref belongs in the explicit exclusion.
+EXPLICIT_5A="$(doc_block_after 'If only the origin default')"
+for namespace in heads tags; do
+    shadow="refs/$namespace/origin/main"
+    git -C "$REPO" update-ref "$shadow" "$TOPIC_TIP" || exit 1
+    assert_eq "inventory identifies main with a shadow in $namespace" \
+        default=main "$(run_published "$REPO" "$INVENTORY" | sed -n '1p')"
+    assert_contains "explicit 5a finds the unique commit with a shadow in $namespace" \
+        "$(doc_probe "$REPO" topic "$TOPIC_IDS" "$EXPLICIT_5A")" "T2: unique work"
+    git -C "$REPO" update-ref -d "$shadow" "$TOPIC_TIP" || exit 1
+done
+
+# Leave a tag where the remote-tracking ref is missing. The lookup must fail
+# before git log can return an empty (deletable) result.
+git -C "$REPO" tag origin/main "$TOPIC_TIP" || exit 1
+git -C "$REPO" update-ref -d refs/remotes/origin/main || exit 1
+if doc_probe "$REPO" topic "$TOPIC_IDS" "$EXPLICIT_5A" >/dev/null 2>&1; then
+    no "explicit 5a rejects a missing remote-tracking ref" "command succeeded"
+else
+    ok "explicit 5a rejects a missing remote-tracking ref"
+fi
+
+# Step 2 also uses the inventory default to report branches already merged.
+MERGED_CMD="$(sed -n 's/.*(`\(git branch --merged [^`]*\)`).*/\1/p' "$BRANCHES_MD")"
+assert_contains "the merged-branch inventory uses local main with a same-named tag" \
+    "$(default=main run_published "$REPO" "$MERGED_CMD")" "main-holds-it"
+
+# Literal names and their expanded spellings point at opposite commits.
+# Copy the actual inventory assignments into a fresh shell as the command directs.
+literal_branch='feature/$VERSION&more'
+literal_default='release/$VERSION'
+git -C "$REPO" branch "$literal_branch" "$TOPIC_TIP" || exit 1
+git -C "$REPO" branch 'feature/v1&more' "$MAIN_TIP" || exit 1
+git -C "$REPO" branch "$literal_default" "$MAIN_TIP" || exit 1
+git -C "$REPO" branch release/v1 "$TOPIC_TIP" || exit 1
+git -C "$REPO" update-ref "refs/remotes/origin/$literal_default" "$MAIN_TIP" || exit 1
+git -C "$REPO" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$literal_default" || exit 1
+inventory=$(run_published "$REPO" "$INVENTORY")
+assignments=$(printf '%s\n' "$inventory" | grep -Fx -e "$(printf 'default=%q' "$literal_default")" \
+    -e "branch='$literal_branch'")
+literal_ids=$(VERSION=v1 run_published "$REPO" "$assignments
+$(doc_block_after '**Resolve both refs')")
+assert_eq "the inventoried literal candidate and default resolve to their own commit IDs" \
+    "$TOPIC_TIP $MAIN_TIP" "$literal_ids"
+assert_contains "5a lists the literal candidate's unique commit" \
+    "$(doc_probe "$REPO" "$literal_branch" "$literal_ids" "$FIVE_A")" "T2: unique work"
+
+# The short spelling of the remote default would now hide the unique commit.
+git -C "$REPO" update-ref refs/remotes/origin/release/v1 "$TOPIC_TIP" || exit 1
+assert_contains "explicit 5a excludes the literal remote default" \
+    "$(DEFAULT="$literal_default" VERSION=v1 doc_probe "$REPO" "$literal_branch" "$literal_ids" "$EXPLICIT_5A")" \
+    "T2: unique work"
+assert_contains "the merged inventory reads the literal local default" \
+    "$(VERSION=v1 run_published "$REPO" "$assignments
+$MERGED_CMD")" "main-holds-it"
+
+OPEN_QUERY=$(sed -n 's/^  `\(gh api .* -f state=open .*\)`$/\1/p' "$BRANCHES_MD")
+assert_eq "the open PR check sends the literal name as one query field" \
+    "state=open head=fixture:$literal_branch" \
+    "$(VERSION=v1 doc_probe "$REPO" "$literal_branch" "$literal_ids" "$OPEN_QUERY")"
+for query in "$(doc_block_after '#### MERGED PR BRANCHES')" "$ARM_4"; do
+    assert_eq "the merged PR check sends the literal name as one query field" \
+        "state=all head=fixture:$literal_branch" \
+        "$(VERSION=v1 doc_probe "$REPO" "$literal_branch" "$literal_ids" "$query")"
+done
+
+REPO="$MAIN_REPO"
+PR_MERGED_HEAD="$MAIN_PR_MERGED_HEAD"
+PR_LOOKUP_MODE="none"
+COMMIT_LOOKUP_MODE="none"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -1400,15 +1942,15 @@ fi
 
 MD="$(cat "$BRANCHES_MD")"
 assert_contains "branches.md documents the corrected 5a idiom" \
-    "$MD" 'git log --oneline <branch> --not <default> --remotes'
+    "$MD" 'git log --oneline "<branch-sha>" --not "<default-sha>" --remotes'
 assert_contains "branches.md documents a content-containment check" \
-    "$MD" 'git merge-tree --write-tree <default> <branch>'
+    "$MD" 'git merge-tree --write-tree "<default-sha>" "<branch-sha>"'
 # repo#103: the merged-PR arm is REST-backed. It is pinned by the jq that makes
 # it correct, not by a command name — REST's pulls endpoint has no
 # `state=merged`, so dropping the client-side filter would silently count
 # closed-but-unmerged PRs as landed and clear a branch that never merged.
 assert_contains "branches.md documents the merged-PR fallback over REST" \
-    "$MD" 'state=all&head={owner}:<branch>'
+    "$MD" '-f state=all -f "head=${owner:?}:${branch:?}"'
 assert_contains "branches.md filters merged-ness client-side" \
     "$MD" 'select(.merged_at != null)'
 assert_contains "branches.md explains why state=merged is unavailable" \
@@ -1428,11 +1970,11 @@ assert_contains "branches.md states errors are never SAFE" \
 
 # repo#97: patch-id arm, the REST form for new forge calls, and the -d/-D warning.
 assert_contains "branches.md documents the patch-id (git cherry) arm" \
-    "$MD" 'git cherry <default> <branch>'
+    "$MD" 'git cherry "<default-sha>" "<branch-sha>"'
 assert_contains "branches.md documents the patch-id limit for multi-commit squashes" \
     "$MD" 'matches none of them individually'
 assert_contains "branches.md gives the REST form for new forge calls" \
-    "$MD" 'gh api "repos/{owner}/{repo}/pulls?state=all&head={owner}:<branch>"'
+    "$MD" 'gh api "repos/{owner}/{repo}/pulls" -X GET -f state=all -f "head=${owner:?}:${branch:?}"'
 assert_contains "branches.md warns that -d is not the classifier" \
     "$MD" '`git branch -d` is not the classifier'
 assert_contains "branches.md warns that -D is not the fix for a -d refusal" \
@@ -1455,17 +1997,17 @@ assert_contains "branches.md's arm 4b only runs after arm 4 finds nothing" \
 assert_contains "branches.md's arm 4b names the pr-<N>-review motivating case" \
     "$MD" 'pr-<N>-review'
 assert_contains "branches.md's arm 4b keeps the same never-SAFE failure direction" \
-    "$MD" 'Same failure direction as every other arm: a non-zero exit, an unresolvable'
+    "$MD" 'Same failure direction as every other arm: a non-zero exit or unparseable'
 assert_contains "branches.md's arm 4b failure classifies 5c, not SAFE" \
-    "$MD" 'or unparseable output is 5c (`unverifiable: ...`), never SAFE.'
+    "$MD" 'output is 5c (`unverifiable: ...`), never SAFE.'
 
 # repo#1442: the same-name arm is tied to the commit a prune would delete. The
 # jq itself is pinned by RUNNING it (the same-name filter block above); these
 # pin what surrounds it, including where the tip comes from and why the head
 # condition is there.
 FLAT_MD="$(flatten "$BRANCHES_MD")"
-assert_contains "branches.md resolves the tip from the branch ref a prune deletes" \
-    "$MD" 'tip=$(git rev-parse --verify "refs/heads/<branch>")'
+assert_contains "branches.md's inventory resolves the tip from the branch ref a prune deletes" \
+    "$MD" 'tip=$(git rev-parse --verify "refs/heads/$branch")'
 assert_not_contains "branches.md no longer resolves the tip from a bare, ambiguous name" \
     "$MD" 'tip=$(git rev-parse <branch>)'
 assert_contains "branches.md's inventory counts a merged PR only at the current tip" \
@@ -1495,6 +2037,37 @@ assert_contains "branches.md ends a never-received tip at unique work" \
 assert_not_contains "branches.md no longer calls the missing-commit answer the failure direction" \
     "$MD" 'which is the failure'
 
+# repo#1470: every local check names the candidate and the default by the
+# commit IDs resolved from refs/heads/ at the start of step 5, never by short
+# name — Git resolves a short name against refs/tags/<name> first, so a tag
+# sharing the branch's name made 5a and arms 1-3 read the tag's commit. The
+# resolution and the commands are RUN against a fixture that carries the tags
+# (the same-named tag block above); these pin the text around them.
+assert_contains "branches.md resolves the candidate from its full ref before 5a" \
+    "$MD" 'branch_sha=$(git show-ref --verify --hash "refs/heads/$branch")'
+assert_contains "branches.md resolves the local default from its full ref before 5a" \
+    "$MD" 'default_sha=$(git show-ref --verify --hash "refs/heads/$default")'
+assert_contains "branches.md compares merge-tree's result with the resolved default's tree" \
+    "$MD" 'git rev-parse "<default-sha>^{tree}"'
+assert_contains "branches.md runs the exact-tree diff on the resolved IDs" \
+    "$MD" 'git diff --quiet "<default-sha>" "<branch-sha>"'
+assert_not_contains "branches.md no longer feeds 5a a short branch name" \
+    "$MD" 'git log --oneline <branch>'
+assert_not_contains "branches.md's containment check no longer takes short names" \
+    "$MD" 'git merge-tree --write-tree <default> <branch>'
+assert_not_contains "branches.md's patch-id arm no longer takes short names" \
+    "$MD" 'git cherry <default> <branch>'
+assert_contains "branches.md says Git resolves a short name to a tag before a branch" \
+    "$FLAT_MD" 'against `refs/tags/<name>` **before** `refs/heads/<name>`'
+assert_contains "branches.md sends an unresolved ref to 5c with its own reason" \
+    "$MD" '`unverifiable: cannot resolve refs/heads/<name>`'
+assert_contains "branches.md says a tag is no stand-in for a missing branch" \
+    "$MD" 'An identically named tag is not a stand-in'
+assert_contains "branches.md lists branch names from the full ref, not the shortened form" \
+    "$MD" "git for-each-ref --shell --format='branch=%(refname:lstrip=2)' refs/heads/"
+assert_contains "branches.md says why the shortened name is not used" \
+    "$MD" '`heads/<name>`'
+
 # repo#103: every forge read in this file goes through REST. `gh pr list` and
 # `gh issue view --json` are GraphQL-backed, and a rate-limited lookup here costs
 # a branch its verdict (5c: KEEP) — so a reintroduced GraphQL form is a
@@ -1510,7 +2083,7 @@ assert_contains "branches.md reaches issues over REST" \
 assert_contains "branches.md flags REST's lowercase issue state" \
     "$MD" 'lowercase'
 assert_contains "branches.md reaches open PRs over REST" \
-    "$MD" 'gh api "repos/{owner}/{repo}/pulls?state=open&head={owner}:<branch>"'
+    "$MD" 'gh api "repos/{owner}/{repo}/pulls" -X GET -f state=open -f "head=${owner:?}:${branch:?}"'
 
 # The tag vocabulary this suite emits must be published in branches.md, or the
 # report and the check have drifted apart.
@@ -1536,6 +2109,11 @@ if [[ -f "$RESET_MD" ]]; then
     else
         ok "reset.md does not duplicate the loss-check idiom"
     fi
+    # repo#1470: the local checks live in branches.md alone, so reset's prune
+    # inherits their resolved-ID form with no second copy to fall behind.
+    for cmd in 'merge-tree --write-tree' 'git cherry <' 'show-ref --verify'; do
+        assert_not_contains "reset.md owns no copy of the local checks ($cmd)" "$RESET" "$cmd"
+    done
     # repo#97: reset.md's final report must carry the tag through, so its branch
     # summary is not a bare "N deleted" that hides which rule applied.
     assert_contains "reset.md carries the per-branch tag into its report" \
