@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T06:05:55Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T11:45:36Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -26,6 +26,11 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#1514**: fix: match the copy installer pointer preview to apply *(held: champion merge-risk hold)*
 - **#1518**: docs(guard): record the line-continuation limit of the primary-checkout resolver *(held: champion merge-risk hold)*
 - **#1522**: fix(install): list only enabled symlinks in linked CLAUDE.md *(held: champion merge-risk hold)*
+- **#1536**: fix: publish read-only host version trees *(held: champion merge-risk hold)*
+- **#1537**: fix(guard): check checkout-write destinations in their shell context *(held: champion merge-risk hold)*
+- **#1538**: fix(guard): deny SQL DDL that echo or printf pipes to a client *(held: champion merge-risk hold)*
+- **#1542**: feat: cut releases on main from per-PR changelog files instead of a VERSION bump on each PR *(held: champion merge-risk hold)*
+- **#1543**: fix(guard): track a subshell written directly after a shell keyword *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -68,6 +73,7 @@ Issues currently being built (`loom:building`).
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference
 - **#1393**: Guard handling of whitespace in recursive storage commands
 - **#1415**: guard: document and test static command spelling limitations in the primary-checkout resolver
+- **#1427**: Remove the per-PR VERSION bump and CHANGELOG cut: 101 of 165 bump commits since 2026-11-09 re-bumped a version another PR took first
 - **#1436**: Keep a copy install from writing through dev-mode symlinks into the source clone
 - **#1458**: Preserve local files beside a stale Codex skill during resync
 - **#1460**: Detect and repair missing execute permissions during copy-mode resync
@@ -78,12 +84,16 @@ Issues currently being built (`loom:building`).
 - **#1512**: Copy installer preview says CLAUDE.md is skipped when commands are tracked and skills are ignored
 - **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink
 - **#1530**: install --host: the shared payload is writable by the user sessions run as, though the contract calls it read-only
+- **#1532**: Apply checkout-write policy consistently to the three reported fixture families
+- **#1539**: Reconcile the 43 remaining expected denials in the v0.29.61 Bash guard baseline
+- **#1545**: guard: tab-separated `ln` skips the worktree-confinement prefilter, so the write is never checked
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
+- **#1546**: fix(guard): accept a tab after ln in the worktree-confinement prefilter
 
 ## Approved (Awaiting Merge)
 
@@ -107,6 +117,11 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#1514**: fix: match the copy installer pointer preview to apply — closes #1512 *(held: champion merge-risk hold)*
 - **#1518**: docs(guard): record the line-continuation limit of the primary-checkout resolver — closes #1415 *(held: champion merge-risk hold)*
 - **#1522**: fix(install): list only enabled symlinks in linked CLAUDE.md — closes #1521 *(held: champion merge-risk hold)*
+- **#1536**: fix: publish read-only host version trees — closes #1530 *(held: champion merge-risk hold)*
+- **#1537**: fix(guard): check checkout-write destinations in their shell context — closes #1532 *(held: champion merge-risk hold)*
+- **#1538**: fix(guard): deny SQL DDL that echo or printf pipes to a client *(held: champion merge-risk hold)*
+- **#1542**: feat: cut releases on main from per-PR changelog files instead of a VERSION bump on each PR — closes #1427 *(held: champion merge-risk hold)*
+- **#1543**: fix(guard): track a subshell written directly after a shell keyword — closes #1539 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -169,12 +184,14 @@ Issues carrying `loom:curated`.
 - **#1512**: Copy installer preview says CLAUDE.md is skipped when commands are tracked and skills are ignored *(curated)*
 - **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink *(curated)*
 - **#1530**: install --host: the shared payload is writable by the user sessions run as, though the contract calls it read-only *(curated)*
-- **#1531**: Record the complete release baseline for the Bash guard compatibility corpus *(curated)*
 - **#1532**: Apply checkout-write policy consistently to the three reported fixture families *(curated)*
+- **#1533**: Reconcile the reported recursive-delete and SQL decisions with canonical guard policy *(curated)* *(held)*
+- **#1539**: Reconcile the 43 remaining expected denials in the v0.29.61 Bash guard baseline *(curated)*
+- **#1545**: guard: tab-separated `ln` skips the worktree-confinement prefilter, so the write is never checked *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#1427**: Remove the per-PR VERSION bump and CHANGELOG cut: 101 of 165 bump commits since 2026-11-09 re-bumped a version another PR took first *(hermit)* *(held)*
+_None._
 
 ## Epics
 
@@ -184,15 +201,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 18 |
+| Operator merge-risk holds | 23 |
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 21 |
-| Held, no other bucket | 29 |
-| PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 18 |
-| Curated | 59 |
-| Architect / Hermit proposals | 1 |
+| In Progress (`loom:building`) | 25 |
+| Held, no other bucket | 30 |
+| PRs awaiting review | 2 |
+| Approved PRs awaiting merge | 23 |
+| Curated | 61 |
+| Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
