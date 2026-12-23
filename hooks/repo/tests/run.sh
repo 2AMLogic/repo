@@ -750,6 +750,11 @@ add_suite "test-changelog-version-heading.sh" \
     "bash" 3 "CHANGELOG heading per VERSION" \
     "-- CHANGELOG heading per VERSION (delegated suite) --"
 
+add_suite "test-cut-release.sh" \
+    "$REPO_TOP/commands/repo/tests/test-cut-release.sh" \
+    "bash" 18 "release cut on main" \
+    "-- cut-release.sh release cut on main (delegated suite) --"
+
 add_suite "test-deps-security-updates-paused.sh" \
     "$REPO_TOP/commands/repo/tests/test-deps-security-updates-paused.sh" \
     "bash" 1 "deps security-updates paused state" \
