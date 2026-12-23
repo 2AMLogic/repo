@@ -35,8 +35,9 @@
 # cuts at the highest level any pending file asks for (patch when none does),
 # and an explicit level is never raised. Pending files that could not be
 # folded (no `## Unreleased` heading to cut) stay in changelog.d/ for the next
-# cut and are named on stderr. Any other file under changelog.d/ stops the
-# bump before anything is written: nothing there may go unread.
+# cut and are named on stderr. Anything else under changelog.d/ — another file
+# name, a hidden file, a directory, a symbolic link, an unreadable file — stops
+# the bump before anything is written: nothing there may go unread.
 #
 # Committing: `bump` and `set` then stage VERSION, package.json, the folded
 # changelog files' deletions and (when present) CHANGELOG.md, and commit only
@@ -148,22 +149,42 @@ resolve_commit_mode() {
 # pending_changelog_files: print the pending changelog files, one path per
 # line, in file-name order under the C locale — the order does not follow the
 # caller's locale, so two machines fold the same release the same way. Prints
-# nothing when changelog.d/ is absent or empty. Fails, naming the file, when
-# something under changelog.d/ is not a *.md changelog file.
+# nothing when changelog.d/ is absent or empty. Fails, naming the entry, when
+# something under changelog.d/ is not a changelog file the fold can read and
+# then remove: by then VERSION and package.json have been written, so an entry
+# that fails there leaves a half-made release behind.
 pending_changelog_files() (
-  [ -d "$CHANGELOG_DIR" ] || return 0
+  [ -e "$CHANGELOG_DIR" ] || [ -L "$CHANGELOG_DIR" ] || return 0
+  if [ -L "$CHANGELOG_DIR" ] || ! [ -d "$CHANGELOG_DIR" ] \
+     || ! [ -r "$CHANGELOG_DIR" ] || ! [ -w "$CHANGELOG_DIR" ] || ! [ -x "$CHANGELOG_DIR" ]; then
+    echo "version.sh: changelog.d is not a directory this script can read and write" >&2
+    return 1
+  fi
   LC_ALL=C
   export LC_ALL
-  local f
+  # dotglob: a hidden entry is an entry like any other. nullglob rather than an
+  # existence test, which a dangling symbolic link would fail unnoticed.
+  shopt -s dotglob nullglob
+  local f name why
   for f in "$CHANGELOG_DIR"/*; do
-    [ -e "$f" ] || continue
-    case "${f##*/}" in
-      *.md) printf '%s\n' "$f" ;;
-      *)
-        echo "version.sh: not a changelog file: changelog.d/${f##*/} — changelog.d/ holds a pull request's entries only (<name>.md, or <name>.minor.md / <name>.major.md to ask for a higher release level)" >&2
-        return 1
+    name="${f##*/}"
+    why=""
+    case "$name" in
+      .*) why="a hidden file" ;;
+      *$'\n'*) why="its name holds a line break" ;;
+      *.md)
+        if [ -L "$f" ]; then why="a symbolic link"
+        elif ! [ -f "$f" ]; then why="not a regular file"
+        elif ! [ -r "$f" ]; then why="not readable"
+        fi
         ;;
+      *) why="its name does not end in .md" ;;
     esac
+    if [ -n "$why" ]; then
+      echo "version.sh: not a changelog file: changelog.d/$name ($why) — changelog.d/ holds a pull request's entries only (<name>.md, or <name>.minor.md / <name>.major.md to ask for a higher release level)" >&2
+      return 1
+    fi
+    printf '%s\n' "$f"
   done
 )
 

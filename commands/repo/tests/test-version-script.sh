@@ -584,6 +584,83 @@ assert_eq "bump auto rejects an unknown flag" "2" "$RUN_RC"
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- case 17: an entry the fold cannot use refuses the bump before anything is written (#1427) --"
+# ---------------------------------------------------------------------------
+# assert_entry_refused <label> <entry>: bump and set both refuse, name <entry>
+# and leave the committed fixture exactly as it was.
+assert_entry_refused() {
+    local before sub
+    git -C "$REPO" add -A
+    git -C "$REPO" commit -q -m "add the entry under test"
+    before="$(commit_count "$REPO")"
+    for sub in "bump auto" "set 5.0.0"; do
+        # shellcheck disable=SC2086  # the subcommand and its argument
+        run_vs "$REPO" $sub
+        assert_eq "$1: $sub exits 2" "2" "$RUN_RC"
+        assert_contains "$1: $sub names the entry" "$RUN_ERR" "$2"
+        assert_eq "$1: $sub leaves the tree clean" "" "$(git -C "$REPO" status --porcelain)"
+        assert_eq "$1: $sub creates no commit" "$before" "$(commit_count "$REPO")"
+    done
+}
+
+build_pending "case17-directory" "1-a"
+mkdir -p "$REPO/changelog.d/entry.md"
+echo "- nested" > "$REPO/changelog.d/entry.md/a.md"
+assert_entry_refused "a directory named like an entry" "changelog.d/entry.md"
+
+build_pending "case17-hidden" "1-a"
+: > "$REPO/changelog.d/.gitkeep"
+assert_entry_refused "a hidden file" "changelog.d/.gitkeep"
+
+build_pending "case17-hidden-md" "1-a"
+echo "- hidden" > "$REPO/changelog.d/.2-b.md"
+assert_entry_refused "a hidden .md file" "changelog.d/.2-b.md"
+
+build_pending "case17-symlink" "1-a"
+ln -s ../VERSION "$REPO/changelog.d/2-b.md"
+assert_entry_refused "a symbolic link" "changelog.d/2-b.md"
+
+build_pending "case17-dangling" "1-a"
+ln -s nowhere "$REPO/changelog.d/2-b.md"
+assert_entry_refused "a dangling symbolic link" "changelog.d/2-b.md"
+
+build_pending "case17-line-break" "1-a"
+echo "- entry" > "$REPO/changelog.d/"$'2\nb.md'
+assert_entry_refused "a name with a line break" "line break"
+
+build_pending "case17-not-a-directory"
+rm -rf "$REPO/changelog.d"
+echo "- entry" > "$REPO/changelog.d"
+assert_entry_refused "changelog.d is a file" "changelog.d is not a directory"
+
+build_pending "case17-linked-directory" "1-a"
+git -C "$REPO" mv changelog.d entries
+ln -s entries "$REPO/changelog.d"
+assert_entry_refused "changelog.d is a symbolic link" "changelog.d is not a directory"
+
+# Root reads whatever the mode says, so these two need an ordinary user.
+if [[ "$(id -u)" -ne 0 ]]; then
+    build_pending "case17-unreadable" "1-a" "2-b"
+    git -C "$REPO" config core.fileMode false
+    chmod 000 "$REPO/changelog.d/2-b.md"
+    run_vs "$REPO" bump auto
+    chmod 644 "$REPO/changelog.d/2-b.md"
+    assert_eq "an unreadable entry: bump exits 2" "2" "$RUN_RC"
+    assert_contains "an unreadable entry is named" "$RUN_ERR" "changelog.d/2-b.md"
+    assert_eq "an unreadable entry leaves the tree clean" "" "$(git -C "$REPO" status --porcelain)"
+
+    build_pending "case17-unreadable-directory" "1-a"
+    chmod 000 "$REPO/changelog.d"
+    run_vs "$REPO" bump auto
+    chmod 755 "$REPO/changelog.d"
+    assert_eq "an unreadable changelog.d: bump exits 2" "2" "$RUN_RC"
+    assert_eq "an unreadable changelog.d leaves the tree clean" "" "$(git -C "$REPO" status --porcelain)"
+else
+    skip "unreadable entries (running as root)"
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "========================================="
 echo "  Total:  $TOTAL"
 printf "  ${GREEN}Passed${NC}: %s\n" "$PASS"
