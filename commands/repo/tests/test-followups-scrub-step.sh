@@ -322,6 +322,11 @@ done
 
 assert_contains "step 3c reads the source repo's own CLAUDE.md" "$FOLLOWUPS" \
     "this repo's root \`CLAUDE.md\`"
+# repo#1144: AGENTS.md and GEMINI.md are instruction files too (Antigravity
+# CLI and other AGENTS.md-aware runtimes read them in place of CLAUDE.md), so a
+# repo that states its firewall in either must still trip the advisory warning.
+assert_contains "step 3c also reads AGENTS.md" "$FOLLOWUPS" "\`AGENTS.md\`"
+assert_contains "step 3c also reads GEMINI.md" "$FOLLOWUPS" "\`GEMINI.md\`"
 assert_contains "step 3c honors a structured opt-in in .repo/scrub.toml" "$FOLLOWUPS" \
     "structured opt-in in \`.repo/scrub.toml\`"
 

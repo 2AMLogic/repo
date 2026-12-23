@@ -65,7 +65,11 @@ mkdir -p "$STUB_DIR" "$F"
 write_root()      { printf '%s' "$2" >"$F/root-$(keysafe "$1").json"; }          # <fullname> <json>
 write_forks()     { printf '%s' "$2" >"$F/forks-$(keysafe "$1").json"; }         # <fullname> <json array>
 write_readme()    { printf '%s' "$(b64 "$2")" >"$F/readme-$(keysafe "$1").txt"; } # <fullname> <plaintext first line>
-write_contents()  { printf '%s' "$(b64 "$3")" >"$F/contents-$(keysafe "$1")-$(keysafe "$2").txt"; } # <fullname> <path> <plaintext>
+write_contents_json() { printf '%s' "$3" >"$F/contents-$(keysafe "$1")-$(keysafe "$2?ref=${4:-main}").json"; } # <fullname> <encoded path> <json> [encoded ref]
+write_contents() { # <fullname> <encoded path> <plaintext> [encoded ref]
+    write_contents_json "$1" "$2" "$(jq -cn --arg text "$3" \
+        '{type:"file",size:($text|utf8bytelength),encoding:"base64",content:($text|@base64)}')" "${4:-main}"
+}
 write_search()    { printf '%s' "$2" >"$F/search-$1.json"; }                      # <description|readme> <json array of fork objects>
 
 reset_fixtures() {
@@ -124,16 +128,34 @@ case "$1" in
         exit 0
         ;;
       *"/contents/"*"?ref="*)
+        printf '%s\n' "$path" >>"$F/contents-requests"
         rest="${path#*/contents/}"
-        filepath="${rest%%\?*}"
         fn="${path#repos/}"; fn="${fn%%/contents/*}"
-        canned="$F/contents-$(keysafe "$fn")-$(keysafe "$filepath").txt"
+        canned="$F/contents-$(keysafe "$fn")-$(keysafe "$rest").json"
+        include="${3:-}"
+        headers() {
+          if [[ "$include" == --include ]]; then
+            printf 'HTTP/2.0 %s\nContent-Type: application/json\r\n\r\n' "$1"
+          fi
+        }
+        if [[ -f "$canned.unavailable" ]]; then
+          headers "503 Service Unavailable"
+          echo '{"message":"Service Unavailable"}'
+          echo "gh: Service Unavailable (HTTP 503)" >&2
+          exit 1
+        fi
         if [[ ! -f "$canned" ]]; then
+          headers "404 Not Found"
+          if [[ -f "$canned.bodyless" ]]; then
+            echo "gh: HTTP 404" >&2
+            exit 1
+          fi
+          echo '{"message":"Not Found"}'
           echo "gh: Not Found (HTTP 404)" >&2
           exit 1
         fi
-        b64="$(cat "$canned")"
-        jq -n --arg c "$b64" '{content:$c, encoding:"base64", type:"file"}'
+        headers "200 OK"
+        cat "$canned"
         exit 0
         ;;
       "search/repositories?q="*)
@@ -258,9 +280,33 @@ assert_contains "finding is marked unremediable" "$RUN_OUT" '"remediable":false'
 assert_contains "finding's recommended action is outreach" "$RUN_OUT" '"recommended_action":"outreach"'
 
 run_rsf sweep root/repo --path secrets.txt
+assert_eq "confirmed content in text mode -> exit 1" "1" "$RUN_RC"
 assert_contains "text mode: UNREMEDIABLE framing present" "$RUN_ERR" "UNREMEDIABLE"
 assert_contains "text mode: names the fork and its owner" "$RUN_ERR" "leaker/repo"
 assert_contains "text mode: recommends contacting the owner" "$RUN_ERR" "contact leaker"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- literal paths and default branch in Contents requests --"
+# ---------------------------------------------------------------------------
+reset_fixtures
+write_root "root/repo" "$(fork_obj "root/repo" "root")"
+write_forks "root/repo" "$(fork_obj "other/fork" "other" "release/a&b" | json_array)"
+write_contents "other/fork" "docs/item%231.txt" "data" "release%2Fa%26b"
+write_contents "other/fork" "docs/sub%20dir/100%25.txt" "more data" "release%2Fa%26b"
+run_rsf sweep root/repo --path 'docs/item#1.txt' --path 'docs/sub dir/100%.txt' --json
+assert_eq "encoded paths found on the default branch -> exit 1" "1" "$RUN_RC"
+assert_eq "JSON findings retain both literal paths" '["docs/item#1.txt","docs/sub dir/100%.txt"]' \
+    "$(jq -c '[.findings[].path]' <<<"$RUN_OUT")"
+assert_eq "Contents endpoints encode each component and the ref" \
+    $'repos/other/fork/contents/docs/item%231.txt?ref=release%2Fa%26b\nrepos/other/fork/contents/docs/sub%20dir/100%25.txt?ref=release%2Fa%26b' \
+    "$(cat "$F/contents-requests")"
+
+run_rsf sweep root/repo --path 'docs/missing#1.txt' --json
+assert_eq "correctly addressed missing path -> exit 0" "0" "$RUN_RC"
+assert_eq "absent path has no findings" '[]' "$(jq -c '.findings' <<<"$RUN_OUT")"
+assert_eq "Contents request for the absent path" 'repos/other/fork/contents/docs/missing%231.txt?ref=release%2Fa%26b' \
+    "$(tail -n 1 "$F/contents-requests")"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -275,9 +321,52 @@ run_rsf sweep root/repo --path secrets.txt --json
 assert_eq "fork without the content -> exit 0 (not a finding)" "0" "$RUN_RC"
 assert_contains "JSON: one candidate checked" "$RUN_OUT" '"candidates_checked":1'
 assert_contains "JSON: no findings" "$RUN_OUT" '"findings":[]'
+assert_eq "404 completes the lookup" "[]" "$(jq -c '.incomplete_lookups' <<<"$RUN_OUT")"
 
 run_rsf sweep root/repo --path secrets.txt
+assert_eq "missing content in text mode -> exit 0" "0" "$RUN_RC"
 assert_contains "text mode: explicitly says not a finding" "$RUN_ERR" "Not a finding"
+
+touch "$F/contents-$(keysafe "clean-fork/repo")-$(keysafe "missing.txt?ref=main").json.bodyless"
+run_rsf sweep root/repo --path missing.txt --json
+assert_eq "404 with an empty response body -> exit 0" "0" "$RUN_RC"
+assert_eq "bodyless 404 completes the lookup without a finding" '[[],[]]' \
+    "$(jq -c '[.findings,.incomplete_lookups]' <<<"$RUN_OUT")"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- failed contents lookup, alone and alongside a confirmed match --"
+# ---------------------------------------------------------------------------
+reset_fixtures
+write_root "root/repo" '{"owner":{"login":"root"}}'
+write_forks "root/repo" "$(fork_obj "flaky/repo" "flaky" | json_array)"
+touch "$F/contents-$(keysafe "flaky/repo")-$(keysafe "failed.txt?ref=main").json.unavailable"
+run_rsf sweep root/repo --path failed.txt --json
+assert_eq "503 -> exit 2" "2" "$RUN_RC"
+assert_eq "failed path is never a finding" "[]" "$(jq -c '.findings' <<<"$RUN_OUT")"
+assert_eq "JSON identifies the failed fork and path" '[["flaky/repo","failed.txt"]]' \
+    "$(jq -c '[.incomplete_lookups[] | [.fork,.path]]' <<<"$RUN_OUT")"
+
+run_rsf sweep root/repo --path failed.txt
+assert_eq "503 in text mode -> exit 2" "2" "$RUN_RC"
+assert_contains "text report marks the sweep inconclusive" "$RUN_ERR" "INCONCLUSIVE"
+assert_contains "text report names the affected fork" "$RUN_ERR" "flaky/repo"
+assert_contains "text report names the failed path" "$RUN_ERR" "failed.txt"
+assert_not_contains "failed lookup suppresses the clean summary" "$RUN_ERR" "Not a finding"
+
+write_contents "flaky/repo" "found.txt" "confirmed content"
+run_rsf sweep root/repo --path failed.txt --path found.txt --json
+assert_eq "503 plus a match -> exit 2" "2" "$RUN_RC"
+assert_eq "JSON retains the subsequent match" '[["flaky/repo","found.txt"]]' \
+    "$(jq -c '[.findings[] | [.fork,.path]]' <<<"$RUN_OUT")"
+assert_eq "JSON retains the failed lookup" '[["flaky/repo","failed.txt"]]' \
+    "$(jq -c '[.incomplete_lookups[] | [.fork,.path]]' <<<"$RUN_OUT")"
+
+run_rsf sweep root/repo --path failed.txt --path found.txt
+assert_eq "mixed text report -> exit 2" "2" "$RUN_RC"
+assert_contains "mixed text report marks the sweep inconclusive" "$RUN_ERR" "INCONCLUSIVE"
+assert_contains "mixed text report names the failed path" "$RUN_ERR" "failed.txt"
+assert_contains "mixed text report retains the finding" "$RUN_ERR" "carries found.txt at HEAD"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -296,6 +385,20 @@ write_contents "hasfile/repo" "README.md" "oops committed API_KEY_12345 in here"
 run_rsf sweep root/repo --path README.md --pattern 'API_KEY_[0-9]+' --json
 assert_eq "path present and pattern matches -> exit 1" "1" "$RUN_RC"
 assert_contains "finding recorded for the matching fork" "$RUN_OUT" '"fork":"hasfile/repo"'
+
+write_contents_json "hasfile/repo" "large.txt" '{"type":"file","size":1080873,"encoding":"none","content":""}'
+write_contents_json "hasfile/repo" "folder" '[{"type":"file","name":"child.txt"}]'
+write_contents "hasfile/repo" "empty.txt" ""
+run_rsf sweep root/repo --path folder --path empty.txt --path large.txt --path README.md --pattern 'API_KEY_[0-9]+' --json
+assert_eq "omitted file bytes prevent the pattern check -> exit 2" "2" "$RUN_RC"
+assert_eq "only the file with omitted bytes is incomplete" '[["hasfile/repo","large.txt"]]' \
+    "$(jq -c '[.incomplete_lookups[] | [.fork,.path]]' <<<"$RUN_OUT")"
+assert_eq "pattern check retains the confirmed match" '["README.md"]' "$(jq -c '[.findings[].path]' <<<"$RUN_OUT")"
+
+run_rsf sweep root/repo --path folder --path empty.txt --path large.txt --json
+assert_eq "nonempty file metadata confirms the path without a pattern -> exit 1" "1" "$RUN_RC"
+assert_eq "only the nonempty file is a path-only finding" '[["large.txt"],[]]' \
+    "$(jq -c '[[.findings[].path],.incomplete_lookups]' <<<"$RUN_OUT")"
 
 # ---------------------------------------------------------------------------
 echo ""

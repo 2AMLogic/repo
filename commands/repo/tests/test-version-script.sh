@@ -432,6 +432,39 @@ assert_contains "usage documents the --tag refusal" "$HEADER" "REJECTED"
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- case 15: tagged version commits preserve unrelated staged and unstaged edits --"
+# ---------------------------------------------------------------------------
+for sub in bump set; do
+    build_repo "case15-$sub" "1.2.3"
+    printf '## Unreleased\n' > "$REPO/CHANGELOG.md"
+    printf 'original\n' > "$REPO/notes.txt"
+    git -C "$REPO" add CHANGELOG.md notes.txt
+    git -C "$REPO" commit -q -m "add changelog and notes"
+
+    printf 'staged edit\n' > "$REPO/notes.txt"
+    git -C "$REPO" add notes.txt
+    printf 'unstaged edit\n' >> "$REPO/notes.txt"
+    staged_blob="$(git -C "$REPO" rev-parse :notes.txt)"
+    worktree_blob="$(git -C "$REPO" hash-object notes.txt)"
+
+    if [[ "$sub" == "bump" ]]; then
+        run_vs "$REPO" bump patch --tag
+    else
+        run_vs "$REPO" set 1.2.4 --tag
+    fi
+    assert_eq "$sub --tag succeeds with unrelated staged work" "0" "$RUN_RC"
+    assert_eq "$sub creates an annotated tag" "tag" "$(git -C "$REPO" cat-file -t v1.2.4)"
+    assert_eq "$sub tags the new HEAD" "$(git -C "$REPO" rev-parse HEAD)" \
+        "$(git -C "$REPO" rev-parse 'v1.2.4^{commit}')"
+    assert_eq "$sub commits only the version files" $'CHANGELOG.md\nVERSION\npackage.json' \
+        "$(git -C "$REPO" diff --name-only v1.2.4^ v1.2.4)"
+    assert_eq "$sub leaves the notes staged" "notes.txt" "$(staged_files "$REPO")"
+    assert_eq "$sub preserves the staged notes" "$staged_blob" "$(git -C "$REPO" rev-parse :notes.txt)"
+    assert_eq "$sub preserves the unstaged notes" "$worktree_blob" "$(git -C "$REPO" hash-object notes.txt)"
+done
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "========================================="
 echo "  Total:  $TOTAL"
 printf "  ${GREEN}Passed${NC}: %s\n" "$PASS"

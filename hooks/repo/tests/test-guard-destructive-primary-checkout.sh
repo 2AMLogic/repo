@@ -1534,6 +1534,20 @@ for reader in 'pwd' 'git status --short'; do
     assert_file_restore "$reader && git checkout source -- docs/*.md" first
     assert_file_restore "$reader && git checkout source --pathspec-from-file=docs/root-paths" first
 done
+assert_allow_env "quoted cd preserves a path-list restore from the new directory" "$AGENT" \
+    '"cd" docs && "git" checkout source --pathspec-from-file=paths' "$restore_repo"
+assert_allow_env "escaped cd preserves a path-list restore from the new directory" "$AGENT" \
+    '\cd -- docs && git checkout source --pathspec-from-file=paths' "$restore_repo"
+assert_allow_env "quoted git status preserves a glob restore" "$AGENT" \
+    '"git" status --short && "git" checkout source -- docs/*.md' "$restore_repo"
+assert_allow_env "escaped git and quoted status preserve a glob restore" "$AGENT" \
+    'gi\t "status" --short && git checkout source -- docs/*.md' "$restore_repo"
+assert_allow_env "quoted status with a bare executable preserves a glob restore" "$AGENT" \
+    'git "status" --short && "git" checkout source -- docs/*.md' "$restore_repo"
+assert_deny_env "redirected quoted cd cannot establish a path-list restore" "$AGENT" \
+    '"cd" docs 2>probe.log && "git" checkout source --pathspec-from-file=paths' "$restore_repo"
+assert_deny_env "redirected quoted status cannot establish a path-list restore" "$AGENT" \
+    '"git" status --short 2>probe.log && "git" checkout source --pathspec-from-file=docs/root-paths' "$restore_repo"
 assert_file_restore 'pwd; git status -s && cd docs && pwd -P && git checkout source --pathspec-from-file=paths' first
 assert_file_restore 'command -v git && printf "%s\n" progress && git status -sb -- docs && git checkout source -- docs/*.md' first
 assert_deny_env "a literal non-ASCII ref alone still switches branches" "$AGENT" 'git checkout révision' "$restore_repo"
@@ -2755,6 +2769,181 @@ pc_verdict allow "case arm: git checkout main in an arm is allowed" \
 pc_verdict allow "the word case as an argument opens no case: a read-only git log is allowed" \
     'git log --grep case --oneline' "$PC_REPO" "$AGENT"
 unset _pc_case
+
+# The same arm with no blank between the pattern list and its first command
+# (repo#1321). The scanner above reads that arm as it reads the spaced one,
+# but the candidate grep that decides whether the scanner runs at all did not
+# know the ")" that ends a pattern list as a command boundary, so `*)git
+# commit` never reached it. Only the guard's verdict is checked.
+PC_CASE_GLUED=(
+    'case $x in *)git commit -m x ;; esac'
+    'case $x in a)git commit -m x ;; esac'
+    'case $x in (a|b)git commit -m x ;; esac'
+    'case $x in @(a|b))git commit -m x ;; esac'
+    'case $x in z) echo ;; b)git commit -m x ;; esac'
+    'echo "$(case $x in *)git commit -m x;;esac)"'
+    'case $x in *)git switch other ;; esac'
+    'case $x in *)gh pr checkout 5 ;; esac'
+    $'case $x in\n*)git commit -m x ;;\nesac'
+    'case $x in *)git commit -m x | cat ;; esac'
+    'echo "$(case $x in *)git commit -m x ;;& b) y ;; esac)"'
+    'case $x in a) case $y in b)git commit -m x ;; esac ;; esac'
+    'echo "$(echo "$(case $x in *)git commit -m x ;; esac)")"'
+    $'x="$(case $x in\n  a) y ;;\n  *)git commit -m x ;;\nesac)"'
+)
+for _pc_case in "${PC_CASE_GLUED[@]}"; do
+    pc_verdict deny "glued case arm: ${_pc_case//$'\n'/\\n} is denied in the primary checkout" "$_pc_case" "$PC_REPO" "$AGENT"
+    pc_verdict allow "glued case arm: ${_pc_case//$'\n'/\\n} is allowed in a linked worktree" "$_pc_case" "$PC_WT" "$AGENT"
+done
+# The glued arm gets the policy the spaced one has: harmless commands stay
+# allowed, a launcher or a `-C` still names the checkout it acts on, and text
+# that only mentions the glued shape is data.
+pc_verdict allow "glued case arm control: quoted mutation text in a glued arm is allowed" \
+    "case \$x in *)echo 'git commit -m x' ;; esac" "$PC_REPO" "$AGENT"
+pc_verdict allow "glued case arm control: a read-only git command in a glued arm is allowed" \
+    'case $x in *)git rev-parse HEAD ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict allow "glued case arm control: git checkout main in a glued arm is allowed" \
+    'case $x in a)git checkout main ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict allow "glued case arm control: a file restore in a glued arm is allowed" \
+    'case $x in a)git checkout -- somefile ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "glued case arm control: a live substitution in a glued arm is denied" \
+    'case $x in *)echo "$(git commit -m x)" ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "glued case arm control: a later command in a glued arm is still denied" \
+    'case $x in *)echo hi; git commit -m x ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "glued case arm control: the command of a glued arm behind a launcher is denied" \
+    'case $x in *)timeout 5 git commit -m x ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "glued case arm control: git -C <primary> in a glued arm is denied from a worktree cwd" \
+    "case \$x in *)git -C $PC_REPO commit -m x ;; esac" "$PC_WT" "$AGENT"
+pc_verdict allow "glued case arm control: double-quoted text naming the glued shape is inert" \
+    'echo "a)git commit -m z"' "$PC_REPO" "$AGENT"
+pc_verdict allow "glued case arm control: single-quoted text naming the glued gh shape is inert" \
+    "echo 'a)gh pr checkout 7'" "$PC_REPO" "$AGENT"
+pc_verdict allow "glued case arm control: an argument of a plain command naming the glued shape is inert" \
+    "grep ')git commit' file" "$PC_REPO" "$AGENT"
+# The boundary the report isolates: the ")" before the command, not the ";;"
+# after it, a tab or a newline.
+pc_verdict deny "case arm control: glue at the ;; is still denied" \
+    'case $x in *) git commit -m x;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm control: glue at the ;; and the esac is still denied" \
+    'case $x in *) git commit -m x ;;esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm control: a tab after the pattern list is still denied" \
+    $'case $x in *)\tgit commit -m x ;; esac' "$PC_REPO" "$AGENT"
+pc_verdict deny "case arm control: a newline after the pattern list is still denied" \
+    $'case $x in *)\ngit commit -m x ;;\nesac' "$PC_REPO" "$AGENT"
+unset _pc_case
+
+# --- repo#1409: a command word spelled with quotes or backslashes ---
+# bash removes a backslash, an empty quote pair and a quote pair inside a word
+# before it looks the command up, so each spelling below runs the same git
+# command as its bare form, and each was allowed in the primary checkout: the
+# candidate grep matched the bare letters only, and the resolver compared the
+# executable and the subcommand as they were spelled. The candidate gates now
+# admit the spellings and the resolver reads both words with their quotes and
+# backslashes removed. Only the guard's verdict is checked: nothing here runs
+# the command under test. Every primary row has a linked-worktree control.
+PC_DISGUISED=(
+    '\git commit -m x'
+    '""git commit -m x'
+    "'git' commit -m x"
+    '"git" commit -m x'
+    'g""it commit -m x'
+    "g''it commit -m x"
+    'gi\t commit -m x'
+    'git"" commit -m x'
+    'git "commit" -m x'
+    'git comm\it -m x'
+    '\gh pr checkout 5'
+    '""gh pr checkout 5'
+    '\git checkout other'
+    '\git switch other'
+    '\gh "pr" checkout 5'
+    '\gh pr "checkout" 5'
+    'gh "pr" "checkout" 5'
+    '\gh pr ch\eckout 5'
+    '\gh --repo o/r "pr" checkout 5'
+    '\git checkout -b x'
+    '\git "switch" other'
+    '\git switch -c x'
+    'git "checkout" other'
+    'X=1 \git commit -m x'
+    'if true; then \git commit -m x; fi'
+    '{ \git commit -m x; }'
+    '(\git commit -m x)'
+    '! \git commit -m x'
+    'echo hi&&\git commit -m x'
+    'timeout 5 \git commit -m x'
+    'nohup "git" commit -m x'
+    'time gi\t commit -m x'
+    'xargs -I{} \git commit -m x <<< a'
+    'diff <(\git commit -m x) f'
+    'echo "$(\git commit -m x)"'
+    'git"" commit -m x 2>&1'
+    '\git commit -m "a b"'
+    '\git commit -m "$(date)"'
+)
+for _pc_cmd in "${PC_DISGUISED[@]}"; do
+    pc_verdict deny "quoted command word: $_pc_cmd is denied in the primary checkout" "$_pc_cmd" "$PC_REPO" "$AGENT"
+    pc_verdict allow "quoted command word: $_pc_cmd is allowed in a linked worktree" "$_pc_cmd" "$PC_WT" "$AGENT"
+done
+# A decoded executable still resolves its cwd: the -C selector, a cd before it,
+# and a cd that is itself decoded.
+pc_verdict deny "quoted command word: \\git -C <primary> commit from a worktree cwd is denied" \
+    "\\git -C $PC_REPO commit -m x" "$PC_WT" "$AGENT"
+pc_verdict allow "quoted command word: \\git -C <worktree> commit from the primary cwd is allowed" \
+    "\\git -C $PC_WT commit -m x" "$PC_REPO" "$AGENT"
+pc_verdict deny "quoted command word: cd <primary> && \\git commit from a worktree cwd is denied" \
+    "cd $PC_REPO && \\git commit -m x" "$PC_WT" "$AGENT"
+pc_verdict allow "quoted command word: cd <worktree> && \\git commit from the primary cwd is allowed" \
+    "cd $PC_WT && \\git commit -m x" "$PC_REPO" "$AGENT"
+pc_verdict deny "quoted command word: \\cd <primary> && git commit from a worktree cwd is denied" \
+    "\\cd $PC_REPO && git commit -m x" "$PC_WT" "$AGENT"
+pc_verdict allow "quoted command word: \\cd <worktree> && git commit from the primary cwd is allowed" \
+    "\\cd $PC_WT && git commit -m x" "$PC_REPO" "$AGENT"
+pc_verdict deny "quoted command word: \"cd\" <primary> && 'git' comm\\it from a worktree cwd is denied" \
+    "\"cd\" $PC_REPO && 'git' comm\\it -m x" "$PC_WT" "$AGENT"
+pc_verdict deny "quoted command word: cd <primary> && \\gh pr checkout from a worktree cwd is denied" \
+    "cd $PC_REPO && \\gh pr checkout 5" "$PC_WT" "$AGENT"
+# Inert text: a word that is only an argument stays one.
+pc_verdict allow "quoted command word: single-quoted text mentioning \\git commit is inert" \
+    "echo '\\git commit -m x'" "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: a quoted word ending next to git commit is inert" \
+    'echo "a ""git commit"' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: a backslash inside quoted text is inert" \
+    'echo "git comm\it -m x"' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: a decoded executable given to echo as an argument is inert" \
+    'echo \git commit -m x' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: a decoded echo does not make its arguments commands" \
+    '\echo git commit -m x' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: read-only git behind a backslash is allowed" \
+    '\git status' "$PC_REPO" "$AGENT"
+# The policy of the bare spelling: help, a file restore, the default branch.
+pc_verdict allow "quoted command word: \\git commit --help is allowed" '\git commit --help' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: a quoted subcommand with -h is allowed" '\git "commit" -h' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: \\gh pr checkout --help is allowed" '\gh pr checkout --help' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: a quoted gh subcommand with --help is allowed" \
+    '\gh pr "checkout" --help' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: \\gh --help pr checkout is allowed" '\gh --help pr checkout' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: a file restore is allowed" '\git checkout -- somefile' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: a quoted path restore is allowed" '\git checkout -- "space file"' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: a quoted subcommand restoring a file is allowed" \
+    '\git "checkout" -- somefile' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: a backslashed path operand restores a file" \
+    'git checkout -- somefi\le' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: a backslashed return to the default branch is allowed" \
+    '\git checkout main' "$PC_REPO" "$AGENT"
+# Recorded limits (the resolver's header): a command word that still needs a
+# runtime expansion, ANSI-C quoting the decoder does not read, and a prefix
+# word (keyword or launcher) in a quoted spelling are not recognised, and keep
+# the verdict they had.
+pc_verdict allow "quoted command word: a command word needing a runtime expansion stays out of scope" \
+    'g$Xit commit -m x' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: an ANSI-C quoted subcommand stays out of scope" \
+    "git \$'commit' -m x" "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: a quoted keyword is no keyword and stays out of scope" \
+    '"time" git commit -m x' "$PC_REPO" "$AGENT"
+pc_verdict allow "quoted command word: a backslashed launcher stays out of scope" \
+    '\nohup git commit -m x' "$PC_REPO" "$AGENT"
+unset _pc_cmd
 
 PC_CFG=$(make_wt_repo_linked)
 mkdir -p "$PC_CFG/.loom"
