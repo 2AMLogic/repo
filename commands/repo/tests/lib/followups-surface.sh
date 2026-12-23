@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Shared helper (repo#1230): /repo:followups and /repo:links keep their long
+# Shared helper (repo#1230, repo#1248): /repo:followups, /repo:links,
+# /repo:update-tools and /repo:optimize-ci keep their long
 # per-step detail in skills/repo/references/*.md and point at it from the step
 # that needs it ("**Read before running this step:** `.claude/skills/repo/
 # references/<name>.md` ..."). The tests assert on the documented surface, so
@@ -18,8 +19,10 @@ build_doc_surface() {
                 close(pending); pending = ""
             }
         }
-        /^\*\*Read before/ && match($0, /(followups|links)-[a-z-]+\.md/) {
-            pending = refdir "/" substr($0, RSTART, RLENGTH)
+        /^\*\*Read before/ && match($0, /references\/[a-z0-9-]+\.md/) {
+            name = substr($0, RSTART, RLENGTH)
+            sub(/^references\//, "", name)
+            pending = refdir "/" name
         }
         /^[[:space:]]*$/ { if (pending != "") { print ""; flush() } }
         { print }

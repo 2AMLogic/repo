@@ -10,8 +10,8 @@
 # Ported from 2AMLogic/loom tests/hooks/test-guard-destructive-force-scope.sh.
 #
 # One slice of the former monolithic tests/hooks/test-guard-destructive.sh,
-# split per #7741. Shared fixtures, assertions and catastrophic-phrase payloads
-# live in tests/hooks/lib/guard-destructive-harness.sh.
+# split per #7741. Shared fixtures and assertions live in
+# tests/hooks/lib/guard-destructive-harness.sh.
 #
 # Usage: ./tests/hooks/test-guard-destructive-force-scope.sh
 
@@ -191,8 +191,7 @@ assert_ask "forceScope default(all): multi-refspec force-push asks" \
 # checked-out branch of the MAIN root (protected) instead of the worktree's own
 # feature branch, and incorrectly asked citing the protected branch. A REAL
 # linked `git worktree add` fixture is used (not a plain subdirectory) so the
-# worktree genuinely has its own independent HEAD, mirroring make_wt_repo_linked
-# above.
+# worktree genuinely has its own independent HEAD.
 FORCE_CD_REPO=$(mktemp -d 2>/dev/null)
 FORCE_CD_REPO=$(cd "$FORCE_CD_REPO" && pwd -P)
 git -C "$FORCE_CD_REPO" init -q >/dev/null 2>&1

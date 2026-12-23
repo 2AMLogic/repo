@@ -53,22 +53,28 @@ For every local branch, classify it into one of these buckets:
 
 #### MERGED PR BRANCHES
 - Branches matching common PR patterns: `feature/*`, `fix/*`, `feat/*`, `pr-*`
-- Check whether a PR exists for the branch's head and is merged (the REST form
-  below) — a count `>= 1` means the branch is safe to delete
+- Check whether a PR opened from the branch's name merged **at the commit the
+  branch points to now** (the REST form below) — a count `>= 1` means the
+  branch is safe to delete. A merged PR recorded at any other commit does not
+  count: the branch is not at the commit that PR landed, so the PR says nothing
+  about what the branch holds today
 - Also safe: any branch fully merged into the default branch
   (`git branch --merged <default>`). Reachability is **sufficient but not
   necessary** — a squash-merged branch is never `--merged`, so its absence from
   that list means nothing. Step 5 decides.
 
 ```bash
+tip=$(git rev-parse --verify "refs/heads/<branch>")
 gh api "repos/{owner}/{repo}/pulls?state=all&head={owner}:<branch>" \
-  --jq '[.[] | select(.merged_at != null)] | length'
+  --jq '[.[] | select(.merged_at != null and .head.sha == "'"$tip"'")] | length'
 ```
 
 REST's `pulls` endpoint has no `state=merged` value — only `open`, `closed`, and
 `all` — so merged-ness is a **client-side** filter on `.merged_at != null` over
 `state=all`. An older closed-but-unmerged PR on the same head is correctly
-excluded by it. Step 5b arm 4 runs the same call for the final verdict.
+excluded by it. `.head.sha == "$tip"` is the other half of that filter: the PR
+must have merged at the branch's current tip, not merely under its name. Step
+5b arm 4 says why, and runs the same call for the final verdict.
 
 #### CLOSED ISSUE BRANCHES
 - Branches whose names embed an issue number (e.g. `feature/issue-123`,
@@ -154,8 +160,8 @@ fired:
 | `landed (squash), content-verified (merge-tree)` | merging it into `<default>` would change nothing | 5b arm 1 |
 | `landed, identical tree` | the branch's tree equals `<default>`'s | 5b arm 2 |
 | `landed (squash), patch-id equivalent (git cherry)` | every commit's patch is already in `<default>` | 5b arm 3 |
-| `landed (squash), merged PR #N (<date>)` | the forge says the branch's PR merged | 5b arm 4 |
-| `landed (squash), merged PR #N via <head-ref> (<date>)` | the branch's tip commit is in a merged PR opened from a *different* head | 5b arm 4b |
+| `landed (squash), merged PR #N (<date>)` | the forge says a PR from the branch's name merged at the branch's current tip | 5b arm 4 |
+| `landed (squash), merged PR #N via <head-ref> (<date>)` | the branch's tip commit is in a merged PR that arm 4 could not match — one opened from a *different* head, or one whose recorded head is not this tip | 5b arm 4b |
 | `unique work: N commits found nowhere else` | no arm could establish containment | 5b exhausted → KEEP |
 | `unverifiable: <reason>` | a check errored or could not run | 5c → KEEP |
 
@@ -245,20 +251,39 @@ is never a reason to delete on its own.
 
 **Arm 4 — forge merge state** → `landed (squash), merged PR #N (<date>)`
 
-Ask the forge whether the branch's head had a merged PR. This is the only arm
-that can clear a branch whose content `<default>` has moved past entirely. **One**
-REST call answers the containment question and supplies the number and merge date
-the report tag needs — do not put a separate count query in front of it:
+Ask the forge whether a PR opened from the branch's name merged **at the commit
+the branch points to now**. This is the only arm that can clear a branch whose
+content `<default>` has moved past entirely. **One** REST call answers the
+containment question and supplies the number and merge date the report tag
+needs — do not put a separate count query in front of it:
 
 ```bash
+tip=$(git rev-parse --verify "refs/heads/<branch>")
 gh api "repos/{owner}/{repo}/pulls?state=all&head={owner}:<branch>" \
-  --jq '[.[] | select(.merged_at != null)] | "\(length) \(.[0].number // "") \((.[0].merged_at // "")[0:10])"'
+  --jq '[.[] | select(.merged_at != null and .head.sha == "'"$tip"'")] | "\(length) \(.[0].number // "") \((.[0].merged_at // "")[0:10])"'
 ```
 
 `gh` substitutes `{owner}` and `{repo}` from the current repository; `<branch>`
-is the branch name. A leading count `>= 1` means the work landed through that
-PR — safe to delete — and the same line carries the number and date the tag
-needs. Empty output or a non-zero exit is 5c, not "no merged PR".
+is the branch name. `$tip` is the commit `refs/heads/<branch>` points to — the
+one a prune would delete, read from the full ref so a tag of the same name
+cannot stand in for it — and `"'"$tip"'"` closes the single-quoted jq program,
+splices that SHA in, and reopens it (`gh api` has no `--arg`). A leading count
+`>= 1` means the work landed through that PR — safe to delete — and the same
+line carries the number and date the tag needs. Empty output or a non-zero exit
+is 5c, not "no merged PR", and so is a `$tip` that did not resolve.
+
+**A merged PR proves only the head it recorded.** `.head.sha` is the commit the
+PR's branch pointed to when it merged, and the forge does not move it
+afterwards. The local branch can move: a commit added after the merge and never
+pushed sits on a branch whose *name* still has a merged PR, and a
+name-and-date match would clear that branch and let the `git branch -D` below
+delete the only copy of the commit. Both conditions sit on the same PR, in one
+`select` — merged, and recorded at `$tip`. A merged PR at any other commit
+counts for nothing in this arm, whether the branch is ahead of that head or
+behind it, and neither does a PR recorded at `$tip` that was closed without
+merging. Do not loosen the filter to "find" a PR the report seems to be
+missing: a count of `0` here is not a verdict, it sends the branch on to arm
+4b, which is asked about `$tip` itself.
 
 Use `gh api` for this and for any **new** forge call added here. Every `gh
 pr`/`gh issue` subcommand invoked with `--json` is GraphQL-backed and spends the
@@ -272,31 +297,18 @@ closed-but-unmerged PR on the same head.
 
 **Arm 4b — commit containment via forge** → `landed (squash), merged PR #N via <head-ref> (<date>)`
 
-Only run when arm 4 finds nothing. Arm 4 keys on the **branch's own name** as
-the PR head, which misses a review/scratch branch that tracks *someone else's*
-PR head — the motivating case is a local `pr-<N>-review`-style branch checked
-out to review PR #N, where PR #N was itself opened from a differently-named
-branch (e.g. `fix/...`). Once that PR squash-merges, the review branch matches
-none of arms 1–4: `<default>` has moved on so the trees differ, `git cherry`
-reports `+` (a squash never patch-id matches), and no PR was ever opened from
-the review branch's own head name — yet the work is fully landed.
+Only run when arm 4 finds nothing: no merged PR was opened from the branch's
+name, or none recorded at the branch's tip. Arm 4 keys on the **branch's own
+name** as the PR head, which misses a review/scratch branch that tracks
+*someone else's* PR head — the motivating case is a local `pr-<N>-review`-style
+branch checked out to review PR #N, where PR #N was itself opened from a
+differently-named branch (e.g. `fix/...`). Once that PR squash-merges, the
+review branch matches none of arms 1–4: `<default>` has moved on so the trees
+differ, `git cherry` reports `+` (a squash never patch-id matches), and no PR
+was ever opened from the review branch's own head name — yet the work is fully
+landed.
 
-`GET repos/{owner}/{repo}/commits/{commit_sha}/pulls` answers this directly: it
-lists every PR containing a given commit, **regardless of what head it was
-opened from**. Resolve the branch's tip SHA first, then make the one REST call:
-
-```bash
-tip=$(git rev-parse <branch>)
-gh api "repos/{owner}/{repo}/commits/${tip}/pulls" \
-  --jq '[.[] | select(.merged_at != null)] | "\(length) \(.[0].number // "") \(.[0].head.ref // "") \((.[0].merged_at // "")[0:10])"'
-```
-
-A leading count `>= 1` means the branch's tip commit is contained in a merged
-PR — safe to delete — and the same line carries the PR number, the head branch
-that PR was actually opened from (`.head.ref`, not the review branch's own
-name), and the merge date. The report tag is deliberately distinct from arm
-4's — it adds `via <head-ref>` — so the operator can see the branch name never
-matched: `landed (squash), merged PR #N via <head-ref> (<date>)`.
+**Read before running this lookup:** `.claude/skills/repo/references/branches-commit-lookup.md` (or `.agents/skills/repo/references/branches-commit-lookup.md`). Run the documented block against the branch tip. Only a validated positive result proves containment.
 
 Same failure direction as every other arm: a non-zero exit, an unresolvable
 tip SHA, or unparseable output is 5c (`unverifiable: ...`), never SAFE.
@@ -324,7 +336,9 @@ branch is classified **UNKNOWN / KEEP** and tagged `unverifiable: <reason>`.
 that is what arms 2 and 3 are for, and both run offline on any git. It becomes
 5c only when no arm can answer.) Ambiguity is never resolved in favour of deletion, and this holds
 under `--prune` exactly as it does without it. A branch wrongly kept costs one
-line of report noise; a branch wrongly deleted costs the work.
+line of report noise; a branch wrongly deleted costs the work. Arm 4b's
+missing-commit answer is the one non-zero exit that is expected: its block has
+already turned it into a zero count, which is not 5c.
 
 For each worktree about to be removed, refuse if it has uncommitted changes —
 that work exists nowhere else. A `git status` that **exits non-zero** (a broken
@@ -396,7 +410,9 @@ To investigate unknown branches: git log --oneline -5 <branch>
    with uncommitted changes, is never removed automatically, regardless of flags.
    "Found nowhere else" means content, not reachability: a squash-merge always
    breaks reachability, so `git branch -d`'s refusal (or the absence of a branch
-   from `git branch --merged`) is not evidence of unique work
+   from `git branch --merged`) is not evidence of unique work. Nor is a merged
+   PR evidence that a branch is spent: it covers the commit it merged at, and a
+   branch that has moved since is judged by the commit it holds now
 
 ## Notes
 
