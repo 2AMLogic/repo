@@ -73,8 +73,12 @@ Done and evidenced on `main`:
 - **Release mechanics.** `scripts/version.sh` is the single source of
   `VERSION`; tags are cut on each bump (#669) and so is the CHANGELOG's dated
   heading (#769, PR #770 merged 2026-12-06), which
-  `scripts/check-changelog-version.sh` checks against `VERSION`; CI runs the
-  installed-surface version-bump gate as a visible, non-required check.
+  `scripts/check-changelog-version.sh` checks against `VERSION`. Releases are
+  cut on main (#1427): `scripts/cut-release.sh`, run by `tag-version.yml`
+  after every merge, bumps for an installed-surface change and folds the
+  pending `changelog.d/` entries under the new heading. CI runs the
+  installed-surface gate's `--forbid-bump` verdict on pull requests as a
+  visible, non-required check.
 - **Tests.** `pnpm test` runs `hooks/repo/tests/run.sh` on Linux and fails on
   any undelegated suite (#774, PR #776); the full suite also runs on macOS
   with BSD awk/sed and bash 3.2 — the `test-macos` job invokes

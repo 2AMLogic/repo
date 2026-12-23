@@ -1,0 +1,1 @@
+- `install.sh --link --no-codex` lists only the two Claude symlinks in the consumer’s `CLAUDE.md`. Re-running `--link` with Codex enabled adds the Codex symlink back to the list (#1521).

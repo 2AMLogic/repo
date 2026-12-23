@@ -2,11 +2,13 @@
 # check-changelog-version.sh - Fail when VERSION has no matching CHANGELOG.md
 # heading (#769).
 #
-# Why: tag-version.yml tags every VERSION bump automatically but never touches
-# CHANGELOG.md, so entries piled up under `## Unreleased` for ~25 releases and
+# Why: releases are tagged automatically (tag-version.yml), but a VERSION with
+# no heading left entries piled up under `## Unreleased` for ~25 releases and
 # /repo:release Phase 1.5 reported MISSING for every recent tag. scripts/version.sh
-# now cuts the heading on bump; this gate catches a hand-edited VERSION or a
-# bump that skipped the script.
+# cuts the heading, and folds the pending changelog.d/ entries under it, on
+# bump; scripts/cut-release.sh runs this gate on every release it cuts on main
+# before pushing it. Here it catches a hand-edited VERSION or a bump that
+# skipped the script.
 #
 # The heading regex is the one /repo:release Phase 1.5 uses, so the two agree:
 # optional leading 'v', optional brackets, literal dots.
@@ -32,6 +34,6 @@ if grep -Eq "^##[[:space:]]+v?\[?${ver_re}\]?([[:space:]]|\$)" "$ROOT/CHANGELOG.
   echo "ok: CHANGELOG.md has a heading for $ver"
 else
   echo "MISSING: CHANGELOG.md has no '## $ver (YYYY-MM-DD)' heading for VERSION $ver." >&2
-  echo "Run scripts/version.sh bump (it renames '## Unreleased'), or add the heading by hand." >&2
+  echo "Run scripts/version.sh bump (it cuts '## Unreleased' into the new heading), or add the heading by hand." >&2
   exit 1
 fi
