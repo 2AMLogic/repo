@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.62 (2026-12-23)
+
 - **A plain `install.sh` over a `--dev` install no longer empties the source clone (#1436).** `--dev` leaves each installed payload file as a symlink to its source, and copy mode redirected the rendered output onto that path, which follows the link and truncates the source file before it is read. A dev install into a second repository followed by `install.sh -y` on the same repository left all 44 payload files in the source clone at 0 bytes (23 commands, both hooks, the 4 helper scripts, `SKILL.md` and the 14 reference guides), lost any uncommitted edit there, and exited 1 blaming a missing `description` in `skills/repo/SKILL.md`. That consumer, and every other consumer dev-linked to the clone, was left with an empty guard hook, which prints nothing and so allows every command. `install_file()` now renders and validates a regular file beside the destination, then atomically replaces the symlink. A failed render or validation leaves that symlink in place and the source clone is only read. The installer says once per run that it is replacing links. A link whose target is missing is replaced the same way instead of being created at its target. The `.gitignore` rules the dev install added stay, so the copies remain ignored until those rules are removed. `./install.sh --dev .` in the source repo itself was never exposed, because a plain install there is refused. New suite `test-install-dev-to-copy.sh` runs the installer only from scratch copies and covers successful switches and failures that leave the original dev skill readable.
 
 ## 0.29.61 (2026-12-22)
