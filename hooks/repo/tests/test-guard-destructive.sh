@@ -10944,12 +10944,15 @@ assert_wc_reason "#1532 heredoc: structured write reason" "$WC_MAIN" "$_wc1532_e
     "this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write"
 assert_wc allow "#1532 heredoc: structured write from the worktree" "$WC_WT" "$_wc1532_env" "$_wc1532_mixed"
 
-_wc1532_write='echo "$(cat > "$DEST/result.txt")"'
 _wc1532_env="-u DEST $_wc1532_env"
-assert_wc deny "#1532 assignment: destination unknown at the write" "$WC_WT" "$_wc1532_env" "$_wc1532_write; DEST=$WC_WT"
-assert_wc_reason "#1532 assignment: unresolved destination" "$WC_WT" "$_wc1532_env" "$_wc1532_write; DEST=$WC_WT" \
-    "Unresolvable write targets fail closed"
-assert_wc allow "#1532 assignment: worktree destination set before the write" "$WC_WT" "$_wc1532_env" "DEST=$WC_WT; $_wc1532_write"
+for _wc1532_inner in 'cat > "$DEST/result.txt"' 'cp /tmp/source "$DEST/result.txt"'; do
+    _wc1532_write='echo "$('"$_wc1532_inner"')"'
+    assert_wc deny "#1532 assignment: destination unknown at the write" "$WC_WT" "$_wc1532_env" "$_wc1532_write; DEST=$WC_WT"
+    assert_wc_reason "#1532 assignment: unresolved destination" "$WC_WT" "$_wc1532_env" "$_wc1532_write; DEST=$WC_WT" \
+        "Unresolvable write targets fail closed"
+    assert_wc allow "#1532 assignment: worktree destination set before the write" "$WC_WT" "$_wc1532_env" "DEST=$WC_WT; $_wc1532_write"
+done
+_wc1532_write='echo "$(cat > "$DEST/result.txt")"'
 assert_wc allow "#1532 assignment: later reassignment leaves an earlier worktree write allowed" \
     "$WC_WT" "$_wc1532_env" "DEST=$WC_WT; $_wc1532_write; DEST=$WC_MAIN"
 assert_wc deny "#1532 assignment: earlier protected destination" "$WC_WT" "$_wc1532_env" "DEST=$WC_MAIN/src; $_wc1532_write"
