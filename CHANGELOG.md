@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.62 (2026-12-23)
+
 - **The worktree write-confinement guard keeps a command whole across a command boundary of an inner shell (#1297).** A newline inside a closed `$( … )` or backtick substitution is word data for the command that holds it, so `cp /tmp/src.txt pre$(echo` + newline + `hi)post <main>/e.sh` denies and names the destination. The body of a heredoc fed to a shell (`bash <<'EOF'`), or to a command word the guard cannot resolve, is read as shell: a word of that script which runs over several lines stays one token, up to the delimiter line. The commands of the inner shell are still judged on their own. An unclosed `$( ` keeps every later line a segment of its own; the lines of a data heredoc body, of a heredoc inside a substitution and the end of a comment still end a segment; a substitution the walk finds still open where it closes, and a script still open at its delimiter line, are put back unchanged.
 
 ## 0.29.61 (2026-12-22)
