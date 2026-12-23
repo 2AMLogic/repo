@@ -1,16 +1,29 @@
-name: Tag version
+name: Cut release
 
-# Tags and releases every VERSION bump that lands on main (issue #669).
+# Cuts this repo's releases on main (#1427) and tags each one (#669).
 #
-# VERSION is bumped in ordinary feature PRs (see CLAUDE.md "VERSION is the
-# release on main"), but releases were only ever cut by the interactive
-# /repo:release command, so the newest tag lagged VERSION by dozens of bumps and
-# a consumer could not pin a release or map a version number to a commit. This
-# closes that gap: when a push to main changes VERSION to a version with no tag
-# yet, tag that exact commit and publish a release.
+# A pull request never edits VERSION, package.json's version or CHANGELOG.md:
+# CI refuses a version value on a pull request, and the pull request leaves its
+# changelog entry in changelog.d/<name>.md. Once a merge has moved the
+# installed surface without a no-surface-change marker, this workflow bumps
+# VERSION once for it, folds the pending entries under the new heading, tags
+# the release commit and publishes a release. Until #1427 each surface PR
+# carried its own bump: every merge took the next version number, so every
+# other open surface PR then conflicted with main in the three release files
+# and needed a new bump, a CI run and a review to merge.
 #
-# Idempotent: a push that does not change VERSION, or whose tag already exists
-# (e.g. cut by hand via /repo:release), does nothing and exits 0.
+# Every decision is scripts/cut-release.sh's, and it is made against the tip of
+# main as it stands when the job runs — not against the commit that triggered
+# the run — so a re-run, or a run queued behind a newer merge, judges exactly
+# what is still unreleased and cuts at most one release. A push made with the
+# workflow's own token starts no further workflow, which is why the tag and
+# the release are made in the same job as the bump.
+#
+# Idempotent: a run that finds nothing unreleased pushes nothing, and a run
+# that finds every release published publishes nothing; both exit 0. A run that
+# pushed a release and then failed to tag or publish it is completed by the
+# next run, its own re-run or a later merge's: that run publishes what is
+# outstanding before it cuts anything newer.
 
 on:
   push:
@@ -19,51 +32,75 @@ on:
 
 permissions:
   contents: write
+  # cut-release.sh reads the body of the pull request a merge commit closed:
+  # a push to main carries no pull request, and a no-surface-change marker
+  # that lives only in that body still means the merge needs no release.
+  pull-requests: read
 
-# Queue rather than cancel, so a burst of merges cannot skip a VERSION bump.
+# Queue rather than cancel, so a burst of merges cannot skip a release.
 concurrency:
   group: tag-version
   cancel-in-progress: false
 
 jobs:
-  tag:
+  release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
-      - name: Tag and release a changed VERSION
+          # Full history: cut-release.sh walks main's first-parent line back
+          # to the last release, and the gate it calls attributes each watched
+          # change to the commit that made it.
+          fetch-depth: 0
+
+      # First, so that a release an earlier run left behind is out before main
+      # moves on to the next version. While it cannot be published the job
+      # stops here and cuts nothing.
+      - name: Publish what an earlier run left unpublished
         env:
-          BEFORE: ${{ github.event.before }}
-          SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # First push / force-push has an all-zero or unreachable `before`;
-          # fall back to the parent commit.
-          if [[ "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            BEFORE="$(git rev-parse "$SHA^" 2>/dev/null || true)"
-          fi
-          new="$(tr -d '[:space:]' < VERSION)"
-          old=""
-          if [[ -n "$BEFORE" ]]; then
-            old="$(git show "$BEFORE:VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
-          fi
-          if [[ "$new" == "$old" ]]; then
-            echo "VERSION unchanged ($new); nothing to tag."
-            exit 0
-          fi
-          if ! [[ "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "VERSION '$new' is not X.Y.Z; nothing to tag."
-            exit 0
-          fi
-          tag="v$new"
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
-            echo "$tag already exists; nothing to do."
-            exit 0
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$tag" "$SHA" -m "Release $tag"
-          git push origin "refs/tags/$tag"
-          gh release create "$tag" --verify-tag --title "$tag" --generate-notes
+          git fetch -q origin main
+          git checkout -q -B main origin/main
+          ./scripts/cut-release.sh --publish
+
+      - name: Cut a release for what main has taken since the last one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The pushed sha is only the trigger. Each attempt decides on the tip
+          # main is at then. A release commit that main moved past while it was
+          # being made (a merge landed first, so the push is refused) is dropped
+          # and decided again on the new tip, which judges that merge too: a
+          # later run cannot double-release it, and no merge is left unnoticed.
+          pushed=false
+          for attempt in 1 2 3 4 5; do
+            git fetch -q origin main
+            git checkout -q -B main origin/main
+            ./scripts/cut-release.sh
+            if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ]; then
+              echo "No release commit to push."
+              pushed=true
+              break
+            fi
+            if git push origin HEAD:main; then
+              pushed=true
+              break
+            fi
+            echo "main moved during attempt $attempt; deciding again on its new tip."
+          done
+          if [ "$pushed" != true ]; then
+            echo "::error::main moved on every attempt, so no release commit was pushed. Re-run this workflow."
+            exit 1
+          fi
+
+      - name: Tag and publish the new release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ./scripts/cut-release.sh --publish

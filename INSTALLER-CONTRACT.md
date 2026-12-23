@@ -742,11 +742,13 @@ once per release and shared by every consumer on the machine:
 VERSION  layout_version                 the release, and the link-set layout (L1)
 commands/repo/<verb>.md                 every command (never commands/repo/tests/)
 skills/repo/SKILL.md
+skills/repo/references/*.md              shared guides named by commands and skills
 skills/repo/hooks/{guard-destructive,session-start-handoff}.sh
 skills/repo/scripts/{resync-installed,repo-scrub-forks}.sh, repo-org-policy.py, repo-optimize-ci.py
 hooks/dispatch.sh                       the version-independent hook entry point (L6)
 codex-skills/repo/SKILL.md              the Codex surface, pre-rendered once per version
 codex-skills/repo-<verb>/SKILL.md
+codex-skills/references/*.md             the same guides at the Codex reference path
 ```
 
 `<link-root>/repo/<channel>` is a symlink to `versions/<VERSION>` (`stable` and

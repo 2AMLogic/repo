@@ -19668,6 +19668,23 @@ primary_checkout_document_only() {
 # (`time cd <dir>`, `command cd <dir>`): behind a process launcher it is an
 # external command and changes nothing.
 #
+# THE COMMAND WORD AS BASH READS IT (repo#1409). bash drops a backslash, an
+# empty quote pair and a quote pair inside a word before it looks the word
+# up, so `\git`, `""git`, `'git'`, `"git"`, `g""it`, `g''it`, `gi\t` and
+# `git""` are `git`, and `git "commit"` and `git comm\it` are `git commit`.
+# The executable word (git, gh, cd), the Git subcommand and the gh `pr` /
+# `checkout` words are therefore classified on the word with those bytes
+# removed (pcm_decoded, which reads each token shell_lex kept in its original
+# spelling), and get the verdict of the bare spelling: help, a file restore,
+# the default branch, a `-C` selector and a `cd` before the command all read
+# as before, and the operands keep their original spelling for those
+# decisions. A word that is only an argument (`echo '\git commit -m x'`) is
+# never in command position and stays inert. The two candidate gates (the
+# grep ahead of this resolver and pcm_cand) admit those spellings; they
+# only grant a look at the original text. What is not read that way -- a
+# word that still needs a runtime expansion, ANSI-C quoting, a prefix word
+# in a quoted spelling -- keeps the verdict it always had: limit 8 below.
+#
 # COMMAND SUBSTITUTIONS (#15505, #15523). `$( ...)`, backquotes and the
 # process substitutions `<( ...)` / `>( ...)` run their body as a command, in
 # a subshell that has the parent's cwd, wherever they sit: bare, in double
@@ -19772,14 +19789,23 @@ primary_checkout_document_only() {
 #      lines scanned as commands (#15487), so prose in it that begins with
 #      `git commit` denies; a command word that is neither a keyword nor a
 #      known launcher still hides what follows it in the same segment --
-#      `for f in a; do git commit` is seen because `do` is a keyword, the arm
-#      of a `case` and the body of a shell function are not; and the string
-#      operand of `env -S` is not split into the command it names.
+#      `for f in a; do git commit` is seen because `do` is a keyword, and so
+#      is the first command of a `case` arm (#1062); the body of a shell
+#      function is not; and the string operand of `env -S` is not split into
+#      the command it names.
 #   7. FAIL-CLOSED, behind a failed cd (repo#1072). A compound command other
 #      than `( ... )` that the && list of a failed cd opens -- `{ ...; }`,
 #      `if`, a loop -- is not told from the end of that list, so the commands
 #      inside it are judged as if the list had ended, although nothing in it
 #      runs: denied from the primary checkout, allowed from a worktree.
+#   8. FAIL-OPEN, out of scope of repo#1409 (deliberate; each keeps the
+#      verdict it always had). A command word that still needs a runtime
+#      expansion once its quotes and backslashes are removed (`g$Xit commit
+#      -m x`), one in ANSI-C quoting pcm_word() does not read (`$'git' commit
+#      -m x`, `git $'commit' -m x`), and a prefix word in a quoted spelling
+#      (`"time"`, `\nohup`, `\command`) are not recognised, and hide the
+#      mutation behind them the way limit 6 hides it behind any other command
+#      word. Aliases and functions are not modelled either.
 # #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
 # 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
 # arm below walks them before matching `pr checkout`. Args are emitted with
@@ -19815,33 +19841,124 @@ resolve_primary_mutations() {
     # caller built with split(s, C, ""), passed by reference and never
     # rebuilt here: the recursive calls below run on the same s. Not
     # substr(s, i, 1) -- see the note above _HASLIVESUBST_AWK (#16267).
-    function pcm_close(s, i, kind, C,    n, c, st, dep, j) {
+    #
+    # A `case` pattern list ends in a ")" that closes nothing (#1062), so the
+    # scan follows the `case` constructs it passes through: PCM_CS carries the
+    # state in (the frame a later line resumes), PCM_CSO returns the state at
+    # the end of s -- see pcm_cs_char(). Only a "$(" body is tracked.
+    function pcm_close(s, i, kind, C,    n, c, st, dep, j, r, cs, cmd, inw, ext) {
         n = length(s); st = ""; dep = 0
+        cs = (kind == ")" ? PCM_CS : ""); PCM_CS = ""; cmd = 1; inw = 0; ext = 0
         while (i <= n) {
             c = C[i]
             if (st == SQ) { if (c == SQ) st = ""; i++; continue }
-            if (c == "\\") { i += 2; continue }
+            if (c == "\\") { inw = 1; cmd = 0; i += 2; continue }
             if (kind == "`") {
-                if (c == "`") return i
+                if (c == "`") { PCM_CSO = ""; return i }
                 i++
                 continue
             }
             if (st == DQ) {
                 if (c == DQ) st = ""
-                else if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
-                else if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
+                else if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return pcm_open_end(cs); i = j + 1; continue }
+                else if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return pcm_open_end(cs); i = j + 1; continue }
                 i++
                 continue
             }
+            if (PCM_CSLIVE) {
+                PCM_RCS = cs; PCM_RCMD = cmd; PCM_RINW = inw; PCM_REXT = ext
+                r = pcm_cs_char(C, s, n, i)
+                cs = PCM_RCS; cmd = PCM_RCMD; inw = PCM_RINW; ext = PCM_REXT
+                if (r) { i = r; continue }
+            }
             if (c == SQ) { st = SQ; i++; continue }
             if (c == DQ) { st = DQ; i++; continue }
-            if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return 0; i = j + 1; continue }
-            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return 0; i = j + 1; continue }
+            if (c == "`") { j = pcm_close(s, i + 1, "`", C); if (j == 0) return pcm_open_end(cs); i = j + 1; continue }
+            if (c == "$" && i + 1 <= n && C[i + 1] == "(") { j = pcm_close(s, i + 2, ")", C); if (j == 0) return pcm_open_end(cs); i = j + 1; continue }
             if (c == "(") { dep++; i++; continue }
-            if (c == ")") { if (dep == 0) return i; dep--; i++; continue }
+            if (c == ")") { if (dep == 0) { PCM_CSO = cs; return i }; dep--; i++; continue }
             i++
         }
-        return 0
+        return pcm_open_end(cs)
+    }
+    # An unterminated scan: 0 for the caller, the state it ended in for the
+    # frame that carries on.
+    function pcm_open_end(cs) { PCM_CSO = cs; return 0 }
+
+    # The words that put the next word in command position.
+    function pcm_cs_opens(w) { return cmd_is_keyword(w) }
+
+    # The state after the word w. The state is one letter per open `case`,
+    # innermost last:
+    #   S  after `case`, before its `in`
+    #   P  the pattern list: from the `in` or a `;;` up to the ")" that ends it
+    #   B  an arm body, up to `;;` / `;&` / `;;&` or the `esac`
+    # cmd: w is in command position (or at the start of a pattern, in P).
+    function pcm_cs_word(cs, w, cmd,    top) {
+        top = substr(cs, length(cs), 1)
+        if (top == "S") return (w == "in") ? substr(cs, 1, length(cs) - 1) "P" : cs
+        if (cmd && w == "case") return cs "S"
+        if (cmd && w == "esac" && top != "") return substr(cs, 1, length(cs) - 1)
+        return cs
+    }
+
+    # One step of that state machine over the unquoted character at i of s
+    # (C is split(s, C, ""), n its length). The registers travel in
+    # PCM_RCS (the state), PCM_RCMD (command position), PCM_RINW (inside a
+    # word), PCM_REXT (open extglob parens in a pattern): the caller loads
+    # them, calls, and stores them back. Returns the index to resume at when
+    # the step consumed text, 0 when the caller handles the character itself
+    # (quotes, "$", "`", "\", and the "(" / ")" that nest ordinary parens).
+    function pcm_cs_char(C, s, n, i,    c, top, j, w, old) {
+        c = C[i]
+        top = substr(PCM_RCS, length(PCM_RCS), 1)
+        if (c == " " || c == "\t") { PCM_RINW = 0; return i + 1 }
+        if (c == ";") {
+            PCM_RINW = 0
+            if (top == "B" && i < n && (C[i + 1] == ";" || C[i + 1] == "&")) {
+                j = i + 2
+                if (C[i + 1] == ";" && j <= n && C[j] == "&") j++
+                PCM_RCS = substr(PCM_RCS, 1, length(PCM_RCS) - 1) "P"; PCM_RCMD = 1; PCM_REXT = 0
+                return j
+            }
+            PCM_RCMD = (top != "P")
+            return i + 1
+        }
+        if (c == "&" || c == "|") { PCM_RINW = 0; PCM_RCMD = (top != "P"); return i + 1 }
+        if (c == "<" || c == ">") { PCM_RINW = 0; return i + 1 }
+        if (c == "(") {
+            PCM_RINW = 0
+            if (top == "P") {
+                if (PCM_RCMD) PCM_RCMD = 0         # the optional "(" before a pattern
+                else PCM_REXT++                     # `@(a|b)`
+                return i + 1
+            }
+            PCM_RCMD = 1
+            return 0
+        }
+        if (c == ")") {
+            PCM_RINW = 0
+            if (top == "P") {
+                if (PCM_REXT > 0) { PCM_REXT--; return i + 1 }
+                PCM_RCS = substr(PCM_RCS, 1, length(PCM_RCS) - 1) "B"; PCM_RCMD = 1
+                return i + 1
+            }
+            PCM_RCMD = 1
+            return 0
+        }
+        if (c == "\\" || c == SQ || c == DQ || c == "`" || c == "$") { PCM_RINW = 1; PCM_RCMD = 0; return 0 }
+        if (PCM_RINW) return 0
+        # A word starts here: a plain one is judged whole, one that carries a
+        # quote or an expansion is not a keyword.
+        j = i
+        while (j <= n && index(PCM_WDELIM, C[j]) == 0) j++
+        if (j <= n && index(" \t;&|()<>", C[j]) == 0) { PCM_RINW = 1; PCM_RCMD = 0; return j }
+        w = substr(s, i, j - i)
+        old = top
+        PCM_RCS = pcm_cs_word(PCM_RCS, w, PCM_RCMD)
+        top = substr(PCM_RCS, length(PCM_RCS), 1)
+        PCM_RCMD = (top == "P" ? (old == "S") : pcm_cs_opens(w))
+        return j
     }
 
     # Queue, for the lines that follow, the heredoc whose opener starts at the
@@ -19899,11 +20016,25 @@ resolve_primary_mutations() {
     # pcm_close finds each end. Entries are appended from index base (a
     # recursive call for an arithmetic expansion must not overwrite the
     # entries already found). Returns the number of entries.
-    function pcm_bodies(s, mode, B, base, top,    n, i, c, st, j, pfrom, kind, ne, k0, ac, C) {
+    #
+    # In ordinary command text (mode 1) it also follows the `case` constructs
+    # (#1062): the text from a `case` word to the end of its `in`, and each
+    # pattern list up to its ")", is recorded as a span in PCM_SPA/PCM_SPB
+    # (PCM_SPN of them, reset by the caller) for pcm_text to blank, so the
+    # first command of an arm is a segment of its own. PCM_CSI is the state
+    # the text starts in; the state at its end is left in PCM_CSO.
+    function pcm_bodies(s, mode, B, base, top,    n, i, c, st, j, pfrom, kind, ne, k0, ac, C, cs, cmd, inw, ext, r, sp, ol, ot) {
         n = split(s, C, ""); i = 1; ne = base   # C[i] is character i of s (#16267)
         # Quote state carries across physical lines at the top level (a
         # multi-line single-quoted argument); a nested scan starts clean.
         st = (top ? PCM_ST : "")
+        cs = ""; cmd = 1; inw = 0; ext = 0; sp = 0
+        if (mode == 1) {
+            cs = PCM_CSI; PCM_CSI = ""
+            ot = substr(cs, length(cs), 1)
+            if (ot == "S" || ot == "P") sp = 1
+            if (st != "") cmd = 0
+        }
         while (i <= n) {
             c = C[i]
             if (mode == 1 && st == SQ) { if (c == SQ) st = ""; i++; continue }
@@ -19914,11 +20045,11 @@ resolve_primary_mutations() {
                 i++
                 continue
             }
-            if (c == "\\") { i += 2; continue }
+            if (c == "\\") { inw = 1; cmd = 0; i += 2; continue }
             if (mode == 1) {
-                if (st == "" && c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; i += 2; continue }
-                if (st == "" && c == SQ) { st = SQ; i++; continue }
-                if (c == DQ) { st = (st == DQ) ? "" : DQ; i++; continue }
+                if (st == "" && c == "$" && i + 1 <= n && C[i + 1] == SQ) { st = "A"; inw = 1; cmd = 0; i += 2; continue }
+                if (st == "" && c == SQ) { st = SQ; inw = 1; cmd = 0; i++; continue }
+                if (c == DQ) { st = (st == DQ) ? "" : DQ; inw = 1; cmd = 0; i++; continue }
                 if (st == "" && c == "<" && i + 2 <= n && (C[i] C[i + 1] C[i + 2]) == "<<<") { i += 3; continue }
                 if (st == "" && c == "<" && i + 1 <= n && (C[i] C[i + 1]) == "<<") {
                     ne++
@@ -19934,6 +20065,7 @@ resolve_primary_mutations() {
                 k0 = ne + 1
                 ne = pcm_bodies(substr(s, i + 3, ac - i - 3), 2, B, ne)
                 for (j = k0; j <= ne; j++) { B[j, "o"] += i + 2; B[j, "p"] += i + 2; B[j, "e"] += i + 2 }
+                inw = 1; cmd = 0
                 i = ac + 2
                 continue
             }
@@ -19941,16 +20073,42 @@ resolve_primary_mutations() {
             if (c == "$" && i + 1 <= n && C[i + 1] == "(") { kind = ")"; pfrom = i + 2 }
             else if (c == "`") { kind = "`"; pfrom = i + 1 }
             else if (mode == 1 && st == "" && i + 1 <= n && ((C[i] C[i + 1]) == "<(" || (C[i] C[i + 1]) == ">(")) { kind = ")"; pfrom = i + 2 }
-            if (kind == "") { i++; continue }
+            if (kind == "") {
+                if (PCM_CSLIVE && mode == 1 && st == "") {
+                    PCM_RCS = cs; PCM_RCMD = cmd; PCM_RINW = inw; PCM_REXT = ext
+                    ol = length(cs); ot = substr(cs, ol, 1)
+                    r = pcm_cs_char(C, s, n, i)
+                    cs = PCM_RCS; cmd = PCM_RCMD; inw = PCM_RINW; ext = PCM_REXT
+                    # Where a span of case syntax begins and ends.
+                    if (length(cs) > ol) sp = i                                  # `case`
+                    else if (ot == "P" && length(cs) == ol && substr(cs, ol, 1) == "B") { pcm_span(sp, i); sp = 0 }   # the ")" ending the patterns
+                    else if (ot == "P" && length(cs) < ol) { pcm_span(sp, i - 1); sp = 0 }                          # an `esac` where a pattern could start
+                    else if (ot == "B" && length(cs) == ol && substr(cs, ol, 1) == "P") sp = r                       # after `;;`
+                    if (r) { i = r; continue }
+                }
+                i++; continue
+            }
             j = pcm_close(s, pfrom, kind, C)
             ne++
             B[ne, "k"] = "b"; B[ne, "o"] = i; B[ne, "c"] = kind; B[ne, "p"] = pfrom
             B[ne, "e"] = (j == 0) ? n + 1 : j
             B[ne, "t"] = (j == 0) ? substr(s, pfrom) : substr(s, pfrom, j - pfrom)
+            B[ne, "s"] = (j == 0 && kind == ")") ? PCM_CSO : ""   # the case state a frame left open resumes in
+            inw = 1; cmd = 0
             i = (j == 0) ? n + 1 : j + 1
         }
         if (top) PCM_ST = st
+        if (mode == 1) {
+            if (sp) pcm_span(sp, n)
+            PCM_CSO = cs
+        }
         return ne
+    }
+
+    # Record the case-syntax span a..b of the text being scanned, if not empty.
+    function pcm_span(a, b) {
+        if (a == 0 || b < a) return
+        PCM_SPN++; PCM_SPA[PCM_SPN] = a; PCM_SPB[PCM_SPN] = b
     }
 
     # t with the characters from..to replaced by blanks, built by doubling so
@@ -20323,9 +20481,28 @@ resolve_primary_mutations() {
         }
     }
 
+    # The word as bash looks it up, once the quotes and backslashes it removes
+    # from a word are gone (repo#1409); "" when the word cannot be read that
+    # way. A backslash, an empty quote pair and a quote pair inside a word all
+    # disappear before the word is looked up, so a backslashed git, an empty
+    # quote pair in front of it or inside it, a git wholly in single or
+    # double quotes and a git with an escaped letter all run `git`, and
+    # `git "commit"` / `git comm\it` is `git commit`. pcm_word() does the
+    # reading: a word that still needs a runtime expansion (a parameter
+    # between its letters), or one in ANSI-C quoting that it cannot read, is
+    # UNKNOWN, so it is no executable or subcommand here and keeps the
+    # verdict it always had.
+    function pcm_decoded(raw,    w) {
+        if (raw !~ /[\047"\\]/) return raw
+        w = pcm_word(raw, "literal")
+        return (w == UNKNOWN ? "" : w)
+    }
+
     # The index of the command word in toks[1..m]: the first `git`, `gh` or
-    # `cd` past what may precede it. Skipped on the way: assignments, the
-    # shell keywords and the command launchers cmd_is_prefix() names, and
+    # `cd` past what may precede it, each read with its quotes and backslashes
+    # removed (pcm_decoded, repo#1409). Skipped on the way: assignments, the
+    # shell keywords and the command launchers cmd_is_prefix() names -- those
+    # in their original spelling, since a quoted keyword is no keyword -- and
     # after a launcher its options, the operands of those options and its own
     # assignments (`timeout 5 git commit`, `xargs -I{} git commit`,
     # `nice -n 10 git commit`, `env -u K V=1 git commit`); a word right after
@@ -20334,11 +20511,12 @@ resolve_primary_mutations() {
     # PCM_EXT is set when a launcher was crossed: what follows runs as a
     # child process, not as a builtin of this shell. Record the two repository
     # selectors here so the Git option loop can override each one independently.
-    function pcm_cmdidx(toks, m, selectors, parsed, cwd,    j, b, prevflag, skipopts, envargs, uncertain, name, dir, envcwd, chdir_seen) {
+    function pcm_cmdidx(toks, m, selectors, parsed, cwd,    j, b, w, prevflag, skipopts, envargs, uncertain, name, dir, envcwd, chdir_seen) {
         j = 1; skipopts = 0; PCM_EXT = 0; PCM_CHILD_CWD = cwd
         while (j <= m) {
             b = toks[j]
-            if (b == "git" || b == "gh" || b == "cd") {
+            w = pcm_decoded(b)
+            if (w == "git" || w == "gh" || w == "cd") {
                 # A generic launcher may discard assignments or change cwd.
                 if (uncertain || !parsed) for (name in selectors) selectors[name] = UNKNOWN
                 if (uncertain && chdir_seen) PCM_CHILD_CWD = UNKNOWN
@@ -20435,12 +20613,17 @@ resolve_primary_mutations() {
 
     # Display commands leave the cwd and worktree paths intact, but the shell
     # can still redirect their output or evaluate their arguments first.
-    function pcm_probe_readonly(seg,    w, type, n, i) {
-        if (seg !~ /^(pwd|echo|true|false|:|command|printf|git[ \t]+status)([ \t]|$)/) return 0
+    function pcm_probe_readonly(seg,    w, type, n, i, exe) {
+        if (seg !~ /^(pwd|echo|true|false|:|command|printf|git)([ \t]|$)/ &&
+            seg !~ /^[^ \t]*[\047"\\]/) return 0
         n = shell_lex(seg, w, type, 1)
+        exe = pcm_decoded(w[1])
+        if (exe == "git") {
+            if (pcm_decoded(w[2]) != "status") return 0
+        } else if (exe !~ /^(pwd|echo|true|false|:|command|printf)$/) return 0
         for (i = 1; i <= n; i++)
             if (type[i] != "w") return 0
-        if (w[1] == "command" || w[1] == "printf") return pcm_readonly_builtin(w[1], w, n)
+        if (exe == "command" || exe == "printf") return pcm_readonly_builtin(exe, w, n)
         for (i = 2; i <= n; i++)
             if (pcm_word(w[i], "syntax", 1) == UNKNOWN) return 0
         return 1
@@ -20449,8 +20632,9 @@ resolve_primary_mutations() {
     # A literal cd step connected by && establishes the next probe directory.
     # Reject CDPATH searches and parent traversal (logical vs physical cd).
     function pcm_probe_cd(seg, cwd,    w, type, n, dir) {
-        if (seg !~ /^cd[ \t]/) return ""
+        if (seg !~ /^cd[ \t]/ && seg !~ /^[^ \t]*[\047"\\]/) return ""
         n = shell_lex(seg, w, type, 1)
+        if (type[1] != "w" || pcm_decoded(w[1]) != "cd") return ""
         if ((n != 2 && !(n == 3 && w[2] == "--")) ||
             type[n] != "w" || pcm_word(w[n], "syntax") == UNKNOWN) return ""
         dir = pcm_word(w[n], "literal")
@@ -20519,15 +20703,29 @@ resolve_primary_mutations() {
         return 0
     }
 
+    # Whether a segment may hold a `git` or `gh` executable and a `checkout`,
+    # `switch` or `commit` word (repo#1409). bash removes the quotes and
+    # backslashes of a word before it looks the command up, so they are
+    # dropped from a copy of the segment before the words are looked for:
+    # `g""it`, `gi\t` and `git comm\it` are candidates too and go through the
+    # lexer, which keeps their argument boundaries and redirections. What the
+    # words really name is decided on the original segment (pcm_cmdidx).
+    function pcm_cand(seg,    t) {
+        t = seg
+        gsub(/[\047"\\]/, "", t)
+        return (index(t, "git") || index(t, "gh")) &&
+               (index(t, "checkout") || index(t, "switch") || index(t, "commit"))
+    }
+
     # One command segment, starting in cwd: returns the cwd after it. A cd
     # there leaves PCM_CD_FAILED at 1 when its operand names a directory that
     # is not there or cannot be entered (repo#1072, repo#1137): the returned
     # cwd is then the one it named, and pcm_text decides which of the two the
     # next command runs in.
-    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name) {
+    function pcm_seg(seg, cwd, can_probe, state,    wseg, m, j, toks, cdarg, cdclass, args, gcwd, k, sub_, carg, ci, kinds, kind, parsed, opt, value, selectors, slot, name, exe) {
         if (seg == "") return cwd
         PCM_WRITES = ""
-        if ((index(seg, "git") || index(seg, "gh")) && (index(seg, "checkout") || index(seg, "switch") || index(seg, "commit")) && seg !~ /`|[$<>]\(|\$\047/)
+        if (pcm_cand(seg) && seg !~ /`|[$<>]\(|\$\047/)
             parsed = pcm_git_words(seg, toks)
         m = parsed
         if (!m) {
@@ -20547,7 +20745,8 @@ resolve_primary_mutations() {
         if (!can_probe) PCM_WRITES = UNKNOWN
         for (j = ci; j <= m; j++) toks[j - ci + 1] = toks[j]
         m -= ci - 1
-        if (toks[1] == "cd") {
+        exe = pcm_decoded(toks[1])
+        if (exe == "cd") {
             # Behind a launcher this is not the builtin: it runs in a child
             # process and the cwd of the line is whatever it was.
             if (PCM_EXT) return cwd
@@ -20573,7 +20772,7 @@ resolve_primary_mutations() {
         # PR head into the checkout and moves it there. Resolved from the
         # segment cwd (a `cd` prefix threads through above; gh has no -C
         # option). Emitted with a marker subcmd the caller denies outright.
-        if (toks[1] == "gh") {
+        if (exe == "gh") {
             for (j = 2; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
             if (!pcm_only_help("gh-global", 2, m, 0))
                 printf "%s\037gh-pr-checkout\037\037\037\037\037\037\n", PCM_CHILD_CWD
@@ -20600,7 +20799,7 @@ resolve_primary_mutations() {
             }
         }
         if (k > m) return cwd
-        sub_ = toks[k]
+        sub_ = pcm_decoded(toks[k])
         if (sub_ != "checkout" && sub_ != "switch" && sub_ != "commit") return cwd
         for (j = k + 1; j <= m; j++) argv[j] = pcm_word(toks[j], "argument")
         if (pcm_only_help(sub_, k+1, m, 0)) return cwd
@@ -20683,12 +20882,21 @@ resolve_primary_mutations() {
     # must therefore stay at 50 or fewer in total: reuse a local before adding
     # one (o holds the segment offsets before the loop, a mark offset in it).
     function pcm_text(s, ctx, depth, mode,    n, i, segs, so, off, o, ne, B, k, hi, ops, nops, seg, before, inherit_bindings, name, m, words,
-                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd, run, held) {
+                                                    t, d, cwd, nctx, nd, PO, PC, subctx, opened, f, hd0, only_assignments, scope, state, definite, bodyseg, closers, first_body, can_probe, cd_cwd, probe_after_cd, run, held, cse) {
         ne = 0
-        if (mode != 0 && depth < PCM_MAXD) ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
+        # The case state the text starts in (#1062); it ends in PCM_TXCS.
+        cse = PCM_CSI; PCM_SPN = 0
+        if (mode != 0 && depth < PCM_MAXD) {
+            ne = pcm_bodies(s, mode, B, 0, depth == 0 && mode == 1)
+            if (mode == 1) cse = PCM_CSO
+        }
+        PCM_CSI = ""
         t = s
         for (k = 1; k <= ne; k++)
             if (B[k, "k"] == "b") t = pcm_blank(t, B[k, "p"], B[k, "e"] - 1)
+        # `case WORD in` and each pattern list are not command text: the
+        # first command of an arm is the one a segment starts with.
+        for (k = 1; k <= PCM_SPN; k++) t = pcm_blank(t, PCM_SPA[k], PCM_SPB[k])
         n = split(qsplit(t), segs, "\n")
         # qsplit_op is global and a nested scan below calls qsplit again.
         nops = qsplit_nops
@@ -20755,7 +20963,7 @@ resolve_primary_mutations() {
                     # frame the scan of the body opens itself hangs under it).
                     opened = (B[k, "e"] > length(s))
                     f = 0
-                    if (opened) { f = ++PCM_FN; pcm_open(f, B[k, "c"], depth + 1, PCM_CUR, mode) }
+                    if (opened) { f = ++PCM_FN; pcm_open(f, B[k, "c"], depth + 1, PCM_CUR, mode); PCM_FCS[f] = B[k, "s"] }
                     pcm_enter(depth + 1)
                     subctx = pcm_text(B[k, "t"], run, depth + 1, 1)
                     pcm_leave(depth + 1)
@@ -20819,17 +21027,20 @@ resolve_primary_mutations() {
             nd = d - PC[i]
             ctx = pcm_ctxcut(ctx, (nd < 0 ? 0 : nd))
         }
+        PCM_TXCS = cse
         return ctx
     }
 
     # The line continues a substitution that is still open: its text up to
     # the closing delimiter of the innermost open frame is the body of that
     # frame. Returns what follows the delimiter, for the enclosing context.
-    function pcm_frame(line,    f, j, fmode, C) {
+    function pcm_frame(line,    f, j, fmode, C, cs) {
         while (PCM_CUR > 0 && line != "") {
             f = PCM_CUR
             split(line, C, "")   # pcm_close indexes C (#16267)
+            PCM_CS = PCM_FCS[f]
             j = pcm_close(line, 1, PCM_FK[f], C)
+            cs = PCM_CSO
             # A frame inside an unquoted heredoc body holds shell code: live
             # text, quotes and all. Any other frame may hold a heredoc of its
             # own, whose body lines keep the mode of their delimiter.
@@ -20837,7 +21048,9 @@ resolve_primary_mutations() {
             if (PCM_FM[f] != 2 && PCM_HDI <= PCM_HDN)
                 fmode = (PCM_HDQ[PCM_HDI] ? 0 : 2)
             pcm_enter(PCM_FD[f])
+            PCM_CSI = PCM_FCS[f]
             PCM_FCTX[f] = pcm_text((j == 0 ? line : substr(line, 1, j - 1)), PCM_FCTX[f], PCM_FD[f], fmode)
+            PCM_FCS[f] = cs
             pcm_leave(PCM_FD[f])
             if (j == 0) return ""
             PCM_CUR = PCM_FP[f]
@@ -20872,8 +21085,13 @@ resolve_primary_mutations() {
         PCM_FN = 0      # substitution frames ever opened
         PCM_CUR = 0     # the innermost one still open; 0 = none
         PCM_ST = ""     # quote state at the end of the previous line
+        PCM_WDELIM = " \t;&|()<>" DQ SQ "`$\\"   # ends a plain shell word (pcm_cs_char)
+        PCM_CSLIVE = 0  # a `case` has been seen: the case state is tracked (#1062)
+        PCM_CS = ""; PCM_CSI = ""; PCM_CSO = ""; PCM_TXCS = ""
+        TCS = ""        # the case state at the end of the previous line
     }
     {
+        if (!PCM_CSLIVE && index($0, "case")) PCM_CSLIVE = 1
         # The heredoc queue is textual: a line equal to the current delimiter
         # ends that body whatever else the line is to a substitution still open.
         inhdoc = (PCM_HDI <= PCM_HDN); wadhoc = 0
@@ -20898,7 +21116,9 @@ resolve_primary_mutations() {
             next
         }
         # 3. Ordinary command text.
+        PCM_CSI = TCS
         TCTX = pcm_text(line, TCTX, 0, 1)
+        TCS = PCM_TXCS
     }'
 }
 
@@ -21111,10 +21331,45 @@ primary_checkout_is_protected() {
 # "$BR"`) is resolved — before the main/master, ref and path classification,
 # so a legitimate quoted restore or return-to-default is no longer misread as
 # the #14973 catch-all (a false deny).
+# Also denied (repo#1409): the same mutation behind a command word that is
+# spelled with quotes or backslashes. bash drops a backslash, an empty quote
+# pair and a quote pair inside a word before it looks the command up, so
+# `\git commit -m x`, `""git commit -m x`, `'git' commit -m x`,
+# `g""it commit -m x`, `gi\t commit -m x`, `git comm\it -m x`,
+# `git "commit" -m x`, `\gh pr checkout 5` and `\git checkout <branch>` ran
+# the bare command in the primary checkout and were allowed: the candidate
+# grep and the resolver both compared the bare letters. Both now read the
+# executable word, the Git subcommand and the gh `pr` / `checkout` words the
+# way bash does, with the same policy as the bare spelling (help, a file
+# restore and the default branch stay allowed, a `-C` selector and a `cd`
+# before the command still resolve the cwd, and a quoted word that is only an
+# argument stays inert). The limits of that reading are recorded in the
+# resolver's header (a runtime expansion such as `g$Xit`, ANSI-C quoting, and
+# a prefix word in a quoted spelling).
+#
+# The candidate grep is the only way in to the scanner, and it reads the text
+# as it is spelled: a command word is admitted when a list operator, "(",
+# "{", a backquote, a blank or the start of the text stands directly before
+# it. The ")" that ends a `case` pattern list stands there too (repo#1321):
+# `case $x in *)git commit -m x ;; esac` has no blank at that boundary, and
+# while the class stopped at "(" the arm that #1062 taught the scanner to
+# read never reached it.
 # Gated by primary_checkout_mutation_guard_enabled(), evaluated lazily.
+#
+# The candidate grep admits the spellings above by letting quote and
+# backslash bytes stand anywhere in those words. It only admits a candidate:
+# the resolver reads the original spelling and decides what each word names.
 # =============================================================================
+_pcm_cand_q="['\"\\\\]*"
+_pcm_cand_git="g${_pcm_cand_q}i${_pcm_cand_q}t"
+_pcm_cand_gh="g${_pcm_cand_q}h"
+_pcm_cand_pr="p${_pcm_cand_q}r"
+_pcm_cand_checkout="c${_pcm_cand_q}h${_pcm_cand_q}e${_pcm_cand_q}c${_pcm_cand_q}k${_pcm_cand_q}o${_pcm_cand_q}u${_pcm_cand_q}t"
+_pcm_cand_switch="s${_pcm_cand_q}w${_pcm_cand_q}i${_pcm_cand_q}t${_pcm_cand_q}c${_pcm_cand_q}h"
+_pcm_cand_commit="c${_pcm_cand_q}o${_pcm_cand_q}m${_pcm_cand_q}m${_pcm_cand_q}i${_pcm_cand_q}t"
+_pcm_cand_re="(^|[;&|()\`{]|[[:space:]])(((${_pcm_cand_q}${_pcm_cand_git}${_pcm_cand_q}[[:space:]].*(${_pcm_cand_checkout}|${_pcm_cand_switch}|${_pcm_cand_commit}))|(${_pcm_cand_q}${_pcm_cand_gh}${_pcm_cand_q}[[:space:]].*${_pcm_cand_pr}${_pcm_cand_q}[[:space:]]+${_pcm_cand_q}${_pcm_cand_checkout})))"
 if [[ -n "${LOOM_SWEEP_ID:-}${LOOM_WORKTREE_PATH:-}${LOOM_WORKSPACE:-}" ]] \
-   && echo "$COMMAND_NO_COMMENT" | grep -qE '(^|[;&|(`{]|[[:space:]])((git[[:space:]].*(checkout|switch|commit))|(gh[[:space:]].*pr[[:space:]]+checkout))' \
+   && echo "$COMMAND_NO_COMMENT" | grep -qE "$_pcm_cand_re" \
    && primary_checkout_mutation_guard_enabled \
    && ! primary_checkout_document_only "$COMMAND"; then
     _pcm_ws_common=""

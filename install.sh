@@ -237,8 +237,8 @@ linked_channel_dir()  { printf '%s/%s/%s' "$1" "$LINKED_TOOL" "$2"; }
 # file: <source-rel>TAB<tree-rel>TAB<exec:0|1>. Exactly what copy mode installs
 # under .claude/skills/repo/ and .claude/commands/repo/, plus the dispatcher,
 # and nothing that is not payload (commands/repo/tests/ never ships). The
-# command files are enumerated by the caller (one per commands/repo/*.md) and
-# the Codex surface is generated, so neither is listed here.
+# caller enumerates the commands and reference guides and builds the Codex
+# surface.
 linked_payload_specs() {
   printf 'skills/repo/SKILL.md\tskills/repo/SKILL.md\t0\n'
   printf 'hooks/repo/guard-destructive.sh\tskills/repo/hooks/guard-destructive.sh\t1\n'
@@ -249,11 +249,6 @@ linked_payload_specs() {
   printf 'scripts/repo/repo-org-policy.py\tskills/repo/scripts/repo-org-policy.py\t1\n'
   printf 'scripts/repo/repo-optimize-ci.py\tskills/repo/scripts/repo-optimize-ci.py\t1\n'
   printf 'scripts/repo/resync-installed.sh\tskills/repo/scripts/resync-installed.sh\t1\n'
-  local ref
-  for ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
-    [[ -f "$ref" ]] || continue
-    printf 'skills/repo/references/%s\tskills/repo/references/%s\t0\n' "${ref##*/}" "${ref##*/}"
-  done
 }
 
 # --- host side (--host) ------------------------------------------------------
@@ -281,10 +276,9 @@ host_render_into() {
 # surface pre-rendered once per version because it is the same for every
 # consumer (L1/L4).
 host_stage_tree() {
-  local dest="$1" src_rel tree_rel is_exec cmd verb commands name
+  local dest="$1" src_rel tree_rel is_exec guide cmd verb commands name
   mkdir -p "$dest/commands/repo" "$dest/skills/repo/hooks" "$dest/skills/repo/scripts" \
-           "$dest/hooks" "$dest/codex-skills/$CODEX_SKILL_SLUG"
-  local ref ref_name
+           "$dest/skills/repo/references" "$dest/hooks" "$dest/codex-skills/$CODEX_SKILL_SLUG"
   printf '%s\n' "$VERSION" >"$dest/VERSION"
   printf '%s\n' "$REPO_SKILLS_LINKED_LAYOUT_VERSION" >"$dest/layout_version"
   while IFS=$'\t' read -r src_rel tree_rel is_exec; do
@@ -292,14 +286,11 @@ host_stage_tree() {
     mkdir -p "$(dirname "$dest/$tree_rel")"
     host_render_into "$SOURCE_ROOT/$src_rel" "$dest/$tree_rel" "$is_exec"
   done < <(linked_payload_specs)
-  # The Codex surface carries the same source-backed references the copy install
-  # writes to $CODEX_REFERENCES_REL, so a linked .agents/skills/repo resolves them.
-  for ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
-    [[ -f "$ref" ]] || continue
-    ref_name="${ref##*/}"
-    mkdir -p "$dest/skills/repo/references" "$dest/codex-skills/$CODEX_SKILL_SLUG/references"
-    host_render_into "$ref" "$dest/codex-skills/$CODEX_SKILL_SLUG/references/$ref_name" 0
+  for guide in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+    host_render_into "$guide" "$dest/skills/repo/references/${guide##*/}" 0
   done
+  # The consumer's .agents/skills/repo link points to codex-skills itself.
+  cp -R "$dest/skills/repo/references" "$dest/codex-skills/" || error "could not stage the Codex reference guides"
   commands="$(list_commands | sort -u)"
   while IFS= read -r cmd; do
     [[ -n "$cmd" ]] || continue

@@ -12,17 +12,37 @@
 # Usage:
 #   scripts/version.sh                 # print current version
 #   scripts/version.sh check           # verify VERSION and package.json agree (exit 1 if not)
-#   scripts/version.sh bump <level> [--tag] [--no-commit]  # level = major|minor|patch
+#   scripts/version.sh bump <level> [--tag] [--no-commit]  # level = major|minor|patch|auto
 #   scripts/version.sh set <version> [--tag] [--no-commit] # set VERSION (and package.json) to an exact value
+#
+# Releases are cut on main (#1427): a pull request never edits VERSION,
+# package.json's version or CHANGELOG.md, and CI refuses a diff that changes a
+# version value (scripts/check-installed-surface-version-bump.sh
+# --forbid-bump). After a merge changes the installed surface,
+# .github/workflows/tag-version.yml runs scripts/cut-release.sh, which calls
+# `bump auto` here.
 #
 # CHANGELOG: `bump` and `set` also turn `## Unreleased` into `## <new> (date)`
 # (leaving a fresh empty `## Unreleased` above it) when CHANGELOG.md exists and
 # has no heading for <new> yet (#769).
 #
-# Committing: `bump` and `set` write VERSION (plus package.json), `git add` them
-# — along with CHANGELOG.md when present — and then commit them. They STAGE the
-# files WITHOUT committing, leaving them for the caller to fold into a commit of
-# their own, in either of these two cases (#536):
+# Pending changelog files (#1427): a pull request leaves its changelog entry
+# in its own file instead of editing CHANGELOG.md — changelog.d/<name>.md holds
+# the bullet(s) exactly as they should read in CHANGELOG.md. Whenever a heading
+# is cut, every changelog.d/*.md file is folded in under it, in file-name
+# order, and deleted, so the entries ship in the bump commit. A file named
+# <name>.minor.md or <name>.major.md asks for that release level: `bump auto`
+# cuts at the highest level any pending file asks for (patch when none does),
+# and an explicit level is never raised. Pending files that could not be
+# folded (no `## Unreleased` heading to cut) stay in changelog.d/ for the next
+# cut and are named on stderr. Anything else under changelog.d/ — another file
+# name, a hidden file, a directory, a symbolic link, an unreadable file — stops
+# the bump before anything is written: nothing there may go unread.
+#
+# Committing: `bump` and `set` then stage VERSION, package.json, the folded
+# changelog files' deletions and (when present) CHANGELOG.md, and commit only
+# those paths. They leave the files staged for the caller to fold into a
+# commit of their own in either of these cases (#536):
 #
 #   * `--no-commit` was passed — for a caller assembling one commit out of
 #     several steps (a release script, a scripted edit sequence).
@@ -46,6 +66,7 @@ unset CDPATH
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION_FILE="$ROOT/VERSION"
 PKG_FILE="$ROOT/package.json"
+CHANGELOG_DIR="$ROOT/changelog.d"
 
 read_version() { tr -d '[:space:]' < "$VERSION_FILE"; printf '\n'; }
 
@@ -125,27 +146,150 @@ resolve_commit_mode() {
   fi
 }
 
+# pending_changelog_files: print the pending changelog files, one path per
+# line, in file-name order under the C locale — the order does not follow the
+# caller's locale, so two machines fold the same release the same way. Prints
+# nothing when changelog.d/ is absent or empty. Fails, naming the entry, when
+# something under changelog.d/ is not a changelog file the fold can read and
+# then remove: by then VERSION and package.json have been written, so an entry
+# that fails there leaves a half-made release behind.
+pending_changelog_files() (
+  [ -e "$CHANGELOG_DIR" ] || [ -L "$CHANGELOG_DIR" ] || return 0
+  if [ -L "$CHANGELOG_DIR" ] || ! [ -d "$CHANGELOG_DIR" ] \
+     || ! [ -r "$CHANGELOG_DIR" ] || ! [ -w "$CHANGELOG_DIR" ] || ! [ -x "$CHANGELOG_DIR" ]; then
+    echo "version.sh: changelog.d is not a directory this script can read and write" >&2
+    return 1
+  fi
+  LC_ALL=C
+  export LC_ALL
+  # dotglob: a hidden entry is an entry like any other. nullglob rather than an
+  # existence test, which a dangling symbolic link would fail unnoticed.
+  shopt -s dotglob nullglob
+  local f name why
+  for f in "$CHANGELOG_DIR"/*; do
+    name="${f##*/}"
+    why=""
+    case "$name" in
+      .*) why="a hidden file" ;;
+      *$'\n'*) why="its name holds a line break" ;;
+      *.md)
+        if [ -L "$f" ]; then why="a symbolic link"
+        elif ! [ -f "$f" ]; then why="not a regular file"
+        elif ! [ -r "$f" ]; then why="not readable"
+        fi
+        ;;
+      *) why="its name does not end in .md" ;;
+    esac
+    if [ -n "$why" ]; then
+      echo "version.sh: not a changelog file: changelog.d/$name ($why) — changelog.d/ holds a pull request's entries only (<name>.md, or <name>.minor.md / <name>.major.md to ask for a higher release level)" >&2
+      return 1
+    fi
+    printf '%s\n' "$f"
+  done
+)
+
+# resolve_pending: read changelog.d/ once, before anything is written, so a
+# file the fold cannot read refuses the whole bump with the tree untouched.
+PENDING=""
+resolve_pending() {
+  PENDING="$(pending_changelog_files)" || {
+    echo "version.sh: nothing was written" >&2
+    exit 2
+  }
+}
+
+# pending_level: the release level the pending changelog files ask for. The
+# highest request wins; a file with no level in its name asks for a patch.
+pending_level() {
+  local f name level=patch
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    name="${f##*/}"
+    name="${name%.md}"
+    case "$name" in
+      *.major) level=major ;;
+      *.minor) [ "$level" = major ] || level=minor ;;
+    esac
+  done <<<"$PENDING"
+  printf '%s\n' "$level"
+}
+
+# report_unfolded <why>: say on stderr that the pending changelog files stay in
+# changelog.d/ because no heading was cut. Says nothing when there are none.
+report_unfolded() {
+  local f
+  [ -n "$PENDING" ] || return 0
+  echo "version.sh: $1 — these pending changelog files were not folded and stay for the next cut:" >&2
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    echo "  changelog.d/${f##*/}" >&2
+  done <<<"$PENDING"
+}
+
+# fold_pending: print the text the pending changelog files add under the new
+# heading — each file's lines without the blank ones at either end — in
+# file-name order. A file that is blank throughout adds nothing.
+fold_pending() {
+  local f
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    awk '
+      !started && /^[[:space:]]*$/ { next }
+      { started = 1; buf[n++] = $0 }
+      END {
+        while (n > 0 && buf[n - 1] ~ /^[[:space:]]*$/) n--
+        for (i = 0; i < n; i++) print buf[i]
+      }
+    ' "$f"
+  done <<<"$PENDING"
+}
+
 # cut_changelog_heading <new>: when CHANGELOG.md has a `## Unreleased` heading
 # and no heading for <new> yet, emit `## Unreleased` (now empty) followed by
 # `## <new> (YYYY-MM-DD)`, so the entries that shipped under this bump land under
-# their release and scripts/check-changelog-version.sh stays green (#769).
+# their release and scripts/check-changelog-version.sh stays green (#769). The
+# pending changelog files are folded in under that heading and deleted.
 # No-op without CHANGELOG.md, without an Unreleased heading, or when <new>
-# already has a heading (a re-run, or a heading cut by hand).
+# already has a heading (a re-run, or a heading cut by hand); pending files
+# then stay in changelog.d/ and are named on stderr.
 cut_changelog_heading() (
-  local new="$1" f="$ROOT/CHANGELOG.md" re tmp mode
-  [ -f "$f" ] || return 0
+  local new="$1" f="$ROOT/CHANGELOG.md" re tmp fold mode
+  [ -f "$f" ] || { report_unfolded "there is no CHANGELOG.md"; return 0; }
   re="$(printf '%s' "$new" | sed 's/\./\\./g')"
-  if grep -Eq "^##[[:space:]]+v?\[?${re}\]?([[:space:]]|\$)" "$f"; then return 0; fi
-  grep -Eq '^##[[:space:]]+Unreleased[[:space:]]*$' "$f" || return 0
+  if grep -Eq "^##[[:space:]]+v?\[?${re}\]?([[:space:]]|\$)" "$f"; then
+    report_unfolded "CHANGELOG.md already has a heading for $new"
+    return 0
+  fi
+  if ! grep -Eq '^##[[:space:]]+Unreleased[[:space:]]*$' "$f"; then
+    report_unfolded "CHANGELOG.md has no '## Unreleased' heading to cut"
+    return 0
+  fi
   # Read the original mode with GNU or BSD stat before replacing the file.
   mode="$(stat -L -c '%a' "$f" 2>/dev/null || stat -L -f '%Lp' "$f")"
   tmp="$(mktemp "$ROOT/.CHANGELOG.md.XXXXXX")"
-  trap 'rm -f "$tmp"' EXIT
-  awk -v hdr="## $new ($(date +%F))" '
-    !done && /^##[[:space:]]+Unreleased[[:space:]]*$/ { print; print ""; print hdr; done=1; next }
+  fold="$(mktemp "$ROOT/.CHANGELOG.fold.XXXXXX")"
+  trap 'rm -f "$tmp" "$fold"' EXIT
+  # The folded text goes through a file rather than an awk -v assignment: -v
+  # interprets backslash escapes, and changelog text may contain any character.
+  fold_pending > "$fold"
+  awk -v hdr="## $new ($(date +%F))" -v fold="$fold" '
+    !done && /^##[[:space:]]+Unreleased[[:space:]]*$/ {
+      print; print ""; print hdr; done = 1
+      if ((getline line < fold) > 0) { print ""; print line }
+      while ((getline line < fold) > 0) print line
+      close(fold)
+      next
+    }
     { print }' "$f" > "$tmp"
   chmod "$mode" "$tmp"
   mv "$tmp" "$f"
+  # The entries now live in CHANGELOG.md; their files leave the tree here and
+  # are staged as deletions by apply_version.
+  local entry
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    rm -f "$entry"
+  done <<<"$PENDING"
 )
 
 # apply_version <new> <commit-message>: write + stage the version files, then
@@ -153,16 +297,25 @@ cut_changelog_heading() (
 # whose commit plumbing was otherwise identical.
 apply_version() {
   local new="$1" msg="$2"
+  local version_files=(VERSION package.json)
   printf '%s\n' "$new" > "$VERSION_FILE"
   sync_pkg "$new"
   cut_changelog_heading "$new"
-  git -C "$ROOT" add VERSION package.json
-  [ -f "$ROOT/CHANGELOG.md" ] && git -C "$ROOT" add CHANGELOG.md || true
+  git -C "$ROOT" add -- "${version_files[@]}"
+  if [ -f "$ROOT/CHANGELOG.md" ] && git -C "$ROOT" add -- CHANGELOG.md; then
+    version_files+=(CHANGELOG.md)
+  fi
+  # Only deletions of tracked changelog files are staged (-u): an entry that
+  # was not folded is not this commit's to add.
+  if git -C "$ROOT" add -u -- changelog.d 2>/dev/null \
+     && [ -n "$(git -C "$ROOT" diff --cached --name-only -- changelog.d)" ]; then
+    version_files+=(changelog.d)
+  fi
   if [ -n "$COMMIT_SKIP_REASON" ]; then
     echo "version.sh: $COMMIT_SKIP_REASON — version files staged, not committed (fold them into your own commit)" >&2
     return 0
   fi
-  git -C "$ROOT" commit -q -m "$msg"
+  git -C "$ROOT" commit -q -m "$msg" --only -- "${version_files[@]}"
 }
 
 cmd="${1:-print}"
@@ -205,14 +358,16 @@ case "$cmd" in
       case "$1" in
         --tag) tag=true ;;
         --no-commit) no_commit=true ;;
-        *) echo "usage: version.sh bump <major|minor|patch> [--tag] [--no-commit]" >&2; exit 2 ;;
+        *) echo "usage: version.sh bump <major|minor|patch|auto> [--tag] [--no-commit]" >&2; exit 2 ;;
       esac
       shift
     done
-    case "$level" in major|minor|patch) ;; *)
-      echo "usage: version.sh bump <major|minor|patch> [--tag] [--no-commit]" >&2; exit 2 ;;
+    case "$level" in major|minor|patch|auto) ;; *)
+      echo "usage: version.sh bump <major|minor|patch|auto> [--tag] [--no-commit]" >&2; exit 2 ;;
     esac
     resolve_commit_mode "$no_commit" "$tag"
+    resolve_pending
+    if [ "$level" = auto ]; then level="$(pending_level)"; fi
     cur="$(read_version)"
     IFS=. read -r MA MI PA <<EOF
 $cur
@@ -249,6 +404,7 @@ EOF
       exit 2
     fi
     resolve_commit_mode "$no_commit" "$tag"
+    resolve_pending
     apply_version "$new" "chore: set version to $new"
     if [ "$tag" = true ]; then
       git -C "$ROOT" tag -a "v$new" -m "v$new"
@@ -257,7 +413,7 @@ EOF
     ;;
 
   *)
-    echo "usage: version.sh [print|check|bump <level> [--tag] [--no-commit]|set <version> [--tag] [--no-commit]]" >&2
+    echo "usage: version.sh [print|check|bump <major|minor|patch|auto> [--tag] [--no-commit]|set <version> [--tag] [--no-commit]]" >&2
     exit 2
     ;;
 esac

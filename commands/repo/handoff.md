@@ -19,11 +19,8 @@ It **composes** the existing commands rather than reimplementing them —
 — and adds only what does not exist yet: the CLI version check, the handoff
 note, and exact restart instructions.
 
-**Runtime detection:** determine which CLI is hosting this session so preflight,
-version check, and restart instructions match the active runtime:
-- **Antigravity CLI (`agy`)**: `ANTIGRAVITY_AGENT=1` is set in the environment.
-- **Codex CLI (`codex`)**: `CODEX_CI` or `CODEX_HOME` is set (and not `ANTIGRAVITY_AGENT=1`).
-- **Claude Code (`claude`)**: default when neither of the above is set.
+**Runtime:** `ANTIGRAVITY_AGENT=1` means Antigravity CLI (`agy`); otherwise
+`CODEX_CI` or `CODEX_HOME` means Codex CLI; otherwise Claude Code.
 
 **Relationship to `/compact`:** compaction handles the *soft* boundary —
 context pressure within a continuous session. `/repo:handoff` handles the
@@ -52,75 +49,22 @@ below produces a note; this step proves the note has a reader first. Branch by
 the detected runtime:
 
 - **Antigravity CLI (`ANTIGRAVITY_AGENT=1`):** the reader is the
-  `"repo-skills-handoff"` entry in `.agents/hooks.json`. Verify that the file
-  contains one JSON object, that the entry and its `SessionStart` hook are
-  enabled, and that the command reaches the handoff hook from `.agents/`.
-  Copy installs use the bridge and its sibling handoff script. Linked
-  installs use the recorded channel's dispatcher to verify the bridge,
-  handoff script, and minimum version. Check that `.claude/handoff.md` is
-  gitignored.
+  `"repo-skills-handoff"` entry in `.agents/hooks.json`.
+  **Read before running this step:** `.claude/skills/repo/references/handoff-runtimes.md`
+  (or `.agents/skills/repo/references/handoff-runtimes.md`). Run its
+  preflight block; a non-zero exit is a blocking failure, and the guide gives
+  the repair.
 
-  ```bash
-  (
-    git check-ignore -q .claude/handoff.md || exit 1
-    # Select enabled entries explicitly because jq's // treats false as absent.
-    AGY_CMDS="$(jq -sre '
-      select(length == 1 and (.[0] | type == "object"))
-      | .[0]["repo-skills-handoff"] as $e
-      | select(($e | type) == "object" and $e.enabled != false)
-      | ($e.SessionStart // [])[]?
-      | select(.enabled != false and (has("type") == false or .type == "command"))
-      | .command | strings' .agents/hooks.json)" || exit 1
-    AGY_DISPATCH=""
-    if [ -f .repo/install-metadata.json ]; then
-      AGY_DISPATCH="$(jq -sr '
-        if length == 1 and (.[0] | type == "object") then .[0]
-        else error("install metadata must contain one JSON object") end
-        | select(.mode == "linked")
-        | .link_root + "/repo/" + .channel + "/hooks/dispatch.sh"
-      ' .repo/install-metadata.json)" || exit 1
-    fi
-    if [ -n "$AGY_DISPATCH" ]; then
-      AGY_QUOTED="$(jq -nr --arg p "$AGY_DISPATCH" '$p | @sh')" || exit 1
-      # Match the installed dispatcher invocation without evaluating hook commands.
-      AGY_PREFIX="d=$AGY_QUOTED"'; if [ -x "$d" ]; then "$d" agy:SessionStart && exit 0; fi; '
-      while IFS= read -r c; do
-        case "$c" in
-          "$AGY_PREFIX"*)
-            (cd .agents && "$AGY_DISPATCH" agy:SessionStart --check </dev/null) && exit 0
-            ;;
-        esac
-      done <<<"$AGY_CMDS"
-    else
-      while IFS= read -r c; do
-        case "$c" in
-          */guard-agy-bridge.sh)
-            (cd .agents && test -x "$c" && test -x "${c%/*}/session-start-handoff.sh") && exit 0
-            ;;
-        esac
-      done <<<"$AGY_CMDS"
-    fi
-    exit 1
-  )
-  ```
-
-  If the entry or its command is missing, disabled, or stale, re-run the
-  installer in the consumer's copy or linked mode with `--no-codex` omitted.
-  If the installer skipped local hooks because the workspace shares its hook
-  configuration, make the copy-installed hook scripts trackable and reinstall.
-  For a missing or outdated linked channel, repair the host payload or
-  activate a compatible version in the recorded channel. If
-  `.agents/hooks.json` fails validation, correct it to contain one JSON object.
-
-- **Codex CLI:** Codex does not run a `SessionStart` hook for this repo, so no
-  hook preflight can succeed automatically. Check `git check-ignore -q .claude/handoff.md`
-  (auto-fix if missing, except under `--dry-run`) and note in step 5 that the
-  operator should read `.claude/handoff.md` manually after restarting.
+- **Codex CLI:** no `SessionStart` hook runs. Only run check 4 below, and say in
+  step 5 that the operator must read the note by hand.
 
 - **Claude Code (default):** the reader is a `session-start-handoff.sh`
   **SessionStart hook** in two halves — a script, and its wiring in
   `.claude/settings.json` — which `install.sh` writes to paths with different
-  git dispositions, so neither check substitutes for the other.
+  git dispositions, so neither check substitutes for the other. A **linked**
+  consumer reaches that same script through its channel's fail-closed
+  `hooks/dispatch.sh`, wired per event; check 1b tells the two wirings apart,
+  because they share no repair.
 
 Why each rule is shaped the way it is lives in the header of
 `commands/repo/tests/test-handoff-preflight.sh` — **read it before changing
@@ -137,8 +81,20 @@ ABS="$(git rev-parse --show-toplevel)/.claude/skills/repo/hooks/session-start-ha
 test -f .claude/settings.json              # absent, or present?
 jq -e . .claude/settings.json >/dev/null   # malformed, or genuinely unwired?
 
-# 2a. Our command in its variable spelling (bare or double-quoted), under every
-#     matcher we manage, with no owned absolute commands left under those matchers.
+# 1b. Copy mode or linked? A linked consumer records its link root and channel
+#     in .repo/install-metadata.json and runs the channel's fail-closed
+#     dispatcher, not the script 2a and 3 look for.
+LINKED=false D=''   # LINKED true with D empty: a receipt naming no usable root or channel
+if jq -e '.mode == "linked"' .repo/install-metadata.json >/dev/null 2>&1; then
+  LINKED=true
+  LR="$(jq -r 'if (.link_root | type) == "string" then .link_root else empty end' .repo/install-metadata.json)"
+  LC="$(jq -r 'if (.channel | type) == "string" and (.channel | test("^[A-Za-z0-9][A-Za-z0-9._-]*$")) then .channel else empty end' .repo/install-metadata.json)"
+  if test -n "$LR" && test "${LR#/}" != "$LR" && test -n "$LC"; then D="$LR/repo/$LC/hooks/dispatch.sh"; fi
+fi
+
+# 2a. Copy mode only (LINKED is false). Our command in its variable spelling
+#     (bare or double-quoted), under every matcher we manage, with no owned
+#     absolute commands left under those matchers.
 jq -e --arg c "$HOOK" --arg abs "$ABS" '
       def is_ours($c): ((.command // "") | (. == $c or . == ("\"" + $c + "\"")));
       (.hooks.SessionStart // []) as $ss |
@@ -155,10 +111,36 @@ jq -e --arg c "$HOOK" --arg abs "$ABS" '
           ((.command // "") | test("session-start-handoff\\.sh")) and ((is_ours($c) or is_ours($abs)) | not)))
     ' .claude/settings.json
 
+# 2L. Linked consumer only (LINKED is true) — replaces 2a and 2b. Under every
+#     matcher we manage, our SessionStart dispatcher for the recorded channel
+#     is wired, or a DIFFERENT session-start-handoff.sh is (the installer's
+#     per-event coexistence rule). One line per reader that will run —
+#     <matcher> TAB managed|foreign TAB <command> — then the verdict, which -e
+#     turns into the exit status.
+jq -e -r --arg d "$D" --arg re 'session-start-handoff\.sh' '
+      def covers($m): (.matcher // "") as $pattern |
+        ($pattern == "" or $pattern == "*" or ($m | try test("^(" + $pattern + ")$") catch false));
+      def managed($d): (.command // "") as $cmd | "; if [ -x \"$d\" ]; then exec \"$d\" SessionStart; else " as $invoke |
+        ($d != "" and ($cmd | (startswith("d=" + ($d | @sh) + $invoke) or startswith("d=\"" + $d + "\"" + $invoke))));
+      def foreign($re): (.hooks // []) | any(.[]?; ((.command // "") | test($re)));
+      (.hooks.SessionStart // []) as $ss |
+      ["startup","resume"] as $ms |
+      ($ms[] | . as $m | [$ss[]? | select(covers($m))] as $g |
+         if any($g[]; (.hooks // []) | any(.[]?; managed($d))) then [$m, "managed", $d]
+         else $g[] | (.hooks // [])[]? | select((.command // "") | test($re)) | [$m, "foreign", .command] end | @tsv),
+      ($ms | all(. as $m | [$ss[]? | select(covers($m))] as $g |
+         any($g[]; (.hooks // []) | any(.[]?; managed($d))) or any($g[]; foreign($re))))
+    ' .claude/settings.json
+
 # 3. Is the script that will actually run present and executable?
 #    Take the matched command (the foreign one when 2b matched), expand
 #    ${CLAUDE_PROJECT_DIR} to the repo root, THEN test it.
 test -x .claude/skills/repo/hooks/session-start-handoff.sh
+
+# 3L. Linked consumer only — replaces the line above. The dispatcher and the
+#     handoff script it delegates to, then each foreign reader 2L listed as in
+#     3: expand ${CLAUDE_PROJECT_DIR} to the repo root, THEN test it.
+test -x "$D" && test -x "$(dirname "$(dirname "$D")")/skills/repo/hooks/session-start-handoff.sh"
 
 # 4. Is the note safe from being committed?
 git check-ignore -q .claude/handoff.md
@@ -167,7 +149,7 @@ git check-ignore -q .claude/handoff.md
 The rules that make those checks correct — each guards a branch, so keep its
 sentence here even when compressing:
 
-- **Run check 1 first.** 2a and 2b are both `jq -e`, so an absent
+- **Run check 1 first.** 2a, 2b and 2L are all `jq -e`, so an absent
   `.claude/settings.json` and a malformed `.claude/settings.json` both fail
   them exactly the way a valid-but-unwired one does. Three states, three
   repairs.
@@ -205,6 +187,30 @@ sentence here even when compressing:
 - **Check 4 auto-fixes** rather than blocks — adding the entry is the
   archetypal safe fix and step 4 would have done it anyway. Say that it was
   added. Under `--dry-run`, report it and add nothing.
+- **Check 1b picks the checks by mode.** `"mode": "linked"` in
+  `.repo/install-metadata.json` is a linked consumer: run 2L and 3L and skip
+  2a, 2b and the first line of 3. A linked consumer has no
+  `.claude/skills/repo/hooks/session-start-handoff.sh` of its own, so on a
+  healthy linked install 2a and that `test -x` fail, and send the operator to
+  a reinstall that cannot help. `LINKED` true with `D` empty is a receipt that
+  names no usable link root or channel: the receipt is the failure — re-link.
+- **In a linked consumer `install.sh <repo>` is not a repair.** A plain copy
+  install over a linked consumer switches it to copy mode — it removes the
+  links and the linked wiring — instead of fixing them. Linked repairs are the
+  second table below: the host payload for a missing dispatcher or handoff
+  script, a re-link with the recorded root and channel for missing wiring.
+- **2L accepts only our dispatcher, for the recorded channel and event.** `D`
+  is built from the receipt, so a dispatcher wired for another channel, the
+  `PreToolUse` dispatcher, or a command that merely mentions `dispatch.sh` is
+  not a reader: only the `SessionStart` invocation of `$D` is. Where it is
+  absent under a matcher, a different `session-start-handoff.sh` wired there is
+  a satisfied reader, exactly as the installer defers to one per event, judged
+  by the installer's matcher rule (`""`, `*`, or a pattern covering the
+  matcher) rather than copy mode's exact match.
+- **3L never runs a reader.** A healthy reader is the handoff hook, and the
+  handoff hook consumes the note: test executability only. Report the link
+  root and channel by name with either repair — they are what the operator
+  cannot otherwise learn.
 
 A **partial** wiring — one matcher but not the other, with no foreign hook — is
 a failure, exactly as the installer treats it as incomplete and finishes it.
@@ -235,6 +241,25 @@ update .claude/settings.json — left unchanged` and wires nothing. So an
 in the installer's output, is not the wrong row — it is that state. It is
 self-diagnosing but not self-repairing: clear the cause and re-run, or wire
 the two matchers by hand.
+
+That table is the copy-mode repair. In a linked consumer a plain
+`./install.sh <repo>` switches the consumer to copy mode instead of repairing
+it, so its failures map to two other commands — the host payload and the
+consumer wiring are repaired separately:
+
+| Failing check (linked consumer) | Repair |
+|---|---|
+| `LINKED` true but `D` empty — the receipt names no usable root or channel | Re-link with the correct ones: `install.sh --link --root <link_root> --channel <channel> <repo>` |
+| 2L fails — a matcher has neither the recorded channel's dispatcher nor a foreign hook | Re-link with the recorded root and channel: `install.sh --link --root <link_root> --channel <channel> <repo>` |
+| 3L: the dispatcher, or the handoff script it delegates to, is missing or not executable | Host payload: `install.sh --host --root <link_root> --channel <channel>` — the same command the dispatcher prints when it fails closed |
+| 3L: the *foreign* script is missing or not executable | By hand (as above) |
+| No `.claude/settings.json` at all | Re-link — the linked installer creates one |
+| `.claude/settings.json` is not valid JSON | By hand — the linked installer refuses it |
+
+Both commands run from a Repo Skills checkout, with the two values read from
+the receipt. A re-link writes `.claude/settings.json` through a temp file as
+the copy installer does, and when that write fails it warns `Failed to update
+… — left unchanged` and leaves the consumer as it was.
 
 Offer to run the repair, then re-run the preflight. `--force` proceeds anyway
 and must say plainly, in the step-5 restart block, that the note will **not**
@@ -278,26 +303,15 @@ Under `--dry-run`, report what reset *would* do without acting.
 
 ### 3. Check the CLI version — before recommending a restart
 
-Best-effort, never blocking — run the check for the active runtime:
+Best-effort, never blocking:
 
-- **Antigravity CLI (`ANTIGRAVITY_AGENT=1`):**
-  ```bash
-  agy --version                    # what this session is running
-  ```
-  Report the running version and note that `agy update` applies any available
-  CLI upgrade (or **unknown** if no upstream check is available).
+```bash
+claude --version                 # what this session is running
+npm view @anthropic-ai/claude-code version 2>/dev/null   # latest, if npm is available
+```
 
-- **Codex CLI:**
-  ```bash
-  codex --version                  # what this session is running
-  npm view @openai/codex version 2>/dev/null   # latest, if npm is available
-  ```
-
-- **Claude Code (default):**
-  ```bash
-  claude --version                 # what this session is running
-  npm view @anthropic-ai/claude-code version 2>/dev/null   # latest, if npm is available
-  ```
+On another runtime use `agy --version` (upgrade: `agy update`) or
+`codex --version` instead, per the step-0 runtime guide.
 
 Report one of: **update available** (restart is worth it — note both versions),
 **current** (a restart gains nothing; if the motive was context pressure,
@@ -313,22 +327,18 @@ reset actually did — any earlier and it is speculative.
 1. `.claude/handoff.md` in this repo — repo-scoped and discoverable. Ensure
    it is gitignored (step 0 already checked this; add a `.claude/handoff.md`
    entry if not already covered) — the note is session state, never a commit.
-2. **Claude Code auto-memory only:** a pointer in Claude Code's auto-memory
-   index (`MEMORY.md` in the memory directory, when one exists): a single line —
+2. **Claude Code only:** a pointer in the agent's auto-memory index
+   (`MEMORY.md` in the memory directory, when one exists): a single line —
    `- Handoff note at .claude/handoff.md — READ FIRST, then delete note + this line.`
-   The memory index is read automatically at session start in Claude Code, but
-   it arrives as passive background context, not an instruction — so the
-   pointer is a *best-effort backup*, not a guarantee the note is read (a live
-   handoff has been observed to slip past it). In both Claude Code (via
-   `.claude/settings.json`) and Antigravity CLI (via `.agents/hooks.json`
-   reaching `guard-agy-bridge.sh` directly or through the linked dispatcher),
-   the mechanism that actively announces the
+   The memory index is read automatically at session start, but it arrives as
+   passive background context, not an instruction — so the pointer is a
+   *best-effort backup*, not a guarantee the note is read (a live handoff has
+   been observed to slip past it). The mechanism that actively announces the
    note is the `session-start-handoff.sh` **SessionStart hook** — whose
    presence and wiring step 0 has already verified rather than assumed —
    which surfaces the note as session context on startup and resume — the
    full body inlined when the note is small, a header outline plus an
-   oversize warning when it is large. (`MEMORY.md` does not apply in `agy` or
-   Codex.)
+   oversize warning when it is large.
 
 **Both halves are repo-scoped, and that is the point** — a note belongs to the
 repo it was written in, and is invisible from any other one. The cost is that
@@ -376,42 +386,23 @@ Under `--dry-run`, print the note to the conversation instead of writing it.
 ### 5. Emit the restart block — and stop
 
 The agent cannot quit, upgrade, or relaunch its own process. Do not pretend
-to. End by printing an exact, copy-pasteable block for the active runtime:
+to. End by printing an exact, copy-pasteable block for the human, e.g.
+(Claude Code):
 
-- **Antigravity CLI (`ANTIGRAVITY_AGENT=1`):**
-  ```
-  # In this terminal:
-  #   1. Quit this session (Ctrl+D Ctrl+D or /exit)
-  #   2. If an update was available:
-  agy update
-  #   3. Relaunch in this repo (or `agy -c` to resume):
-  cd <repo-root> && agy
-  # The .agents/hooks.json SessionStart hook announces
-  # the handoff note to the new session.
-  ```
+```
+# In this terminal:
+#   1. Quit this session (Ctrl+C or /exit)
+#   2. If an update was available:
+claude update
+#   3. Relaunch in this repo:
+cd <repo-root> && claude
+# The SessionStart hook announces the handoff note to the new session
+# (the memory-index pointer is a best-effort backup).
+```
 
-- **Codex CLI:**
-  ```
-  # In this terminal:
-  #   1. Quit this session (Ctrl+C or /exit)
-  #   2. If an update was available:
-  npm update -g @openai/codex
-  #   3. Relaunch in this repo and read the note:
-  cd <repo-root> && codex
-  # After relaunching, read it yourself:  cat .claude/handoff.md
-  ```
-
-- **Claude Code (default):**
-  ```
-  # In this terminal:
-  #   1. Quit this session (Ctrl+C or /exit)
-  #   2. If an update was available:
-  claude update
-  #   3. Relaunch in this repo:
-  cd <repo-root> && claude
-  # The SessionStart hook announces the handoff note to the new session
-  # (the memory-index pointer is a best-effort backup).
-  ```
+On Antigravity (`agy update`) or Codex, use that runtime's row in
+`.claude/skills/repo/references/handoff-runtimes.md` (or
+`.agents/skills/repo/references/handoff-runtimes.md`).
 
 Under `--force` past a failed step-0 preflight, replace the announcement
 comment lines with the truth — the note will not be announced, and the

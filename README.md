@@ -129,7 +129,7 @@ Codex CLI scans `.agents/skills` in every directory from your working directory 
 
 **`$repo` is a router.** The umbrella skill keeps the canonical help body and a list of the `$repo-<verb>` skills; it no longer carries per-verb procedure copies.
 
-**Migration (one-time).** Installs from before this change have `.agents/skills/repo/references/`. Re-running `install.sh`, or `resync-installed.sh`, deletes that directory — only when `.agents/skills/repo/SKILL.md` carries the Repo Skills marker; an unmarked `repo/` is left untouched. Re-runs are no-ops. If you had pinned a `references/` file in `.repo/resync-ignore`, re-point the pin at `.agents/skills/repo-<verb>/SKILL.md`.
+**Migration (one-time).** Installs from before this change have `.agents/skills/repo/references/` holding per-command copies. Re-running `install.sh`, or `resync-installed.sh`, removes those copies — only when `.agents/skills/repo/SKILL.md` carries the Repo Skills marker; an unmarked `repo/` is left untouched. The directory itself stays: it now holds the shared reference guides from `skills/repo/references/`, which the same run installs or refreshes. Re-runs are no-ops. If you had pinned a `references/` file in `.repo/resync-ignore`, re-point the pin at `.agents/skills/repo-<verb>/SKILL.md`.
 
 **Ownership.** Unlike `.claude/skills/repo/`, the `.agents/skills/` namespace is *shared* — Codex loads every skill any tool or person puts there. So the installer writes only `.agents/skills/repo/` and its own `.agents/skills/repo-<verb>/` directories, marks what it wrote, and refuses to overwrite a same-named skill it did not write; `uninstall.sh` applies the same test before removing anything, prunes the shared parent directories only when it emptied them, and leaves sibling skills alone. `.claude/skills/repo/scripts/resync-installed.sh` refreshes the Codex surface too and reports drift in it — but only when it is already installed, so a repo that declined it never has it added behind the operator's back.
 
@@ -293,6 +293,7 @@ The installer is designed to coexist with whatever already lives in the consumer
 - `.claude/settings.json` — two `SessionStart` entries (`startup` and `resume`) are merged the same way for the handoff-note hook. A pre-existing `SessionStart` hook from another tool is preserved rather than clobbered, and uninstall removes only the two entries it owns. On reinstall, an entry of ours that spells the script with its absolute path is rewritten to the `"${CLAUDE_PROJECT_DIR}/…"` form, which survives a checkout name containing `$` or a space
 - `.agents/skills/repo/` — the Codex skill: `SKILL.md` (the `$repo` router) and its own `install-metadata.json`; the per-command skills are the sibling `.agents/skills/repo-<verb>/` directories. Written by default, skipped with `--no-codex`; only this directory and the per-command `repo-<verb>` skills below are touched, never a sibling skill under the shared `.agents/skills/` namespace, and never a same-named skill this installer did not write. See "Codex packaging" above
 - `.agents/skills/repo-<verb>/SKILL.md` — one Codex skill per selected command (`$repo-<verb>`), each carrying the ownership marker. Written with the umbrella skill, skipped with `--no-codex`, limited by `--skills=`; `uninstall.sh` removes only marked `repo-*` directories and `resync-installed.sh` repairs them
+- `.gitignore` — one rule per machine-local path the install creates, each under its own `# Repo Skills …` comment line: `.claude/skills/repo/.install-local.json` (plus the Codex-side `.agents/skills/repo/.install-local.json`, and `.claude/skills/repo/bin/` with `--guard-engine=rust`) for a copy install; `.claude/`, `.agents/skills/repo/` and `.agents/skills/repo-*/` for `--dev`. A rule your `.gitignore` already has is not added again. `uninstall.sh` removes each rule together with its comment line and lists them in its preview; the same rule without that comment directly above it is yours and stays. If the file contains NUL bytes, uninstall warns and leaves the entire file for manual cleanup.
 - `CLAUDE.md` — one lightweight marker-bounded block (`<!-- BEGIN REPO-SKILLS --> … <!-- END REPO-SKILLS -->`) appended after your existing content; re-installs replace it in place. The block is deliberately just a pointer to `/repo:help` and `.claude/skills/repo/SKILL.md` — it does not inline the command list, so it never goes stale
 
 Nothing else in the target repository is read or modified.
@@ -322,7 +323,8 @@ hooks/repo/dispatch.sh     Version-independent, fail-closed hook entry point for
 hooks/repo/tests/run.sh      Test entry point (bash, no framework needed): inline smoke cases
                              plus every delegated suite below. `pnpm test` runs it
 hooks/repo/tests/test-*.sh   Hook suites — guard regression, handoff hook, CLAUDE.md
-                             markers, sidecar untracking, Codex skill surface,
+                             markers, sidecar untracking, uninstall .gitignore rules,
+                             Codex skill surface,
                              claude + codex shell wrappers, Claude/Codex skill parity,
                              install guard coexistence
 commands/repo/tests/test-*.sh  Command-contract suites — branches loss check,
@@ -338,8 +340,9 @@ commands/repo/tests/test-*.sh  Command-contract suites — branches loss check,
                              followups pre-filing scrub step, /repo:all orphan-stage
                              ownership, CHANGELOG merged-work and version-citation
                              checks, label-description lint,
-                             version.sh, the installed-surface VERSION-bump gate, and
-                             per-command contracts (deps, followups, handoff, tidy,
+                             version.sh, the installed-surface VERSION gate, the
+                             release cut on main, and per-command contracts (deps,
+                             followups, handoff, tidy,
                              update-tools, release notes, gitignore, fixtures). The
                              full delegated list is in hooks/repo/tests/run.sh's header
 commands/repo/tests/test_*.py  Python suites for repo-optimize-ci.py, repo-org-policy.py and the
@@ -358,6 +361,8 @@ lib/codex-skill.sh           The Codex skill surface (.agents/skills/repo/): pat
                              records how the target format was confirmed against Codex's own docs
 lib/shell-wrapper.sh         Opt-in claude + codex shell wrappers (--shell-wrapper): detection, alias parsing, runtime posture-flag dedup, marker-bounded rc surgery
 lib/gitignore-check.sh       C9 post-install sweep: warns (never fails) when a written payload file is gitignored in the consumer repo
+lib/gitignore-rules.sh       The .gitignore rules install.sh adds, and their removal by uninstall.sh: only a rule under
+                             the installer's own `# Repo Skills …` comment is removed
 lib/resync-ignore.sh         C10 repo-owned pins: the one reader of .claude/skills/repo/resync-ignore, shared by
                              install.sh and resync-installed.sh so a pin cannot be honored by one writer and undone
                              by the other; also read by uninstall.sh, which still removes pinned paths but names
@@ -365,9 +370,14 @@ lib/resync-ignore.sh         C10 repo-owned pins: the one reader of .claude/skil
 lib/retired-files.sh         Install and resync verify ownership before removing retired files,
                              honor repo-owned pins and limit Codex cleanup to managed installs
 scripts/version.sh           Single source of truth for VERSION (`print|check|bump <level>|set <x.y.z>`, both accepting
-                             `--tag`/`--no-commit`; bump/set stage without committing mid merge/rebase/cherry-pick),
-                             used by /repo:release and CI
-scripts/check-installed-surface-version-bump.sh  CI gate: installed-surface changes need a VERSION bump or the no-surface-change marker
+                             `--tag`/`--no-commit`; bump/set stage without committing mid merge/rebase/cherry-pick;
+                             bump folds the pending changelog.d/ entries), used by /repo:release and the release cut
+scripts/check-installed-surface-version-bump.sh  Installed-surface VERSION gate: on main, is a change waiting for a release;
+                             on a PR (--forbid-bump), does it change a version value
+scripts/cut-release.sh       The release cut on main (tag-version.yml): judges each merge since the last release
+                             and bumps, folds the pending entries a PR left in changelog.d/<name>.md and verifies
+                             one release for what is due (the directory exists only while entries are pending);
+                             --publish tags and publishes what main has released, oldest first
 ```
 
 ## Adding a skill

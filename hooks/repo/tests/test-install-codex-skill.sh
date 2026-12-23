@@ -84,6 +84,38 @@ assert_refs_shipped_only() {  # <label> <dir>
     got="$([[ -d "$2" ]] && { cd "$2" && ls -A | LC_ALL=C sort; } || echo ABSENT)"
     if [[ "$got" == "$SHIPPED_REFS" ]]; then ok "$1"; else no "$1" "expected only the shipped guides in $2, got: $(echo "$got" | tr '\n' ' ')"; fi
 }
+# Antigravity's `/skill` preload cap (repo#1230, repo#1248): a generated
+# per-command skill at or above SKILL_CAP bytes is truncated, and `## Safety
+# Rules` is a command's last section, so it is the first text lost. No skill is
+# exempted: a command that outgrows the cap moves its per-step detail into
+# skills/repo/references/ and points at it from the step that needs it.
+SKILL_CAP=24000
+oversized_skills() {  # <skills-dir> -> "<name>=<bytes>" per repo-<verb> skill at or over the cap
+    local f size
+    for f in "$1"/repo-*/SKILL.md; do
+        [[ -f "$f" ]] || continue
+        size="$(wc -c <"$f" | tr -d ' ')"
+        if [[ "$size" -ge "$SKILL_CAP" ]]; then
+            printf '%s=%s\n' "$(basename "$(dirname "$f")")" "$size"
+        fi
+    done
+    return 0
+}
+# A split command names each guide from the step that needs it, on both install
+# surfaces. <flattened skill body> <guide prefix> <guide suffix>... -> the
+# "<surface>/<guide>" pointers it lacks, or nothing when all are present.
+missing_guide_pointers() {
+    local flat="$1" prefix="$2" guide surface out=""
+    shift 2
+    for guide in "$@"; do
+        for surface in claude agents; do
+            if [[ "$flat" != *".$surface/skills/repo/references/$prefix-$guide.md"* ]]; then
+                out+=" $surface/$guide"
+            fi
+        done
+    done
+    printf '%s' "${out# }"
+}
 
 # ---------------------------------------------------------------------------
 # Fixture helpers
@@ -461,6 +493,78 @@ VERBS="$(ls "$REPO_ROOT/commands/repo"/*.md | xargs -n1 basename | sed 's/\.md$/
 EXPECT_SET="$( { echo repo; for v in $VERBS; do echo "repo-$v"; done; } | LC_ALL=C sort)"
 ACTUAL_SET="$(ls "$T12/.agents/skills" | LC_ALL=C sort)"
 assert_eq "the discovered skill set is {repo, repo-<verb>...}" "$EXPECT_SET" "$ACTUAL_SET"
+
+# The preload cap: T12 is a full install, so every per-command skill is
+# measured. The boundary self-check keeps the check honest from both sides --
+# an empty glob or an off-by-one (`-gt`) would otherwise pass silently.
+assert_eq "every generated per-command skill is under the ${SKILL_CAP}-byte /skill preload cap" \
+          "" "$(oversized_skills "$T12/.agents/skills")"
+CAP_DIR="$SCRATCH/percmd-cap/.agents/skills"
+mkdir -p "$CAP_DIR/repo-fits" "$CAP_DIR/repo-edge" "$CAP_DIR/repo"
+head -c $((SKILL_CAP - 1)) /dev/zero | tr '\000' x > "$CAP_DIR/repo-fits/SKILL.md"
+head -c "$SKILL_CAP" /dev/zero | tr '\000' x > "$CAP_DIR/repo-edge/SKILL.md"
+head -c $((SKILL_CAP + 1)) /dev/zero | tr '\000' x > "$CAP_DIR/repo/SKILL.md"
+assert_eq "the cap check flags a skill at exactly ${SKILL_CAP} bytes and names its size" \
+          "repo-edge=$SKILL_CAP" "$(oversized_skills "$CAP_DIR")"
+
+# The split must not move what the cap exists to protect (repo#1248): `## Safety
+# Rules`, every confirmation gate and optimize-ci's required-check rule stay in
+# the generated skill an agent reads first, and each step names the guide that
+# holds the rest of it on both installs. Flattened so a re-wrap cannot break it.
+BR_SKILL="$(flatten "$T12/.agents/skills/repo-branches/SKILL.md")"
+assert_contains "branches: the permanent-loss check stays inline" "$BR_SKILL" \
+                '**Before deleting anything, run the permanent-loss check.**'
+assert_eq "branches: the commit lookup names its guide on both installs" "" \
+          "$(missing_guide_pointers "$BR_SKILL" branches commit-lookup)"
+RELEASE_SKILL="$T12/.agents/skills/repo-release/SKILL.md"
+RELEASE_POLICY="$(sed -n '/^## Phase 0 /,/^## Phase 1 /p' "$RELEASE_SKILL")"
+RELEASE_TOOL="$(sed -n '/^## Phase 2 /,/^## Phase 3 /p' "$RELEASE_SKILL")"
+assert_eq "release: phase 0 names the policy guide on both installs" "" \
+          "$(missing_guide_pointers "$RELEASE_POLICY" release reference)"
+assert_contains "release: policy warnings still require a choice before pre-flight" \
+                "$RELEASE_POLICY" 'stop and ask **[c]** continue or **[a]** abort before Phase 1'
+assert_eq "release: phase 2 names the detection guide on both installs" "" \
+          "$(missing_guide_pointers "$RELEASE_TOOL" release reference)"
+assert_contains "release: a version mismatch still requires confirmation" \
+                "$RELEASE_TOOL" 'on mismatch, confirm using the latest git tag as tie-breaker'
+UT_SKILL="$(flatten "$T12/.agents/skills/repo-update-tools/SKILL.md")"
+assert_contains "update-tools: Safety Rules stay inline" "$UT_SKILL" '## Safety Rules'
+assert_contains "update-tools: a dev-mode tool is never offered an update" "$UT_SKILL" \
+                '**Never offer a dev-mode tool (step 1/3) an update here'
+assert_contains "update-tools: an update runs only if the user approves it" "$UT_SKILL" \
+                'is updated only if the user approves it'
+assert_contains "update-tools: --force is never added on the agent's own initiative" "$UT_SKILL" \
+                'Never add `--force` on your own initiative'
+assert_contains "update-tools: flagged local modifications get a named three-way prompt" "$UT_SKILL" \
+                '**The confirmation prompt must list these files by name and offer three choices for the affected tool**'
+assert_contains "update-tools: Loom's destructive fallback is confirmed separately" "$UT_SKILL" \
+                'Confirm that separately with the user'
+# The numbered procedure must order the gates, not merely mention them.
+# Scope to the installed step 4 so a later Safety Rule cannot satisfy this.
+UT_STEP4="$(sed -n '/^### 4\. Update (with confirmation)/,/^### 5\. Land the update/p' \
+    "$T12/.agents/skills/repo-update-tools/SKILL.md" | tr '\n' ' ' | tr -s ' ')"
+assert_matches "update-tools: preview stops, operator chooses, snapshot precedes apply" "$UT_STEP4" \
+    '2\. \*\*Update the source clone first, then preview.*stop at the preview\..*3\. \*\*Between the dry-run and the apply: flag repo-local modifications.*Wait for the operator.s choice\..*Confirm that separately with the user.*4\. \*\*Take the pre-update footprint snapshot before applying.*pre-update snapshot command in `\$LAND`\..*5\. \*\*Apply the confirmed update\.\*\* Only now run'
+assert_matches "update-tools: step 4 reads both landing guide paths before taking the snapshot" "$UT_STEP4" \
+    '4\. \*\*Take the pre-update footprint snapshot.*\.claude/skills/repo/references/update-tools-landing\.md.*\.agents/skills/repo/references/update-tools-landing\.md.*pre-update snapshot command.*5\. \*\*Apply the confirmed update'
+assert_contains "update-tools: a patch that will not re-apply stops the commit" "$UT_SKILL" \
+                'stop and report rather than committing the loss'
+assert_contains "update-tools: the tooling-branch push needs explicit operator confirmation" "$UT_SKILL" \
+                '**Pushing the `tooling/…` branch and opening the PR happens only on explicit operator confirmation — never automatically:**'
+OC_SKILL="$(flatten "$T12/.agents/skills/repo-optimize-ci/SKILL.md")"
+assert_contains "optimize-ci: Safety Rules stay inline" "$OC_SKILL" '## Safety Rules'
+assert_contains "optimize-ci: the required-check rule for path filtering stays inline" "$OC_SKILL" \
+                '### Path filtering — the required-check rule is absolute'
+assert_contains "optimize-ci: …with its rule: never workflow-level paths on a required-check workflow" "$OC_SKILL" \
+                '**never recommend workflow-level `paths:` on a workflow that contains a required check'
+assert_contains "optimize-ci: the --apply diff is confirmed before committing" "$OC_SKILL" \
+                'Show the concrete diff and confirm before committing'
+assert_contains "optimize-ci: the fan-out survey never writes" "$OC_SKILL" \
+                'It never writes, edits, or opens a PR in any repo it enumerates'
+assert_eq "update-tools: every step names its guide on both the .claude/ and .agents/ install" "" \
+          "$(missing_guide_pointers "$UT_SKILL" update-tools discovery versions report update landing)"
+assert_eq "optimize-ci: names each guide on both the .claude/ and .agents/ install" "" \
+          "$(missing_guide_pointers "$OC_SKILL" optimize-ci fixes survey)"
 
 BAD=""
 SEEN_NAMES=""

@@ -11,8 +11,105 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-23
+
+- **PR #1480**: fix: read the branch, not a same-named tag, in the prune loss check
+- **Issue #1470** (closed): Use the branch ref when local prune checks encounter a same-named tag
+- **Issue #1550** (closed): repo-branches' generated skill has 47 bytes of headroom under the 24,000-byte preload cap
+- **Issue #1544** (closed): Reconcile the 42 checkout-write denials from the #1532 baseline that PR #1537 leaves open
+- **Issue #1534** (closed): Document dispositions for the 172 expected-allow cases flagged by the release Bash guard
+- **Issue #1531** (closed): Record the complete release baseline for the Bash guard compatibility corpus
+- **PR #1439**: fix: ship reference guides on both linked install paths
+- **Issue #1429** (closed): Ship the shared reference guides in linked installs
+
+### 2026-12-22
+
+- **PR #1526**: test: trim the guard test harness to the helpers its one suite calls
+- **Issue #1471** (closed): Remove the 19 uncalled helpers from the guard test harness: the scope suites they were ported for were closed as superseded
+- **PR #1525**: ci: run the Linux test suite directly
+- **Issue #1432** (closed): Remove the pnpm and Node setup from the Linux CI job: pnpm is never called and the hand-pinned Node is two security releases behind
+- **PR #1520**: fix: remove the obsolete root Docker Dependabot scan
+- **PR #1478**: fix(release): commit the approved changelog with the cargo-release and bumpversion bumps
+- **Issue #1449** (closed): Check whether the cargo-release and bumpversion release arms stop on the approved changelog edit
+- **PR #1414**: fix: primary-checkout guard reads quoted or backslashed command words
+- **Issue #1409** (closed): Recognize quoted and backslashed command words in the primary-checkout guard
+- **PR #1456**: fix(uninstall): remove the installer's .gitignore rules and name them in the preview
+- **Issue #1438** (closed): Remove the installer's .gitignore rules on uninstall
+- **PR #1501**: refactor(skills): split update-tools and optimize-ci under the 24KB skill cap
+- **Issue #1248** (closed): skills: split update-tools and optimize-ci under Antigravity's 24,000-byte cap and add per-verb size check
+- **PR #1451**: fix(release): commit the approved changelog with the npm version bump
+- **Issue #1440** (closed): Include the approved changelog in npm release commits
+- **PR #1503**: fix(release): merged-work coverage flags unlogged PRs under zsh
+- **PR #1485**: fix(optimize-ci): count complete job lists in runner-minute estimates
+- **Issue #1502** (closed): Release coverage can report missing changelog entries as covered in zsh
+- **Issue #1444** (closed): Count every job page when measuring CI runner minutes
+- **PR #1504**: test: keep branches on unparseable same-name PR lookups
+- **PR #1489**: fix(release): select the release baseline from tags merged into HEAD
+- **PR #1479**: fix: report a never-pushed tip as unique work in /repo:branches
+- **PR #1494**: fix(update-tools): escape pipes in the unavailable linked VERSION path
+- **PR #1469**: fix(reset): stash untracked files with the rest of the dirty set
+- **PR #1475**: fix(optimize-ci): count both paths of a rename when classifying doc-only PRs
+- **PR #1498**: fix(optimize-ci): withhold duplicate-push-pr for an unreadable push trigger
+- **Issue #1482** (closed): Loss-check suite: arm 4 lets an unparseable zero-exit lookup fall through to arm 4b
+- **Issue #1462** (closed): Use a reachable release tag for the changelog and diff
+- **Issue #1467** (closed): /repo:branches reports never-pushed work as unverifiable instead of unique work
+- **Issue #1445** (closed): update-tools: escape pipes in unreadable linked VERSION paths in the report
+- **Issue #1459** (closed): Include untracked files when reset stashes and reviews local work
+- **Issue #1463** (closed): Count both paths of a rename when estimating documentation-only CI savings
+- **Issue #1497** (closed): optimize-ci reports duplicate push runs for an anchored main-only push trigger
+- **PR #1488**: fix(release): find a TOML-capable python3 under zsh for Cargo bumps
+- **PR #1492**: fix(optimize-ci): verify path filters of unreadable PR triggers
+- **PR #1495**: test: load every TestCase in test_optimize_ci.py from the module
+- **Issue #1483** (closed): release: cargo-workspace bump aborts under zsh (`type -aP` is bash-only)
+- **Issue #1484** (closed): optimize-ci: an anchored on:/pull_request: mapping hides an existing PR path filter
+- **Issue #1491** (closed): test_optimize_ci.py: CI never runs ExpressionNamedRequiredCheckTests (23 tests); the class is missing from the file's __main__ suite
+- **PR #1437**: fix: report incomplete fork content lookups during scrub
+- **PR #1473**: fix(optimize-ci): tie PR runs to their PR by repository and commit, not branch name
+- **Issue #1430** (closed): Report failed fork-content lookups as an inconclusive scrub
+- **Issue #1454** (closed): Use pull request identity when estimating CI savings across forks
+
+### 2026-12-21
+
+- **PR #1487**: fix: encode Contents paths and refs in fork sweeps
+- **PR #1431**: fix(update-tools): report the active Repo Skills channel in linked consumers
+- **Issue #1486** (closed): Fork scrub misses files with a literal # in the path
+- **Issue #1424** (closed): Report the active Repo Skills channel in /repo:update-tools
+- **PR #1435**: fix(optimize-ci): match required checks against rendered matrix job names
+- **Issue #1425** (closed): Keep required CI jobs with expression-led names eligible for job-level filtering only
+- **PR #1450**: fix(release): limit Cargo workspace bumps to the verified package version
+- **Issue #1443** (closed): Limit the Cargo workspace release bump to the workspace package version
+- **PR #1434**: fix(release): include all reachable commits in a first release
+- **Issue #1428** (closed): Gather the full commit history for a first release
+- **PR #1477**: docs: refresh ROADMAP to 0.29.36 and fix the Codex references note
+- **Issue #1452** (closed): Refresh docs/ROADMAP.md: its Now and Next items have closed and linked install has shipped
+- **PR #1448**: fix(optimize-ci): exit non-zero when a remote workflow or root lookup cannot be read
+- **Issue #1441** (closed): Distinguish unreadable workflow files from repositories without CI
+- **PR #1468**: fix: require the release remote's default branch in preflight
+- **Issue #1453** (closed): Check the default branch before starting a release
+- **PR #1466**: fix(branches): clear a merged-PR branch only at the head the PR recorded
+- **Issue #1442** (closed): Keep local branch work added after a PR merged
+- **PR #1461**: fix(release): scope automatic version commits to staged version files
+- **Issue #1455** (closed): Keep unrelated staged work out of version commits
+- **PR #1433**: fix(optimize-ci): page the PR file list before counting doc-only savings
+- **Issue #1426** (closed): Verify the full PR file list before counting documentation-only CI savings
+- **Issue #1417** (closed): handoff preflight rejects the linked SessionStart dispatcher, so /repo:handoff stops in a healthy linked install
+- **PR #1420**: fix(handoff): recognise the linked SessionStart dispatcher in step 0
+- **Issue #1030** (closed): guard: an interpreter-fed heredoc is still masked behind a process substitution, a redirection-first word, a mid-word ")" or coproc (found while fixing #996)
+- **Issue #1184** (closed): guard tests: the mawk regression row for the #1080 awk load site is vacuous (it passes without the fix); the allow-direction twin is the sensitive case
+- **Issue #1174** (closed): guard: widen or fail closed for assembled flags in quoted, backtick, wrapper, compound, git -C and reset shapes (split from #1170)
+- **Issue #1176** (closed): CHANGELOG 0.28.3 quotes stale test-case counts for the #1049 block (27/21, measured 33/27)
+- **PR #1410**: fix: primary-checkout guard reads a case arm with no blank after )
+- **Issue #1321** (closed): guard: the primary-checkout case-arm rule misses an arm whose first command is glued to the pattern-list ')' (case $x in *)git commit -m x ;; esac)
+- **Issue #1260** (closed): tests: run.sh's guard-suite aggregation drops the Skipped count, so skipped guard cases are invisible in CI
+- **Issue #1144** (closed): fix(skills): deduplicate .agents install-metadata, add Antigravity hygiene, and split Batch A skills
+- **PR #1407**: fix(skills): deduplicate .agents metadata mirrors and cover Antigravity surfaces
+- **PR #1406**: fix: select the update-tools landing checkout before the update
+- **Issue #1404** (closed): update-tools landing recipe: honor --branch from a feature checkout and use the helper's worktreePath
+
 ### 2026-12-20
 
+- **PR #1319**: fix: primary-checkout guard reads the first command of a case arm
+- **Issue #1062** (closed): guard: the primary-checkout scan does not see the first command of a case arm, so case $x in *) git commit -m x ;; esac is allowed in the primary checkout during an agent step
 - **PR #905**: fix(install): write hook commands quoted and heal bare ones
 - **Issue #1402** (closed): guard: nlshellfed() rebuilds the opener's logical line per heredoc opener, so many openers on one line scale quadratically
 - **Issue #1209** (closed): guard: a newline inside a quoted word or a braced expansion still ends the cp/mv segment, so the destination after it is never judged (worktree confinement)
@@ -520,18 +617,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-10-29
 - **PR #677**: feat(codex): install each command as its own repo-<verb> skill
-
-### 2026-10-23
-- **PR #672**: fix(install): warn on legacy .agents mirror and ignore its sidecar
-- **Issue #670** (closed): Installing over a legacy .agents mirror layout gives a non-canonical tree and leaves .install-local.json un-ignored
-- **PR #714**: fix(security): pin patched Node workflow runtimes
-- **Issue #713** (closed): Pin workflow Node runtime to October security releases
-
-### 2026-10-22
-- **Issue #681** (closed): Adopt one canonical remote-exec with provenance-by-construction (2run?) — retire hand-managed box clones
-- **Issue #680** (closed): remote-run: refuse dirty tracked tree + record/stamp the synced HEAD SHA (remote-exec provenance)
-
-### 2026-10-21
-- **PR #709**: feat: opt-in Rust toolchain in AWS box user-data
-- **Issue #708** (closed): repo-remote: bake Rust/cargo (or a prebuilt 2run) into the fit-box bootstrap so on-box 2run install works (retire onbox_2run:off)
 

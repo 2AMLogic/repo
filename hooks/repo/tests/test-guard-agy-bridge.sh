@@ -607,7 +607,6 @@ assert_absent "uninstall removes .agents/skills/repo/references/" "$T_REFS/.agen
 echo ""
 echo "-- 5. 2AMLogic/repo AGENTS.md and handoff.md checks --"
 
-assert_contains "repo AGENTS.md carries VERSION recovery section" "$(cat "$REPO_AGENTS_MD")" "VERSION recovery in this repo"
 assert_contains "repo AGENTS.md preserves Loom markers" "$(cat "$REPO_AGENTS_MD")" "<!-- BEGIN LOOM ORCHESTRATION (AGENTS) -->"
 assert_contains "handoff.md detects ANTIGRAVITY_AGENT=1" "$(cat "$HANDOFF_MD")" "ANTIGRAVITY_AGENT=1"
 assert_contains "handoff.md checks .agents/hooks.json" "$(cat "$HANDOFF_MD")" ".agents/hooks.json"
@@ -634,7 +633,7 @@ HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" --host --root "$LINK_ROOT6" --acti
 assert_eq "--activate exits 0" "0" "$?"
 CHAN6="$LINK_ROOT6/repo/versions/$VER6"
 assert_file "host tree carries the Claude reference" "$CHAN6/skills/repo/references/shared-guide.md"
-assert_file "host tree carries the Codex reference" "$CHAN6/codex-skills/repo/references/shared-guide.md"
+assert_file "host tree carries the Codex reference" "$CHAN6/codex-skills/references/shared-guide.md"
 
 # The 0.29.12 channel used the same layout but had only the Claude events.
 # Model that payload without fetching release history in shallow CI checkouts.
@@ -735,10 +734,10 @@ assert_contains "linked AGENTS.md advertises the discoverable Antigravity help" 
 assert_contains "linked install keeps the original AGENTS.md line" "$(cat "$T_L1/AGENTS.md")" "# Agents"
 assert_file "linked install exposes the Claude reference" "$T_L1/.claude/skills/repo/references/shared-guide.md"
 # The Codex link targets the channel's codex-skills parent (the contract's
-# layout: it holds repo/ and every repo-<verb>/), so the umbrella's references
-# sit beside its SKILL.md, one level under the link.
+# layout: it holds repo/ and every repo-<verb>/), and the reference guides
+# sit directly under the link, as copy mode has them.
 assert_file "linked install exposes the umbrella SKILL.md" "$T_L1/.agents/skills/repo/repo/SKILL.md"
-assert_file "linked install exposes the Codex reference beside it" "$T_L1/.agents/skills/repo/repo/references/shared-guide.md"
+assert_file "linked install exposes the Codex reference under the link" "$T_L1/.agents/skills/repo/references/shared-guide.md"
 link_into "$T_L1"
 assert_eq "re-link exits 0" "0" "$LINK6_RC"
 assert_eq "re-link leaves one AGENTS.md block" "1" "$(grep -c 'BEGIN REPO-SKILLS' "$T_L1/AGENTS.md")"
@@ -862,8 +861,8 @@ assert_eq "the refusal leaves the consumer copy untouched" "mine" "$(cat "$T_L4/
 
 # 6d. handoff preflight verifies the ACTIVE command, not a basename
 PF_BLOCK="$SCRATCH/preflight-block.sh"
-awk '/^  ```bash$/ { block = 1; next } block && /^  ```$/ { exit } block { print substr($0, 3) }' \
-    "$HANDOFF_MD" > "$PF_BLOCK"
+awk '/^```bash$/ { block = 1; next } block && /^```$/ { exit } block { print }' \
+    "$REPO_ROOT/skills/repo/references/handoff-runtimes.md" > "$PF_BLOCK"
 T_PF="$(new_target agy-preflight)"
 mkdir -p "$T_PF/.agents" "$T_PF/.claude/skills/repo/hooks"
 printf '.claude/handoff.md\n' > "$T_PF/.gitignore"

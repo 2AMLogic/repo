@@ -4,7 +4,7 @@ Repo Skills is a toolbox of general repository-hygiene and environment commands
 (`/repo:<verb>` in Claude Code, `$repo-<verb>` in Codex CLI) plus the installer,
 guard hook and installer contract that deliver them into consumer repos.
 
-Status as of 2026-12-05, `main` @ `e4c83b5`, `VERSION` 0.27.11 (tag `v0.27.11`).
+Status as of 2026-12-21, `main` @ `4cee8b0`, `VERSION` 0.29.36 (tag `v0.29.36`).
 
 The label-by-label queue is [`WORK_PLAN.md`](../WORK_PLAN.md) and the merge
 history is [`WORK_LOG.md`](../WORK_LOG.md); both are generated, not repeated here.
@@ -32,8 +32,14 @@ Done and evidenced on `main`:
   The 2026-11-14 checks covered every anvil and squad cell and loom's C1, C2,
   C4 and C8. The final update for #804 on 2026-11-19 reconfirmed squad's C4
   and recorded that loom's C9 had never been observed.
+- **Linked install mode** (#880, PR #884 merged 2026-12-08). `install.sh --host`
+  stages an immutable version tree and `install.sh --link` points a consumer at
+  it through directory symlinks. `INSTALLER-CONTRACT.md` L1-L8 are implemented
+  here and remain draft for the other tools.
 - **Codex packaging.** Every command is its own native skill and `$repo` is a
-  thin router with no `references/` copies (#676; PR #728 merged).
+  thin router (#676; PR #728 merged). The router's `references/` directory
+  holds the shared reference guides from `skills/repo/references/`, not
+  per-command copies.
 - **Destructive-command guard** (`hooks/repo/guard-destructive.sh`). The owner
   review of an external evidence set is recorded in
   [`guard-confinement-review.md`](guard-confinement-review.md). Merged since
@@ -50,6 +56,13 @@ Done and evidenced on `main`:
     (#907, PR #912).
   - Exported `GIT_CONFIG_*` config pairs no longer make a worktree recovery
     ask (#909, PR #920).
+- **Rust guard engine (opt-in).** `install.sh --guard-engine=rust` downloads the
+  `loom-guard` release pinned in `lib/guard-engine.sh` and installs it at
+  `.claude/skills/repo/bin/loom-guard`. Installing it changes nothing on its
+  own: `REPO_GUARD_ENGINE`, or `guards.engine` in a copy install's
+  `config.json`, selects `rust` or `shadow`, and the flag is not persisted.
+  The bash guard stays the default and the authority (README, "Rust guard
+  engine (opt-in)").
 - **Dependabot-first organization policy.** All five phases of #638
   (#652-#656) are closed; `policies/default.json` is the canonical source that
   `/repo:org-policy` reads, and a 403 on the policy repository is named as
@@ -58,41 +71,45 @@ Done and evidenced on `main`:
   PR #794), handoff preflight hook spellings (#789, PR #791), staging-mode
   guidance in `/repo:update-tools` (#792, PR #795).
 - **Release mechanics.** `scripts/version.sh` is the single source of
-  `VERSION`; tags are cut on each bump (#669); CI runs the
-  installed-surface version-bump gate as a visible, non-required check.
+  `VERSION`; tags are cut on each bump (#669) and so is the CHANGELOG's dated
+  heading (#769, PR #770 merged 2026-12-06), which
+  `scripts/check-changelog-version.sh` checks against `VERSION`. Releases are
+  cut on main (#1427): `scripts/cut-release.sh`, run by `tag-version.yml`
+  after every merge, bumps for an installed-surface change and folds the
+  pending `changelog.d/` entries under the new heading. CI runs the
+  installed-surface gate's `--forbid-bump` verdict on pull requests as a
+  visible, non-required check.
 - **Tests.** `pnpm test` runs `hooks/repo/tests/run.sh` on Linux and fails on
   any undelegated suite (#774, PR #776); the full suite also runs on macOS
   with BSD awk/sed and bash 3.2 — the `test-macos` job invokes
   `/bin/bash hooks/repo/tests/run.sh` on `macos-latest` (#805, PR #807).
-
-Known drift: `CHANGELOG.md` has no version heading newer than `0.16.2`;
-everything since sits under `Unreleased` (#769, fix in PR #770, held).
+- **Worker merges.** Approved PRs are merged by the fleet App through
+  `merge-pr.sh` (PR #1420, merged 2026-12-21, is one). #773 closed on
+  2026-12-06: its premise, that no worker can merge here, was stale. A hold
+  now belongs to the individual PR, not the repo (see "Blocked and waiting").
 
 ## Now
 
-Can start today. Every merge in this repo currently needs a human (see
-"Blocked and waiting"), so "start" means build and review, not land.
+Can start today. The item-by-item list is not kept here: it changes daily, and
+`WORK_PLAN.md` is regenerated on each Guide pass. Its "In Progress" section
+names the claimed issues and its "Approved (Awaiting Merge)" section the
+reviewed PRs, each marked `*(held …)*` when it waits on a hold.
 
-No open issue is free to pick up: each is claimed (`loom:building`), parked
-(`loom:blocked`), operator-held, or already covered by an open PR. In flight:
-
-1. **Claimed issues with a PR open:** #916 (PR #923), #921 (PR #924),
-   #922 (PR #925), #906 (PR #910), #913 (PR #918) and #914 (PR #919). All six
-   PRs are judge-approved; #918 and #919 sit on a Champion merge-risk hold
-   for a guard-hook change. Done when: the PRs merge.
-2. **Claimed issues with no PR yet:** #917 and #926. Done when: a PR is open
-   for each.
-3. **Open PRs filed against Loom issues or with no issue:** #905 (hook
-   commands written quoted; approved, on a merge-risk hold), #888 (each `rm`
-   operand judged where the `rm` runs; review passing, verdict not posted)
-   and #891 (Loom write-confinement port; changes requested, held for the
-   operator). Done when: the PRs merge.
+On the status date the work in flight is mostly bash guard fixes (the
+primary-checkout rule, worktree write confinement and the catastrophic-command
+anchors), installer and resync fixes, and release and CI-measurement fixes.
+Separate from the fixes, the Antigravity surface is in flight: a hook bridge
+(#1143, PR #1154), approved and on the merge-risk hold below, and a split of
+`/repo:update-tools` under Antigravity's size cap awaiting approval (#1248).
 
 ## Next
 
-- **First release with a real CHANGELOG section**, once PR #770 merges. Done
-  when: `/repo:release` Phase 1.5's version-header check passes on `main` and
-  the next bump cuts its own dated heading.
+- **The Rust guard engine replaces the bash guard.** The README states the
+  direction in "Rust guard engine (opt-in)": the bash guard is being replaced
+  by `loom-guard`, a Rust guard shared with Loom, and until it passes shadow
+  mode bash stays the default and the authority (`README.md:198` at
+  `4cee8b0`). On 2026-12-10 the operator closed #1118 and #1182 as superseded
+  by that replacement. Done when: `loom-guard` passes shadow mode.
 
 ## Later
 
@@ -107,36 +124,19 @@ No open issue is free to pick up: each is claimed (`loom:building`), parked
 
 ## Blocked and waiting
 
-- **Merging.** #773: role commands under `.claude/` are git-ignored, so
-  automated merge steps cannot run here; it carries a ranked decision block
-  (commit the role commands, install them on provision, or merge by hand)
-  awaiting the operator. Until it is ruled on, every approved PR waits for a
-  human merge.
-- **PR #770** (CHANGELOG headings, #769): approved; held for a human merge
-  because it changes `.github/workflows/ci.yml`, and conflicting with `main`
-  since 2026-11-22.
-- **Linked install mode** (#880, PR #884). `INSTALLER-CONTRACT.md` L1-L8 are
-  draft, not normative. The reference implementation has changes requested at
-  `084f803` (eight blockers, the first being that the copy-to-linked
-  conversion deletes consumer files) and is held for the operator after three
-  review passes at that head changed nothing.
-- **#676**: code complete; the remaining criterion is a live Codex CLI session
-  selecting and invoking representative `$repo-<verb>` skills.
-- **#638**: code complete; open until the owner-side Mend Renovate App removal
-  is recorded.
-- **#478**: a live-verification checklist that needs admin on a real GitHub
-  organization; no code change proposed.
-- **#816**: re-observing the six loom cells that need a full install (C3 and
-  C5-C7 last observed 2026-08-06, repo#156; C10 on 2026-09-29, repo#511; C9
-  never). Waits on the operator's choice of host: a full loom install builds
-  `loom-daemon` and writes host-wide binaries.
-- **#565**: obsolete pending the owner closing it. Its remaining acceptance
-  criterion is a live VM check of `/repo:remote`, the command PR #766 removed
-  on 2026-11-22. #424 is an auto-maintained digest, not work.
+Each entry waits on something only a human can do; none has work a Builder
+can pick up.
 
-Open issues with buildable work and no PR: none. #917 and #926 are claimed
-with no PR yet; every other open issue has an open PR, is blocked (#424, #638,
-#893, #915) or is operator-held (#676, #478, #565, #816, #773, #908, #911).
+- **Merge-risk holds.** Champion's merge-risk policy holds a PR that changes
+  the guard hook or the installer and updater for a human merge decision. The
+  held PRs are listed in the auto-maintained digest #424 and, marked
+  `*(held …)*`, under "Approved (Awaiting Merge)" in `WORK_PLAN.md`. Waits on:
+  the operator's merge release for each held PR.
+- **#638**: code complete; open until the owner-controlled Mend Renovate App
+  removal is recorded (operator ruling of 2026-10-16).
+- **#478**: a live-verification checklist that needs admin on a real GitHub
+  organization; no code change proposed. Waits on the next real organization
+  onboarding (operator ruling of 2026-10-12, reaffirmed 2026-12-06).
 
 ## Not planned
 

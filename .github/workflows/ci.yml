@@ -1,11 +1,10 @@
 name: CI
 
-# Runs the repository's full test suite (`pnpm test` -> hooks/repo/tests/run.sh,
-# the ~532-case guard/handoff/loss-check suite) on every pull request, on every
-# push to the default branch, and on every merge-group commit when a GitHub
-# merge queue evaluates a batch (#841). Before this workflow the suite only ran
-# when a human remembered to run it locally, so `gh pr checks` reported "no
-# checks reported" and PRs merged unverified (issue #48).
+# Runs the full guard/handoff/loss-check suite (hooks/repo/tests/run.sh)
+# on every pull request, push to the default branch, and merge-group commit
+# (#841). Before this workflow the suite only ran when a human remembered to
+# run it locally, so `gh pr checks` reported "no checks reported" and PRs
+# merged unverified (issue #48).
 #
 # The suite is exercised on every push AND every PR (not split): it takes ~60s,
 # well within a single job's budget, so there is no reason to split coverage and
@@ -106,21 +105,9 @@ jobs:
       - name: Report git version
         run: git --version
 
-      - name: Install pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 9
-
-      - name: Set up Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22.23.4"
-
-      # Runs ./hooks/repo/tests/run.sh via the package.json "test" script and
-      # fails the job on any nonzero exit (a failing assertion turns the check
-      # red — verified by fault injection, per #48's acceptance criteria).
+      # The version-script tests use Node from the runner image.
       - name: Run test suite
-        run: pnpm test
+        run: ./hooks/repo/tests/run.sh
 
   # macOS (bash 3.2, BSD userland) run of the FULL hooks/repo/tests/run.sh suite
   # (#805; supersedes the single-suite job from #771, a follow-up to #754 / #762).
@@ -133,8 +120,7 @@ jobs:
   # Bash decision: invoke run.sh with /bin/bash, the system bash 3.2 that a
   # stock Mac has, NOT Homebrew bash 5. It is the worst case: a script passing
   # on 3.2 passes on 5. Runner images may put Homebrew bash first on PATH, so
-  # the interpreter is named explicitly instead of relying on `env bash`. We
-  # call run.sh directly rather than `pnpm test` so no Node/pnpm is needed.
+  # the interpreter is named explicitly instead of relying on `env bash`.
   #
   # Visible, NON-required check, same policy as the `test` job (#73): do not add
   # this to required status checks. A `paths:` filter is workflow-wide (it would
@@ -177,15 +163,17 @@ jobs:
           # delegated suites in parallel across the runner's CPU cores.
           PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" /bin/bash hooks/repo/tests/run.sh --shard "${{ matrix.shard }}/2"
 
-  # Adopts loom's "VERSION on main is the release" CI gate (#387, mirroring
-  # loom#5874): any PR that changes this repo's installed surface (commands/,
-  # skills/, hooks/, lib/, install.sh, uninstall.sh — everything install.sh
-  # copies into a consumer repo) must either bump VERSION or carry the
-  # `<!-- loom:no-surface-change -->` marker in the PR body or a commit
-  # message. Without this, every downstream "am I current?" check
-  # (install-metadata.json, /repo:update-tools, 2AMLogic/2am's compute-drift
-  # tool-version axis) silently reports "current" for changes it does not
-  # have.
+  # A pull request does not change VERSION (#1427, reversing #387): releases
+  # are cut on main, by tag-version.yml, from changelog.d/ entries. The PR-side
+  # gate is the inverse of the old "bump or marker" check:
+  # scripts/check-installed-surface-version-bump.sh --forbid-bump fails a PR
+  # whose own commits change the version VALUE of VERSION or package.json,
+  # comparing the merge-base of the PR's base and head against the head — a
+  # base that moved up under another release never reads as a downgrade. Until
+  # #1427 every surface PR carried its own bump: each merge took the next
+  # version number, so every other open surface PR then conflicted with main
+  # in VERSION, package.json and CHANGELOG.md and had to merge main, re-bump
+  # and be reviewed again before it could land.
   #
   # Deliberately NOT wired into required-status-check branch protection, for
   # the same reason documented above the `test` job (issue #73): this is a
@@ -194,13 +182,9 @@ jobs:
   #
   # Also runs on merge groups (#841), deriving base/head from
   # github.event.merge_group so the gate validates the combined tree a queue
-  # would merge, with all of a batch's commits visible. One deliberate
-  # asymmetry: a merge_group event carries no PR metadata, so PR_BODY is empty
-  # there and the marker can only be honored from a commit message in the
-  # group — the PR-body marker path keeps working on pull_request runs. Only
-  # real shas reach the script; nothing event-specific is faked.
+  # would merge, with all of a batch's commits visible.
   version-bump-gate:
-    name: consumer-visible changes require a VERSION bump
+    name: PR does not change VERSION (releases are cut on main)
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     steps:
@@ -208,17 +192,15 @@ jobs:
         uses: actions/checkout@v7
         with:
           # Full history so the PR's base and head shas both resolve locally
-          # — check-installed-surface-version-bump.sh diffs base..head
-          # directly and needs both commits present, not just their ancestry.
+          # — the gate compares version values between merge-base(base, head)
+          # and head and needs both commits present, not just their ancestry.
           # On merge_group events the checkout defaults to the group's
           # combined merge commit, whose ancestry includes every batched PR's
-          # commits, so both the diff and the commit-message marker scan see
-          # the whole group.
+          # commits.
           fetch-depth: 0
 
-      - name: Check installed-surface VERSION bump
+      - name: Check that the PR does not change a version value
         env:
-          PR_BODY: ${{ github.event.pull_request.body }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -232,9 +214,10 @@ jobs:
             base="$GROUP_BASE_SHA"
             head="$GROUP_HEAD_SHA"
           fi
-          ./scripts/check-installed-surface-version-bump.sh --base "$base" --head "$head"
+          ./scripts/check-installed-surface-version-bump.sh --forbid-bump --base "$base" --head "$head"
 
       # VERSION must have a matching CHANGELOG.md heading (#769) — the same
-      # shape /repo:release Phase 1.5 checks. scripts/version.sh bump cuts it.
+      # shape /repo:release Phase 1.5 checks. tag-version.yml cuts it on main
+      # with scripts/version.sh bump when it cuts the release.
       - name: Check CHANGELOG heading for VERSION
         run: ./scripts/check-changelog-version.sh
