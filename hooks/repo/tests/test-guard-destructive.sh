@@ -13079,6 +13079,30 @@ assert_deny_tag_target '#1054: a subshell function cannot replace a binding in i
     "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
 assert_deny_tag '#1054: a brace group still leaves a directory change in the caller' \
     "{ :; cd '$WTC1054_MAIN'; }; : > note.log" "$WTC1054_WT" "$_U1054"
+
+# #1539: bash reads `then(` and `then (` the same way. Each opener below must
+# track the child directory without a blank before the parenthesis. The benign
+# rows use the same opener, session directory and fixture.
+for _form1539 in 'if true; then@; fi' 'if false; then :; elif@; then :; fi' \
+    'if false; then :; else@; fi' 'if@; then :; fi' 'for i in 1; do@; done' \
+    'while@; do break; done' 'until@; do break; done' 'time@' '!@' 'coproc@' 'if !@; then :; fi'; do
+    _open1539="${_form1539%%@*}("
+    _close1539=")${_form1539##*@}"
+    assert_deny_tag "#1539: '$_open1539' keeps a leading child cd unresolved" \
+        "${_open1539}cd '$WTC1054_MAIN' >/dev/null; : > rel.txt$_close1539" "$WTC1054_WT" "$_U1054"
+    assert_deny_tag_target "#1539: '$_open1539' resolves a write in the protected child directory" \
+        "${_open1539}:; cd '$WTC1054_MAIN' && : > rel.txt$_close1539" \
+        "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/rel.txt"
+    assert_allow "#1539: '$_open1539' allows the same write in the managed worktree" \
+        "${_open1539}:; cd '$WTC1054_WT' && : > rel.txt$_close1539" "$WTC1054_WT"
+done
+assert_deny_tag_target "#1539: a glued subshell restores the protected parent" \
+    'if true; then(:; cd /tmp); fi; : > parent.log' "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
+assert_allow "#1539: a glued subshell restores the managed-worktree parent" \
+    "if true; then(:; cd '$WTC1054_MAIN'); fi; : > parent.log" "$WTC1054_WT"
+assert_allow "#1539: a word that only ends in a keyword opens no subshell" \
+    "x_then=(cd '$WTC1054_MAIN'); : > rel.txt" "$WTC1054_WT"
+unset _form1539 _open1539 _close1539
 # A write-scan awk that cannot run must deny, not leave the hook silent.
 _SHIM1054=$(mktemp -d)
 REAL_AWK1054=$(command -v awk)
