@@ -6399,8 +6399,10 @@ ALWAYS_BLOCK_PATTERNS=(
     # full raw command, including quoted/heredoc text, so a `gh repo delete`
     # that a shell would actually execute (leading, sudo-prefixed, or after a
     # separator) still denies (#3553).
-    '(^|[;&|[:space:]])gh repo delete'
-    '(^|[;&|[:space:]])gh repo archive'
+    # Match runs of literal ASCII spaces and tabs between words (#1303).
+    # Unicode blanks can be part of a filename.
+    '(^|[;&|[:space:]])gh[ 	]+repo[ 	]+delete'
+    '(^|[;&|[:space:]])gh[ 	]+repo[ 	]+archive'
 
     # Force push to main/master (various flag forms). Between words, match
     # runs of literal ASCII spaces and tabs (#1392). Unicode blanks can be
