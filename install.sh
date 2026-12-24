@@ -126,6 +126,13 @@ source "$SOURCE_ROOT/lib/shell-wrapper.sh"
 
 claude_md_has_block() { [[ -f "$TARGET/CLAUDE.md" ]] && grep -qF "$MARKER_BEGIN" "$TARGET/CLAUDE.md"; }
 
+# The CLAUDE.md pointer advertises commands, even when skills/ is ignored.
+# Probe a command file so Git resolves directory negations and file-only rules
+# the same way during copy preview and apply.
+dest_is_gitignored() {
+  git -C "$TARGET" check-ignore -q .claude/commands/repo/help.md 2>/dev/null
+}
+
 # A pointer block committed by an earlier install goes permanently stale once
 # the destination becomes gitignored (or dev-symlinked): every later install
 # skips CLAUDE.md, yet the committed block still names a version and claims to
@@ -1868,8 +1875,7 @@ if [[ "$DRY_RUN" == true ]]; then
     if claude_md_has_block; then
       echo "  $TARGET/CLAUDE.md (existing REPO-SKILLS block is orphaned/stale — would offer removal)"
     fi
-  elif git -C "$TARGET" check-ignore -q .claude/commands/repo 2>/dev/null \
-    || git -C "$TARGET" check-ignore -q .claude/skills/repo 2>/dev/null; then
+  elif dest_is_gitignored; then
     if claude_md_has_block; then
       echo "  $TARGET/CLAUDE.md (pointer skipped — destination gitignored; existing REPO-SKILLS block is orphaned/stale — would offer removal)"
     else
@@ -2691,31 +2697,6 @@ if [[ "$DEV" == true ]]; then
 fi
 
 CLAUDE_MD="$TARGET/CLAUDE.md"
-
-# If the commands destination is gitignored in the target, the command files we
-# just wrote are effectively machine-local (they won't be committed), so a
-# tracked CLAUDE.md pointer would advertise /repo:* commands whose files aren't
-# in the repo. Mirror dev mode here: skip the CLAUDE.md block entirely.
-#
-# Gate the decision on the commands destination *alone*, not commands OR skills.
-# The pointer block exists to advertise the /repo:* commands ("The /repo:*
-# commands still work in-session"), so what matters is whether those command
-# files are committed. A split state where commands/ is tracked (e.g. via a
-# `!.claude/commands/` negation) but skills/ is gitignored is legitimate — the
-# pointer is still correct because the commands it advertises are committed. An
-# earlier version OR'd both probes and wrongly skipped the pointer in that mixed
-# state (see issue #51). The `.claude/skills/repo/SKILL.md` reference in the
-# block degrades gracefully if skills/ is machine-local: only the link goes
-# stale, the commands still work.
-#
-# Probe a representative *file* path rather than the bare directory so git's
-# ignore resolution (including `!` negations and nested .gitignore files) is
-# evaluated the same way it would be for a real committed file. check-ignore -q
-# exits non-zero outside a git repo or when nothing is ignored, which correctly
-# falls through to the write path.
-dest_is_gitignored() {
-  git -C "$TARGET" check-ignore -q .claude/commands/repo/help.md 2>/dev/null
-}
 
 # Requirement C9 of INSTALLER-CONTRACT.md: sweep the installed payload roots
 # through git check-ignore and WARN (never fail) about any file hidden by the
