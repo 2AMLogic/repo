@@ -47,8 +47,12 @@
 #   .claude/commands/repo/<cmd>.md                      <- commands/repo/<cmd>.md
 #   .agents/skills/repo/SKILL.md                        <- skills/repo/SKILL.md (Codex form)
 #   .agents/skills/repo-<cmd>/SKILL.md                  <- commands/repo/<cmd>.md (Codex form)
-#   (.agents/skills/repo/references/ is removed: pre-#676 layout, marker-gated)
-#   CLAUDE.md (REPO-SKILLS block, restamped to $VERSION) <- targeted field edit, not a copy
+#   .claude/skills/repo/references/*.md                 <- skills/repo/references/*.md (when present)
+#   .agents/skills/repo/references/*.md                 <- skills/repo/references/*.md (Codex form, when
+#     present; source-backed files are kept, only unbacked pre-#676 copies are removed, marker-gated)
+#   .claude/skills/repo/hooks/guard-agy-bridge.sh       <- hooks/repo/guard-agy-bridge.sh (covered by hooks/*.sh)
+#   AGENTS.md (REPO-SKILLS block, managed skills only)  <- version-token restamp in a separate regular file
+#   CLAUDE.md (REPO-SKILLS block)                       <- version-token restamp, through a symlink to AGENTS.md
 #
 # The Codex half is refreshed ONLY when it is already installed and carries this
 # package's ownership marker. A repo installed before Codex packaging existed, or
@@ -57,16 +61,21 @@
 # to adopt it (that is what the layout_version warning below is telling you).
 #
 # EXPLICITLY OUT OF SCOPE (owned by install.sh / uninstall.sh, not by resync),
-# WITH ONE NARROW EXCEPTION for CLAUDE.md's version token (repo#407):
+# WITH ONE NARROW EXCEPTION for the pointer blocks' version token (repo#407):
 #   .claude/settings.json  - hook wiring is a JSON merge into a file the consumer
 #                            also owns; re-run install.sh if the wiring is missing
-#   CLAUDE.md              - the REPO-SKILLS marker block's BOILERPLATE PROSE
+#   .agents/hooks.json     - the Antigravity (agy) hook wiring is a JSON merge into a
+#                            file the consumer also owns, the same class as
+#                            .claude/settings.json: resync ships guard-agy-bridge.sh
+#                            but does NOT wire it; re-run install.sh if the agy hooks
+#                            are missing (/repo:handoff's step-0 agy preflight reports it)
+#   CLAUDE.md / AGENTS.md  - the REPO-SKILLS marker blocks' BOILERPLATE PROSE
 #                            (wording, structure) is install.sh's alone — a full
 #                            block rewrite only ever happens there. Resync DOES
 #                            own the "v<version>" token inside that block, the
 #                            same way it already owns install-metadata.json's
-#                            version field: every run restamps the whole block
-#                            to the source's current $VERSION, so the two can
+#                            version field: every run restamps that token to
+#                            the source's current $VERSION, so the two can
 #                            never disagree (the bug this exception fixes: a
 #                            resync from N->M used to leave metadata at M while
 #                            this block kept reading vN). A block that was never
@@ -442,8 +451,8 @@ elif declare -F resync_ignore_pin_lists >/dev/null; then
 fi
 [[ -n "$RESYNC_PIN_LISTS_TXT" ]] || RESYNC_PIN_LISTS_TXT="$RESYNC_IGNORE_REL"
 
-# The CLAUDE.md marker-block surgery primitive (repo#38) — the only sanctioned
-# way to touch the REPO-SKILLS block, shared with install.sh/uninstall.sh.
+# The marker validation and byte-preserving read are shared with the
+# install.sh/uninstall.sh block writer (repo#38).
 # Soft-sourced like the two above: an older source clone that predates this
 # primitive can still resync every other surface; it just leaves the version
 # token in CLAUDE.md's block for install.sh to catch up on the next full run.
@@ -524,6 +533,7 @@ if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
   plan "hooks/repo/guard-destructive.sh"      ".claude/skills/repo/hooks/guard-destructive.sh"  1
 fi
 plan "hooks/repo/session-start-handoff.sh"  ".claude/skills/repo/hooks/session-start-handoff.sh" 1
+plan "hooks/repo/guard-agy-bridge.sh"       ".claude/skills/repo/hooks/guard-agy-bridge.sh"      1
 plan "scripts/repo/repo-scrub-forks.sh"     ".claude/skills/repo/scripts/repo-scrub-forks.sh" 1
 plan "scripts/repo/repo-org-policy.py"      ".claude/skills/repo/scripts/repo-org-policy.py" 1
 plan "scripts/repo/repo-optimize-ci.py"     ".claude/skills/repo/scripts/repo-optimize-ci.py" 1
@@ -740,102 +750,101 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
   fi
 }
 
-# sync_claude_md_block — the ONE targeted field edit this script makes (repo#407):
-# restamp the REPO-SKILLS block's "v<version>" token in CLAUDE.md to $VERSION.
-# Not a sync_one() candidate: the destination isn't a copy of a source file, it's
-# a marker span inside a consumer-owned file, so this reuses
-# claude_md_block_rewrite() (repo#38) directly instead.
-#
-# Silently does nothing when:
-#   - CLAUDE.md has no REPO-SKILLS block at all (never installed, or removed) —
-#     resync must not add one, same as the Codex surface's opt-in-only gate.
-#   - the commands destination is gitignored — mirrors install.sh's own skip.
-#   - the source clone predates lib/claude-md-block.sh (CLAUDE_MD_BLOCK_AVAILABLE).
-# A present-but-unresolvable marker layout (repo#38's failure mode: another
-# tool's block glued onto this one with no intervening newline) is reported as
-# a FAILURE, exactly like install.sh's own refusal-and-warn — never guessed at.
-sync_claude_md_block() {
-  local dst="$TARGET/CLAUDE.md" rel="CLAUDE.md" block_file scratch dstdir
+# _sync_md_block <target-file> <display-path> <dest-gitignored>
+# Restamp the installed version in the validated marker span. Preserve the
+# rest of the file, including edits inside the block and its line endings.
+_sync_md_block() {
+  local dst="$1" rel="$2" dest_gitignored="$3" tmp dstdir mode
+  local content prefix body suffix match replacement
+  local version_line='(This repository has \[Repo Skills\]\(https://github[.]com/(2AMLogic|rjwalters)/repo\) v)([0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?|unknown) installed'
 
-  [[ "$CLAUDE_MD_BLOCK_AVAILABLE" == true ]] || return
-  [[ -f "$dst" ]] && grep -qF "$MARKER_BEGIN" "$dst" 2>/dev/null || return
-
-  if [[ "$CLAUDE_MD_DEST_GITIGNORED" == true ]]; then
+  if [[ "$dest_gitignored" == true ]]; then
     N_SKIPPED=$((N_SKIPPED + 1))
     report "skipped" "$YELLOW" "$rel" "commands destination is gitignored"
     return
   fi
 
-  if ! block_file="$(mktemp)"; then
-    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (staging failed)")
-    report "FAILED" "$RED" "$rel" "cannot stage block content"; return
+  if ! claude_md_block_validate "$dst" "$MARKER_BEGIN" "$MARKER_END"; then
+    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel ($CLAUDE_MD_BLOCK_ERROR)")
+    report "FAILED" "$RED" "$rel" "$CLAUDE_MD_BLOCK_ERROR"
+    return
   fi
-  # Mirrors install.sh's BLOCK_FILE verbatim (install.sh:806-816) so a resynced
-  # block is byte-identical to a freshly-installed one, boilerplate included —
-  # only $VERSION is expected to actually differ run to run.
-  {
-    echo "$MARKER_BEGIN"
-    echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) v$VERSION installed —"
-    echo "general repository hygiene and environment commands invoked as \`/repo:<command>\`. Run"
-    echo "\`/repo:help\` for the command list, or see \`.claude/skills/repo/SKILL.md\` for the full"
-    echo "guide. Hygiene commands apply safe, reversible fixes by default and report each"
-    echo "change; run with \`--ask\` to review first, and \`--prune\` to allow irreversible"
-    echo "removals. Managed by \`install.sh\` — edit outside the markers only."
-    echo "$MARKER_END"
-  } >"$block_file"
-
+  content="$_CLAUDE_MD_SLURPED"
+  prefix="${content%%"$MARKER_BEGIN"*}"
+  suffix="${content#*"$MARKER_END"}"
+  body="${content#*"$MARKER_BEGIN"}"
+  body="${body%%"$MARKER_END"*}"
+  if ! [[ "$body" =~ $version_line ]]; then
+    N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$rel"
+    return
+  fi
+  match="${BASH_REMATCH[0]}"
+  replacement="${BASH_REMATCH[1]}$VERSION installed"
+  # Keep the existing legacy owner migration for the Claude pointer (#859).
+  if [[ "$rel" == CLAUDE.md && -n "${_CLAUDE_MD_LEGACY_LINK:-}" ]]; then
+    replacement="${replacement/"$_CLAUDE_MD_LEGACY_LINK"/$_CLAUDE_MD_CURRENT_LINK}"
+  fi
+  if [[ "$match" == "$replacement" ]]; then
+    N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$rel"
+    return
+  fi
   if [[ "$DRY_RUN" == true ]]; then
-    # Candidate lands in the shared off-to-the-side $SCRATCH dir, same as
-    # sync_one()'s dry-run candidates — never inside $TARGET, so "--dry-run
-    # writes nothing" holds for this surface too.
-    [[ -n "$SCRATCH" ]] || SCRATCH="$(mktemp -d)"
-    scratch="$SCRATCH/CLAUDE.md.candidate"
-    cp "$dst" "$scratch"
-    if ! claude_md_block_rewrite "$scratch" "$MARKER_BEGIN" "$MARKER_END" "$block_file"; then
-      N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (${CLAUDE_MD_BLOCK_ERROR:-marker layout unresolved})")
-      report "FAILED" "$RED" "$rel" "${CLAUDE_MD_BLOCK_ERROR:-marker layout unresolved}"
-      rm -f "$block_file" "$CLAUDE_MD_BLOCK_BACKUP"; return
-    fi
-    rm -f "$CLAUDE_MD_BLOCK_BACKUP"
-    if cmp -s "$scratch" "$dst"; then
-      N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$rel"
-    else
-      N_UPDATED=$((N_UPDATED + 1)); report "would sync" "$GREEN" "$rel"
-    fi
-    rm -f "$block_file"
+    N_UPDATED=$((N_UPDATED + 1)); report "would sync" "$GREEN" "$rel"
     return
   fi
 
   dstdir="$(dirname "$dst")"
-  if ! scratch="$(mktemp "$dstdir/.resync-installed.XXXXXX" 2>/dev/null)"; then
-    rm -f "$block_file"
+  if ! tmp="$(mktemp "$dstdir/.resync-installed.XXXXXX" 2>/dev/null)"; then
     N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (staging failed)")
     report "FAILED" "$RED" "$rel" "cannot stage in $dstdir"; return
   fi
-  cp "$dst" "$scratch"
-
-  if ! claude_md_block_rewrite "$scratch" "$MARKER_BEGIN" "$MARKER_END" "$block_file"; then
-    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (${CLAUDE_MD_BLOCK_ERROR:-marker layout unresolved})")
-    report "FAILED" "$RED" "$rel" "${CLAUDE_MD_BLOCK_ERROR:-marker layout unresolved}"
-    rm -f "$block_file" "$scratch" "$CLAUDE_MD_BLOCK_BACKUP"; return
-  fi
-  rm -f "$CLAUDE_MD_BLOCK_BACKUP"
-
-  if cmp -s "$scratch" "$dst"; then
-    N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$rel"
-    rm -f "$block_file" "$scratch"; return
+  if ! printf '%s' "$prefix$MARKER_BEGIN${body/"$match"/$replacement}$MARKER_END$suffix" >"$tmp"; then
+    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (write failed)")
+    report "FAILED" "$RED" "$rel" "cannot stage version token"
+    rm -f "$tmp"; return
   fi
 
-  # $scratch already validated + rewritten, and lives next to $dst — the same
-  # same-filesystem atomic rename sync_one() uses, applied to a file this
-  # function staged rather than one sync_one() rendered.
-  if ! mv -f "$scratch" "$dst" 2>/dev/null; then
+  # Restore the consumer's access mode before publishing the staged file.
+  if ! mode="$(stat -Lc '%a' "$dst" 2>/dev/null || stat -Lf '%Lp' "$dst")" ||
+     ! chmod "$mode" "$tmp"; then
+    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (permissions)")
+    report "FAILED" "$RED" "$rel" "cannot preserve file permissions"
+    rm -f "$tmp"; return
+  fi
+
+  if ! mv -f "$tmp" "$dst" 2>/dev/null; then
+    rm -f "$tmp"
     N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$rel (rename failed)")
     report "FAILED" "$RED" "$rel" "cannot replace"
-    rm -f "$block_file" "$scratch"; return
+    return
   fi
-  rm -f "$block_file"
   N_UPDATED=$((N_UPDATED + 1)); report "synced" "$GREEN" "$rel"
+}
+
+sync_claude_md_block() {
+  local dst="$TARGET/CLAUDE.md" agents="$TARGET/AGENTS.md"
+  [[ "$CLAUDE_MD_BLOCK_AVAILABLE" == true ]] || return
+  [[ -f "$dst" ]] && grep -qF "$MARKER_BEGIN" "$dst" 2>/dev/null || return
+  if [[ -L "$dst" ]]; then
+    if [[ ! -L "$agents" && "$dst" -ef "$agents" ]]; then
+      dst="$agents"
+    else
+      N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "CLAUDE.md" "symlinked instructions"
+      return
+    fi
+  fi
+  _sync_md_block "$dst" "CLAUDE.md" "$CLAUDE_MD_DEST_GITIGNORED"
+}
+
+sync_agents_md_block() {
+  local dst="$TARGET/AGENTS.md" dest_ignored=false
+  [[ "$CLAUDE_MD_BLOCK_AVAILABLE" == true && -n "$CODEX_ROOT" ]] || return
+  [[ -f "$dst" && ! -L "$dst" && ! "$TARGET/CLAUDE.md" -ef "$dst" ]] \
+    && grep -qF "$MARKER_BEGIN" "$dst" 2>/dev/null || return
+  if git -C "$TARGET" check-ignore -q "$CODEX_SKILL_REL/SKILL.md" 2>/dev/null; then
+    dest_ignored=true
+  fi
+  _sync_md_block "$dst" "AGENTS.md" "$dest_ignored"
 }
 
 info "Repo Skills resync: $SOURCE_ROOT ($VERSION @ $COMMIT) → $TARGET"
@@ -854,6 +863,7 @@ say ""
 # "the last line synced is the plan's last entry" is not surprised by a report
 # line for a file that was never part of PLAN_SRC/PLAN_DST in the first place.
 sync_claude_md_block
+sync_agents_md_block
 
 i=0
 while [[ $i -lt ${#PLAN_SRC[@]} ]]; do
@@ -922,6 +932,8 @@ report_codex_removal() {
 }
 
 report_legacy_reference() {
+  # The orphan scan also visits references/. Exclude paths already reported here.
+  RETIRED_PATHS+=("$2")
   if [[ "$1" == pinned ]]; then
     N_PINNED=$((N_PINNED + 1))
     report "pinned" "$YELLOW" "$2" "repo-owned via $RESYNC_PIN_LISTS_TXT"
@@ -971,7 +983,15 @@ fi
 # ---------------------------------------------------------------------------
 ORPHANS=()
 ORPHAN_DIRS=("$TARGET/.claude/commands/repo" "$SKILL_ROOT" "$SKILL_ROOT/hooks" "$SKILL_ROOT/scripts")
-[[ -n "$CODEX_ROOT" ]] && ORPHAN_DIRS+=("$CODEX_ROOT")
+if [[ -d "$SOURCE_ROOT/skills/repo/references" ]]; then
+  [[ -d "$SKILL_ROOT/references" ]] && ORPHAN_DIRS+=("$SKILL_ROOT/references")
+fi
+if [[ -n "$CODEX_ROOT" ]]; then
+  ORPHAN_DIRS+=("$CODEX_ROOT")
+  if [[ -d "$SOURCE_ROOT/skills/repo/references" && -d "$CODEX_ROOT/references" ]]; then
+    ORPHAN_DIRS+=("$CODEX_ROOT/references")
+  fi
+fi
 for d in "${ORPHAN_DIRS[@]}"; do
   [[ -d "$d" ]] || continue
   for f in "$d"/*; do
