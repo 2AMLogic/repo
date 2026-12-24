@@ -1367,6 +1367,34 @@ assert_allow "SQL piped #1533: echoed DDL text with no pipe allowed" \
     "echo 'about DROP TABLE'; sqlite3 db 'SELECT 1;'" "$SQL_ABSENT_REPO"
 assert_allow "SQL piped #1533: echoed DDL text before an unrelated pipeline allowed" \
     "echo 'about DROP TABLE'; echo 'SELECT 1;' | sqlite3 db" "$SQL_ABSENT_REPO"
+# Earlier text that can still reach a compound producer stays in the read.
+assert_deny_tag "SQL piped #1533: statement held in a variable feeding a group denied" \
+    "q='DROP TABLE t;'; { echo \"\$q\"; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: statement written to a file a group reads denied" \
+    "echo 'DROP TABLE t;' > x.sql; { cat x.sql; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: statement set by printf -v feeding a group denied" \
+    "printf -v q 'DROP TABLE t;'; { echo \"\$q\"; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: statement from a function defined earlier denied" \
+    "f() { :; echo 'DROP TABLE t;'; }; { f; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: echo inside a group before the last command denied" \
+    "{ :; echo 'DROP TABLE t;'; echo 'SELECT 1;'; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: echo inside a subshell before the last command denied" \
+    "(true; echo 'DROP TABLE t;'; echo 'SELECT 1;') | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: statement passed on through \$_ to a group denied" \
+    "echo 'DROP TABLE t;'; { echo \"\$_\"; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: statement redirected by an earlier exec denied" \
+    "exec > x.sql; echo 'DROP TABLE t;'; exec >&2; { cat x.sql; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+# A finished echo/printf on the terminal cannot feed a later group.
+assert_allow "SQL piped #1533: echoed DDL text before a brace group allowed" \
+    "echo \"TRUNCATE TABLE audit noted\"; { echo 'SELECT 1;'; } | sqlite3 db" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: echoed DDL text before a subshell allowed" \
+    "echo 'about DROP TABLE' ; ( echo 'SELECT 1;' ) | sqlite3 db" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: echoed DDL text, an assignment, then a group allowed" \
+    "echo 'about DROP TABLE (old)'"$'\n'"foo=1"$'\n'"{ echo 'SELECT 1;'; } | sqlite3 db" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: printed DDL text before a loop allowed" \
+    "printf 'about DROP TABLE\\n' && for i in 1; do echo 'SELECT 1;'; done | sqlite3 db" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: echoed DDL text before || and a group allowed" \
+    "echo 'about DROP TABLE' || { echo 'SELECT 1;'; } | sqlite3 db" "$SQL_ABSENT_REPO"
 assert_allow "SQL piped #1533: || is not a pipe" \
     "echo 'about DROP TABLE' || sqlite3 db 'SELECT 1;'" "$SQL_ABSENT_REPO"
 assert_allow "SQL piped #1533: DDL text piped to a file writer allowed" \

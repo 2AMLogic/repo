@@ -16878,7 +16878,8 @@ fi
 # Prints "<phrase> piped to <client>" for the first match, nothing otherwise.
 # Clients behind a launcher are found through cw_resolve(); on its -1 (ssh,
 # docker exec, ...) any word may be the client. A group or compound command that
-# ends in the pipe feeds everything written before it, so all of that is checked.
+# ends in the pipe feeds what was written before it, so that is checked too,
+# except a finished echo/printf that cannot reach it (see inert_print()).
 # =============================================================================
 sql_ddl_piped_to_client() {
     printf '%s' "$1" | awk -v ddl="$SQL_DDL_PATTERN" \
@@ -16895,10 +16896,19 @@ sql_ddl_piped_to_client() {
         for (k = 1; k <= m; k++) if ((w = client_name(toks[k])) != "") return w
         return ""
     }
+    # True for an echo/printf whose text can only reach the terminal: no
+    # redirect, expansion, group or `printf -v`. Anything unsure is false.
+    function inert_print(s) {
+        if (s !~ /^[ \t]*(echo|printf)([ \t]|$)/ || s ~ /^[ \t]*printf[ \t]+-/) return 0
+        gsub(/\047[^\047]*\047|"([^"\\$`]|\\.)*"/, "", s)
+        return s !~ /[\047"$`<>(){}\\]/
+    }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         ddl = tolower(ddl)
         n = ml_segment(buf, segs)
+        # `$_` hands the last argument on, so then no print is inert.
+        opened = (buf ~ /[$][{]?_([^A-Za-z0-9_]|$)/)
         for (i = 1; i <= n; i++) {
             stage = stage segs[i]
             p = ml_segsep[i]
@@ -16920,7 +16930,12 @@ sql_ddl_piped_to_client() {
                 print toupper(substr(fed, RSTART, RLENGTH)) " piped to " client
                 exit
             }
-            before = before stage "\n"
+            # Until a group or compound command may have opened, a finished
+            # inert print is not input to a later one. `||` is not a pipe.
+            if (opened || (c == "|" && substr(buf, p + 1, 1) != "|") || !inert_print(stage)) {
+                before = before stage "\n"
+                if (stage ~ /[({]/ || stage ~ /(^|[ \t])(for|while|until|if|case|select|coproc|exec)([ \t]|$)/) opened = 1
+            }
             if (c != "|") fed = ""
             else if (stage ~ /^[ \t]*([}]|done|fi|esac)([ \t]|$)/ || stage ~ /[)][ \t]*$/) fed = before
             else fed = fed stage "\n"
