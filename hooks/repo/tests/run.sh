@@ -614,6 +614,11 @@ add_suite "test-linked-install.sh" \
     "bash" 168 "linked install L1-L8 conformance" \
     "-- linked install L1-L8 conformance (delegated suite) --"
 
+add_suite "test-global-install.sh" \
+    "$REPO_TOP/commands/repo/tests/test-global-install.sh" \
+    "bash" 30 "global install: install.sh --global / uninstall.sh --global" \
+    "-- global install (install.sh --global, uninstall.sh --global) (delegated suite) --"
+
 add_suite "test-installer-cdpath.sh" \
     "$REPO_TOP/commands/repo/tests/test-installer-cdpath.sh" \
     "bash" 2 "installer-side CDPATH immunity" \

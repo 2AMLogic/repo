@@ -792,3 +792,31 @@ version, and the repo-owned `.repo/`:
 The answer to a customization a pin used to protect is a runtime extension point
 (`.repo/config.json`, `.repo/scrub.toml`, `.repo/release-policy.md`), never an
 edit inside a linked directory.
+
+### User-level install (`--global`)
+
+Repo Skills also offers the linked layout at user level: `install.sh --global`
+points the current user's home directory at a channel with the same kind of
+directory symlinks (`~/.claude/commands/repo`, `~/.claude/skills/repo`,
+`~/.gemini/config/skills/repo`, and `~/.codex/skills/repo` or
+`~/.agents/skills/repo` where those directories exist), registers the channel's
+`codex-skills/` directory in Antigravity CLI's
+`~/.gemini/config/skills.json`, and records what it wrote in a machine-local
+receipt, `~/.config/repo-skills/global-install.json`. It is not a requirement
+for other tools and adds no row to the tables above; the README section
+"Global install" documents the flags.
+
+- It writes outside every consumer, so by C3 it is its own explicit flag:
+  `-y` alone never implies it. `--dry-run` (C4) writes nothing under `$HOME`.
+- It takes no consumer argument and writes nothing into any repository. It
+  wires no hook and no merged file: the guard, the handoff hook and
+  `settings.json` stay per-repository.
+- A path that holds anything the installer did not write is never replaced.
+  The run names each such path and stops before writing anything — L3's rule,
+  applied to a home directory.
+- `uninstall.sh --global` removes only what the receipt records, plus a link of
+  the exact shape the installer writes, and never touches the link root (L7).
+- A user-level skill overrides a project skill of the same name in Claude
+  Code, so a `--global` Claude link shadows a consumer's own repo-pinned or
+  `--dev` skill there. `--no-claude` leaves the Claude links out where the
+  consumer must win.
