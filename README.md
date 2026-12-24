@@ -336,6 +336,9 @@ commands/repo/tests/test-*.sh  Command-contract suites — branches loss check,
                              (its case table lives in guard-equivalence-cases.txt),
                              README layout block vs disk, SKILL.md Commands
                              table vs disk, sudo.md guard note vs the guard,
+                             sudo.md paths, ownership and policy verification
+                             against captured sudo output (its fixtures live in
+                             fixtures/sudo/ and are recaptured by capture.sh),
                              WORK_LOG.md docs-PR self-loop contract,
                              followups pre-filing scrub step, /repo:all orphan-stage
                              ownership, CHANGELOG merged-work and version-citation

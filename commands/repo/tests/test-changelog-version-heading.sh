@@ -78,6 +78,23 @@ build c5 1.2.3
 "$REPO/scripts/check-changelog-version.sh" >/dev/null 2>&1; RC=$?
 assert_eq "no CHANGELOG.md exits 0" "0" "$RC"
 
+echo "-- check: bare relative invocation under exported CDPATH --"
+build c6 1.2.3 $'# Changelog\n\n## Unreleased\n\n## 1.2.3 (2026-01-01)\n\n- x\n'
+OUT="$(cd "$REPO" && CDPATH=. bash scripts/check-changelog-version.sh 2>&1)"; RC=$?
+assert_eq "CDPATH=. with matching heading exits 0" "0" "$RC"
+assert_contains "CDPATH=. reports matching heading (does not silently skip)" "$OUT" "ok: CHANGELOG.md has a heading for 1.2.3"
+mkdir -p "$SCRATCH/cdpath-decoy/scripts"
+OUT="$(cd "$REPO" && CDPATH="$SCRATCH/cdpath-decoy" bash scripts/check-changelog-version.sh 2>&1)"; RC=$?
+assert_eq "decoy CDPATH with matching heading exits 0" "0" "$RC"
+assert_contains "decoy CDPATH reports matching heading" "$OUT" "ok: CHANGELOG.md has a heading for 1.2.3"
+OUT="$(cd "$REPO" && CDPATH=. bash scripts/check-changelog-version.sh --root "$REPO" 2>&1)"; RC=$?
+assert_eq "CDPATH=. with --root exits 0" "0" "$RC"
+assert_contains "CDPATH=. with --root reports matching heading" "$OUT" "ok: CHANGELOG.md has a heading for 1.2.3"
+build c7 1.2.3 $'# Changelog\n\n## Unreleased\n\n- x\n\n## 1.2.2 (2026-01-01)\n'
+OUT="$(cd "$REPO" && CDPATH=. bash scripts/check-changelog-version.sh 2>&1)"; RC=$?
+assert_eq "CDPATH=. with missing heading exits 1" "1" "$RC"
+assert_contains "CDPATH=. with missing heading reports MISSING" "$OUT" "MISSING"
+
 echo "-- version.sh bump cuts the heading --"
 build b1 1.2.3 $'# Changelog\n\n## Unreleased\n\n- **thing (#1).** done\n\n## 1.2.3 (2026-01-01)\n\n- old\n'
 chmod 0664 "$REPO/CHANGELOG.md"

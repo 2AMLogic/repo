@@ -58,6 +58,17 @@
 #                          could bypass branch protection. Warns and, on a
 #                          real merge, posts a PR audit comment, like
 #                          --allow-unapproved. See #10688.
+#   --allow-missing-required <context>
+#                          Repeatable. Merge over a missing (`not reported`)
+#                          or pending REQUIRED status-check context, for
+#                          exactly the named context(s) — e.g. during a GitHub
+#                          Actions outage when required workflows never start.
+#                          Does NOT override red/failing contexts (use
+#                          --allow-red-required for those); any other missing
+#                          or pending context still holds (exit 5). Warns and,
+#                          on a real merge, posts a PR audit comment. Attended
+#                          operator escape hatch only (never used by
+#                          unattended Champion). See #17273.
 #   --release-hold         Release Champion's human-merge hold (loom:pr +
 #                          loom:blocked) and merge, as the operator it waits
 #                          for (#13517). Refuses unless the head is both
@@ -213,7 +224,9 @@
 #       re-date remedy are gone; never emitted.
 #   5 = held: a required context is missing or pending on this head (#10688),
 #       or the forge refused the merge call because a required status check is
-#       pending or red (#12063 slice 2). Re-queue.
+#       pending or red (#12063 slice 2). On a strict base, merge-exec may
+#       update a BEHIND head once before this hold so CI runs on the new head
+#       (#17231). The shell fallback leaves the branch update to its owner.
 #   7 = held by a sequencing order (#11330): the PR carries loom:pr +
 #       loom:sequenced and no other blocker. Prints `LOOM-SEQUENCED-HOLD
 #       pr=<N> after=<M>`; the predecessor landing clears it (#9378). Re-queue
@@ -420,10 +433,11 @@ CLEANUP_PRIMARY_CHECKOUT=true; DRY_RUN=false; WORKTREE_PATH_OVERRIDE=""; REMOVE_
 # (_check_loom_pr_label below). Off by default — a missing loom:pr label
 # hard-blocks the merge unless the operator explicitly opts in here.
 # ALLOW_RED_TREE (#10026): bypasses _check_tree_checks. ALLOW_RED_REQUIRED (#10688): contexts
-# _check_required_checks may merge over red. MERGE_METHOD_REQUESTED (#8845): explicit
+# _check_required_checks may merge over red. ALLOW_MISSING_REQUIRED (#17273): contexts
+# _check_required_checks may merge over missing/pending (never red). MERGE_METHOD_REQUESTED (#8845): explicit
 # --merge-method override, resolved against REPO_MERGE_METHOD once parsing is done.
 # ALLOW_STALE_CHECKS (#16144): --release-hold only; skips its stale-check guard.
-RELEASE_HOLD=false; ALLOW_STALE_CHECKS=false; ALLOW_UNAPPROVED=false; ALLOW_RED_TREE=false; ALLOW_RED_REQUIRED=(); MERGE_METHOD_REQUESTED=""; EXPECTED_HEAD_SHA=""
+RELEASE_HOLD=false; ALLOW_STALE_CHECKS=false; ALLOW_UNAPPROVED=false; ALLOW_RED_TREE=false; ALLOW_RED_REQUIRED=(); ALLOW_MISSING_REQUIRED=(); MERGE_METHOD_REQUESTED=""; EXPECTED_HEAD_SHA=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -443,6 +457,7 @@ while [[ $# -gt 0 ]]; do
     --allow-stale-checks) ALLOW_STALE_CHECKS=true; shift ;;
     --allow-red-tree) ALLOW_RED_TREE=true; shift ;;
     --allow-red-required) [[ $# -lt 2 || -z "$2" ]] && error "--allow-red-required requires a context name"; ALLOW_RED_REQUIRED+=("$2"); shift 2 ;;
+    --allow-missing-required) [[ $# -lt 2 || -z "$2" ]] && error "--allow-missing-required requires a context name"; ALLOW_MISSING_REQUIRED+=("$2"); shift 2 ;;
     # #8845's --merge-method arm; the `*)` positional arm below is flattened
     # onto one line, as --worktree-path is above. Validation here is vocabulary-only (mirrors PR_NUMBER's own
     # ^[0-9]+$ check below); which methods the REPO actually allows is decided
@@ -453,7 +468,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ -z "$PR_NUMBER" ]] && error "Usage: merge-pr.sh <pr-number> [--no-cleanup-worktree] [--no-cleanup-primary] [--worktree-path <dir>] [--remove-ignored] [--dry-run] [--auto] [--allow-stacked-children] [--allow-unapproved] [--allow-red-tree] [--allow-red-required <context>]... [--release-hold] [--allow-stale-checks] [--merge-method squash|merge|rebase] [--expected-head <sha>]"
+[[ -z "$PR_NUMBER" ]] && error "Usage: merge-pr.sh <pr-number> [--no-cleanup-worktree] [--no-cleanup-primary] [--worktree-path <dir>] [--remove-ignored] [--dry-run] [--auto] [--allow-stacked-children] [--allow-unapproved] [--allow-red-tree] [--allow-red-required <context>]... [--allow-missing-required <context>]... [--release-hold] [--allow-stale-checks] [--merge-method squash|merge|rebase] [--expected-head <sha>]"
 [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || error "PR number must be numeric: $PR_NUMBER"
 # #16144: the stale-check override exists only for --release-hold. On its own it is an error, not a silent no-op: the normal merge flow has no such guard to override (#12063), and a flag accepted-and-ignored would tell an operator a guard ran.
 [[ "$ALLOW_STALE_CHECKS" != "true" || "$RELEASE_HOLD" == "true" ]] || error "--allow-stale-checks is valid only together with --release-hold (#16144): the normal merge flow has no stale-check guard to override (#12063). Nothing was done."
@@ -603,8 +618,11 @@ _check_no_open_stacked_children() {
 }
 
 # Invoke the guard before either merge path attempts the actual merge API call.
-_check_no_open_stacked_children
-
+# (#8191 orchestrator slice) The invocation itself now hangs on the dispatch
+# after `_check_workflow_scope` below: `_run_pre_merge_guards` runs all three
+# guards in one process, and this function is the fallback a daemon predating
+# `merge-pr pre-merge-guards` takes.
+#
 # ---------------------------------------------------------------------------
 # Pre-merge version policy guard (#7827): feature PRs must not hand-edit a
 # version-bearing value — the merge workflow owns bumps (#7743). The guard is
@@ -629,12 +647,89 @@ _check_defaults_version_bump_collision() {
 
 # Invoke this guard too, before either merge path attempts the actual merge
 # API call — same reasoning as _check_no_open_stacked_children above.
-_check_defaults_version_bump_collision
+# (#8191 orchestrator slice) Invoked from the dispatch after
+# `_check_workflow_scope`, alongside that one.
 
 # Pre-merge workflow-scope guard (#10539): `loom-daemon merge-pr workflow-scope`.
 # Exit 1 = PR touches .github/workflows/ and the token lacks `workflow`; anything else proceeds (fail open, so an older daemon is a skip).
 _check_workflow_scope() { local out rc=0; [[ "${FORGE_TYPE:-github}" == "github" ]] || return 0; out="$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr workflow-scope --repo "$REPO_NWO" --pr "$PR_NUMBER" 2>/dev/null)" || rc=$?; [[ $rc -eq 1 ]] || return 0; [[ "${DRY_RUN:-false}" != "true" ]] || { warning "[dry-run] Would BLOCK: $out"; return 0; }; error "$out"; }
-_check_workflow_scope
+
+# ---------------------------------------------------------------------------
+# Pre-merge guard sequence (#8191 orchestrator slice;
+# loom-daemon/src/merge_pr/pre_merge_guards.rs): the three guards above, in
+# this order, in one process — `loom-daemon merge-pr pre-merge-guards`. Their
+# order is the sequence in Rust rather than whichever call appeared first in
+# this file, and the per-guard `$(...)` captures that bash's `set -e` never
+# saw into (#8191 slice 1's review) are gone with them.
+#
+# Records come back one per line and are replayed through this script's own
+# warning(): `WARNING<TAB>text` is one call; `WARNING-LINES<TAB>n` announces
+# n verbatim lines that are ONE call, because the merge-ordering guard's
+# command block was always printed inside a single color frame. The run ends
+# in `LOOM-PRE-MERGE-GUARDS DONE`, or in `LOOM-PRE-MERGE-GUARDS BLOCK` and
+# the refusal, which error prints (exit 1). A forge- or checker-controlled
+# line can imitate neither: a terminator counts only before any record has
+# announced the lines that follow it.
+#
+# Fallback: a daemon whose `merge-pr --help` does not list the verb, or a run
+# that ends without a terminator, takes the three retained functions above in
+# the same order. All three are read-only or idempotent (the pin names the
+# same SHA), so re-running them settles what an interrupted run left open —
+# unlike a merge request, that is safe to repeat. Every guard here already
+# failed open on a fault of its own, so the verb raises no version floor.
+_run_pre_merge_guards() {
+  local bin="${LOOM_DAEMON_SELF_BIN:-${LOOM_DAEMON_BIN:-loom-daemon}}" tab=$'\t'
+  local base=(merge-pr pre-merge-guards --repo "$REPO_NWO" --pr "$PR_NUMBER" --branch "$PR_BRANCH" --head-sha "$PR_HEAD_SHA" --repo-root "$REPO_ROOT" --default-branch "${DEFAULT_BRANCH_NAME:-}" --forge-type "${FORGE_TYPE:-github}")
+  [[ "$DRY_RUN" != "true" ]] || base+=(--dry-run)
+  [[ "$ALLOW_STACKED_CHILDREN" != "true" ]] || base+=(--allow-stacked-children)
+  local help out="" rc=0 line level text n i entry verdict="" payload="" payload_started=false
+  if ! help="$("$bin" merge-pr --help 2>/dev/null)" || ! grep -Eq '^[[:blank:]]+pre-merge-guards([[:blank:]]|$)' <<<"$help"; then
+    return 1
+  fi
+  out="$("$bin" "${base[@]}")" || rc=$?
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ -n "$verdict" ]]; then
+      if [[ "$payload_started" == "true" ]]; then payload+=$'\n'"$line"; else payload="$line"; payload_started=true; fi
+      continue
+    fi
+    case "$line" in
+      "LOOM-PRE-MERGE-GUARDS DONE") verdict="DONE" ;;
+      "LOOM-PRE-MERGE-GUARDS BLOCK") verdict="BLOCK" ;;
+      PIN-WRITTEN) STACKED_CHILDREN_PIN_WRITTEN=true ;;
+      "WARNING-LINES${tab}"*|"WARNING${tab}"*)
+        IFS="$tab" read -r level text <<<"$line"
+        if [[ "$level" == "WARNING-LINES" ]]; then
+          [[ "$text" =~ ^[0-9]+$ ]] || break
+          n="$text"; text=""
+          for (( i = 0; i < n; i++ )); do
+            IFS= read -r entry || break
+            [[ "$i" == 0 ]] || text+=$'\n'
+            text+="$entry"
+          done
+        fi
+        warning "$text" ;;
+      *) break ;;
+    esac
+  done <<<"$out"
+  case "$rc:$verdict" in
+    0:DONE) [[ "$payload_started" == "false" ]] || return 2 ;;
+    1:BLOCK) [[ "$payload_started" == "true" ]] || return 2 ;;
+    *) return 2 ;;
+  esac
+  [[ "$verdict" != "BLOCK" ]] || error "$payload"
+  return 0
+}
+# 1 = the daemon predates the verb (the same guards run in shell, as before);
+# 2 = it started and gave no result (said out loud, then the same).
+_PRE_MERGE_GUARDS_RC=0
+_run_pre_merge_guards || _PRE_MERGE_GUARDS_RC=$?
+if [[ "$_PRE_MERGE_GUARDS_RC" -ne 0 ]]; then
+  [[ "$_PRE_MERGE_GUARDS_RC" -ne 2 ]] || warning "The pre-merge guard sequence (#8191) gave no result — '${LOOM_DAEMON_SELF_BIN:-${LOOM_DAEMON_BIN:-loom-daemon}}' merge-pr pre-merge-guards' ended without its LOOM-PRE-MERGE-GUARDS terminator (exit $_PRE_MERGE_GUARDS_RC). Re-running the merge-ordering, version-policy and workflow-scope guards in shell; each is read-only or idempotent, so nothing is done twice."
+  _check_no_open_stacked_children
+  _check_defaults_version_bump_collision
+  _check_workflow_scope
+fi
+unset _PRE_MERGE_GUARDS_RC
 
 # _trusted_pr_comments <nwo> <pr> -- emit the bodies of `<nwo>`'s PR <pr>`
 # comments whose authors Loom trusts as control-signal sources (#9548): a repo
@@ -938,9 +1033,12 @@ _check_tree_checks
 # where branch protection is the only other guard and a bypass-capable (admin) token walks through it.
 # Logic: `loom-daemon merge-pr required-checks` (merge_pr/checks_failure/required.rs); GitHub-only like
 # the forge read. Red -> exit 1 unless every red context is named by --allow-red-required (the daemon
-# posts the audit comment); missing/pending -> HOLD exit 5; unreadable forge -> exit 1. FAIL-OPEN on a
-# daemon predating the verb (warns; branch protection stays the guard), so no requires-daemon floor raise.
-_check_required_checks() { [[ "$FORGE_TYPE" == "github" ]] || return 0; local msg rc=0 a f=() base_ref; base_ref="$(echo "$PR_JSON" | jq -r '.base.ref // empty')"; for a in ${ALLOW_RED_REQUIRED[@]+"${ALLOW_RED_REQUIRED[@]}"}; do f+=(--allow-red-required "$a"); done; [[ "$DRY_RUN" != "true" ]] || f+=(--dry-run); msg="$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr required-checks --pr "$PR_NUMBER" --repo "$REPO_NWO" --head-sha "${MERGE_PRECONDITION_SHA:-$PR_HEAD_SHA}" --base-ref "${base_ref:-${DEFAULT_BRANCH_NAME:-main}}" ${f[@]+"${f[@]}"})" || rc=$?; case "$rc:$msg" in "0:LOOM-REQUIRED-CHECKS-CLEAN") return 0 ;; "0:LOOM-REQUIRED-CHECKS-BYPASSED "*) warning "${msg#LOOM-REQUIRED-CHECKS-BYPASSED }"; return 0 ;; "3:LOOM-REQUIRED-CHECKS-HOLD "*) msg="Merge held: PR #$PR_NUMBER — ${msg#LOOM-REQUIRED-CHECKS-HOLD }"; [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would HOLD merge of PR #$PR_NUMBER (exit 5): $msg"; return 0; }; warning "$msg" >&2; warning "Exiting 5: not merged this pass (#10688). Re-attempt on a later pass." >&2; [[ "${RELEASE_HOLD:-}" != "true" ]] || warning "--release-hold: the Champion hold on PR #$PR_NUMBER was NOT released (loom:blocked left in place, no audit comment). The hold stands, so nothing merges on its own: clear it with a 'clear the hold — <why>' comment or apply loom:auto-merge-ok, then re-run --release-hold once the required context reports." >&2; exit 5 ;; "1:Merge blocked:"*) ;; "2:LOOM-REQUIRED-CHECKS-UNREADABLE "*) msg="Merge blocked: PR #$PR_NUMBER's required-context conclusion gate (#10688) could not read the forge: ${msg#LOOM-REQUIRED-CHECKS-UNREADABLE }. An unreadable gate is not permission to merge; re-run once the forge API is healthy." ;; *) warning "Required-context conclusion gate (#10688) did not run ('merge-pr required-checks' exited $rc${msg:+: $msg}); proceeding with branch protection as the only check. Roll loom-daemon to a build carrying 'merge-pr required-checks' to restore it."; return 0 ;; esac; [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would BLOCK merge of PR #$PR_NUMBER: $msg"; return 0; }; error "$msg"; }
+# posts the audit comment); missing/pending -> HOLD exit 5 unless every missing/pending context is named
+# by --allow-missing-required (#17273, also audited, never overrides red); unreadable forge -> exit 1.
+# FAIL-OPEN on a daemon predating the verb when --allow-missing-required is unused (warns; branch
+# protection stays the guard, no requires-daemon floor raise), and FAIL-CLOSED when --allow-missing-required
+# IS passed to an older daemon that rejects the flag (never skip the gate + audit comment).
+_check_required_checks() { [[ "$FORGE_TYPE" == "github" ]] || return 0; local msg rc=0 a f=() has_am=0 base_ref; base_ref="$(echo "$PR_JSON" | jq -r '.base.ref // empty')"; for a in ${ALLOW_RED_REQUIRED[@]+"${ALLOW_RED_REQUIRED[@]}"}; do f+=(--allow-red-required "$a"); done; for a in ${ALLOW_MISSING_REQUIRED[@]+"${ALLOW_MISSING_REQUIRED[@]}"}; do f+=(--allow-missing-required "$a"); has_am=1; done; [[ "$DRY_RUN" != "true" ]] || f+=(--dry-run); msg="$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr required-checks --pr "$PR_NUMBER" --repo "$REPO_NWO" --head-sha "${MERGE_PRECONDITION_SHA:-$PR_HEAD_SHA}" --base-ref "${base_ref:-${DEFAULT_BRANCH_NAME:-main}}" ${f[@]+"${f[@]}"})" || rc=$?; case "$rc:$msg" in "0:LOOM-REQUIRED-CHECKS-CLEAN") return 0 ;; "0:LOOM-REQUIRED-CHECKS-BYPASSED "*) warning "${msg#LOOM-REQUIRED-CHECKS-BYPASSED }"; return 0 ;; "3:LOOM-REQUIRED-CHECKS-HOLD "*) msg="Merge held: PR #$PR_NUMBER — ${msg#LOOM-REQUIRED-CHECKS-HOLD }"; [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would HOLD merge of PR #$PR_NUMBER (exit 5): $msg"; return 0; }; warning "$msg" >&2; warning "Exiting 5: not merged this pass (#10688). Re-attempt on a later pass." >&2; [[ "${RELEASE_HOLD:-}" != "true" ]] || warning "--release-hold: the Champion hold on PR #$PR_NUMBER was NOT released (loom:blocked left in place, no audit comment). The hold stands, so nothing merges on its own: clear it with a 'clear the hold — <why>' comment or apply loom:auto-merge-ok, then re-run --release-hold once the required context reports." >&2; exit 5 ;; "1:Merge blocked:"*) ;; "2:LOOM-REQUIRED-CHECKS-UNREADABLE "*) msg="Merge blocked: PR #$PR_NUMBER's required-context conclusion gate (#10688) could not read the forge: ${msg#LOOM-REQUIRED-CHECKS-UNREADABLE }. An unreadable gate is not permission to merge; re-run once the forge API is healthy." ;; *) if [[ $has_am -eq 1 ]]; then msg="Merge blocked: PR #$PR_NUMBER passed --allow-missing-required, but '${LOOM_DAEMON_BIN:-loom-daemon} merge-pr required-checks' did not recognize it (exit $rc${msg:+: $msg}). Refusing rather than skipping the gate and audit comment (#17273); roll loom-daemon to a build carrying --allow-missing-required."; else warning "Required-context conclusion gate (#10688) did not run ('merge-pr required-checks' exited $rc${msg:+: $msg}); proceeding with branch protection as the only check. Roll loom-daemon to a build carrying 'merge-pr required-checks' to restore it."; return 0; fi ;; esac; [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would BLOCK merge of PR #$PR_NUMBER: $msg"; return 0; }; error "$msg"; }
 
 # ---------------------------------------------------------------------------
 # Partial-increment closing-keyword conflict detection (#4569, extended by

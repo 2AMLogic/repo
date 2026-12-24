@@ -17,9 +17,9 @@
 # Shared by install.sh and scripts/repo/resync-installed.sh (C7 SHOULD run the
 # same sweep after a refresh) so the check has exactly one implementation.
 
-# warn_gitignored_payload <target-abs> <dir>...
+# warn_gitignored_payload <target-abs> <path>...
 #
-# Every regular file under the given (absolute) directories is checked in ONE
+# The given regular files and files under the given directories are checked in ONE
 # `git check-ignore --stdin -v` invocation (not one call per file). A match is
 # reported via whichever of `warning` (install.sh) or `warn`
 # (resync-installed.sh) the caller has defined — never via a hard failure, and
@@ -51,7 +51,7 @@
 warn_gitignored_payload() {
   local target="$1"
   shift
-  local -a dirs=("$@")
+  local -a roots=("$@")
 
   local emit
   if declare -f warning >/dev/null 2>&1; then
@@ -67,9 +67,9 @@ warn_gitignored_payload() {
   git -C "$target" rev-parse --git-dir >/dev/null 2>&1 || return 0
 
   local -a files=()
-  local d f rel
-  for d in "${dirs[@]}"; do
-    [[ -d "$d" ]] || continue
+  local root f rel
+  for root in "${roots[@]}"; do
+    [[ -e "$root" ]] || continue
     while IFS= read -r f; do
       rel="${f#"$target"/}"
       case "$rel" in
@@ -80,7 +80,7 @@ warn_gitignored_payload() {
         */bin/loom-guard) continue ;;
       esac
       files+=("$rel")
-    done < <(find "$d" -type f 2>/dev/null)
+    done < <(find "$root" -type f 2>/dev/null)
   done
   [[ ${#files[@]} -gt 0 ]] || return 0
 
@@ -106,4 +106,60 @@ warn_gitignored_payload() {
   "$emit" "un-ignoring a path that legitimately belongs machine-local (e.g. one carrying"
   "$emit" "absolute filesystem paths) would commit it instead of fixing anything."
   return 0
+}
+
+# A fresh machine-local Antigravity install can keep both files out of Git
+# without adding a repository-wide ignore rule for teammates.
+agents_local_ignore_contents() {
+  printf '%s\n' '# Repo Skills machine-local Antigravity hooks' '/hooks.json' '/.gitignore'
+}
+
+agents_hooks_skip_symlink() {
+  [[ -L "$1" ]] || return 1
+  warning "Skipping .agents/hooks.json: $1 is a symlink"
+}
+
+# Slurp before selecting the object. A stream of JSON values could otherwise
+# pass a check whose exit status reflects only the last value.
+agents_json_read_object() {
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  jq -cse 'select(length == 1 and (.[0] | type == "object")) | .[0]' "$1" 2>/dev/null
+}
+
+# Publish the staged file with a same-directory rename. Keep the access
+# mode of an existing configuration, including its group permissions.
+agents_json_replace() {
+  local tmp="$1" dest="$2" mode
+  [[ ! -L "$dest" ]] || return 1
+  if [[ -e "$dest" ]]; then
+    [[ -f "$dest" ]] || return 1
+    mode="$(stat -c '%a' "$dest" 2>/dev/null || stat -f '%Lp' "$dest")" || return 1
+    chmod "$mode" "$tmp" || return 1
+  fi
+  mv -f "$tmp" "$dest"
+}
+
+agents_hooks_has_owned_entries() {
+  jq -e 'has("repo-skills-handoff") or has("repo-skills-guard")' >/dev/null
+}
+
+agents_hooks_only_owned() {
+  agents_json_read_object "$1" |
+    jq -e 'length > 0 and (del(.["repo-skills-handoff", "repo-skills-guard"]) == {})' >/dev/null
+}
+
+remove_agents_local_ignore() {
+  local target="$1" hooks="$1/.agents/hooks.json" ignore="$1/.agents/.gitignore"
+  [[ -f "$ignore" && ! -L "$ignore" ]] && cmp -s "$ignore" <(agents_local_ignore_contents) || return 0
+  [[ ! -L "$hooks" ]] || return 0
+  # A consumer may have added private hooks since installation. Keep them private.
+  if [[ -e "$hooks" ]] && ! agents_hooks_only_owned "$hooks"; then
+    return 0
+  fi
+  git -C "$target" ls-files --error-unmatch -- .agents/.gitignore >/dev/null 2>&1 && return 0
+  if [[ "${2:-false}" == true ]]; then
+    echo "  $ignore (remove Repo Skills' local hook ignore rules)"
+  else
+    rm -f -- "$ignore"
+  fi
 }
