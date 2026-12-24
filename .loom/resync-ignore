@@ -170,3 +170,53 @@ commands/loom/builder-worktree.md
 # v0.20.108 retires this generated skill. Pin it with the Builder prompts
 # so their shared probe-protocol link still resolves after resync (#1330).
 agents-skills/loom-probe-protocol/SKILL.md
+# ---------------------------------------------------------------------------
+# scripts/check-promotion-landed.sh
+# scripts/tests/test-check-promotion-landed.sh
+# commands/loom/champion-issue-promo.md
+#   — repo#1572
+#
+# WHY THIS IS PINNED
+#
+# Pass 0c's reconciliation (`check-promotion-landed.sh --apply`) re-added
+# `loom:issue` on #1533 (2026-12-24) after the issue had legitimately been
+# routed to `loom:triage` (`loom:landed-route`). The vendored script accepted
+# a landed promotion only when the newest `labeled loom:issue` timeline event
+# was LATER than the newest APPROVED comment. Step 3b deliberately writes the
+# label first and comments second (#6862), so a healthy promotion's label event
+# predates its comment (by 2 s and 24 s on #1533) and failed that test as soon
+# as `loom:issue` was removed again.
+#
+# The fix widens Step 2's timeline check: the label event also counts when it
+# is no earlier than 600 s before the APPROVED comment (the same approval), or
+# when a `labeled loom:triage` event is later than that comment (routed after
+# approval). A lost write — no label event, or only one from an earlier
+# approval — still reports MISMATCH. The suite carries the new cases and the
+# Pass 0c table's `OK (timeline-confirmed)` row states the new rule.
+#
+# COST OF THIS PIN, STATED PLAINLY
+#
+# These pinned files are now repo-owned: `resync-installed.sh` and the
+# installer's clean sweep will never refresh them from upstream again, so
+# upstream changes to the promotion backstop, its suite and the Champion
+# promotion command stop arriving here automatically.
+#
+# HOW TO RETIRE IT
+#
+# Upstreaming is not reachable from this repo's automation (installation-token
+# credential — see the guard-destructive-generic.sh stanza above), so the pin
+# is the only disposition a Builder can complete. A human retires it with one
+# upstream PR against `2AMLogic/loom` (the `rjwalters/loom` the stanzas above
+# name now redirects there) carrying:
+#  1. `defaults/scripts/check-promotion-landed.sh` — search this repo's copy
+#     for `repo#1572`.
+#  2. `defaults/scripts/tests/test-check-promotion-landed.sh` — the (x*)
+#     cases in the `#1572` section.
+#  3. `defaults/.claude/commands/loom/champion-issue-promo.md` — the
+#     `OK (timeline-confirmed)` row of the Pass 0c table.
+# Once those merge and a `chore: resync installed Loom surfaces` commit lands
+# copies carrying the fix, DELETE this stanza and let the files resync
+# normally again.
+scripts/check-promotion-landed.sh
+scripts/tests/test-check-promotion-landed.sh
+commands/loom/champion-issue-promo.md

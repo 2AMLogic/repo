@@ -1,0 +1,1 @@
+/etc/sudoers.d/first.last-nopasswd: parsed OK
