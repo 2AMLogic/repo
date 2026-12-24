@@ -13,6 +13,11 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-24
 
+- **PR #1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff
+- **PR #1573**: test(guard): pin function-body rm denial for an unset path root
+- **Issue #1288** (closed): resync-installed.sh: name .agents/hooks.json in the EXPLICITLY OUT OF SCOPE list
+- **Issue #1143** (closed): feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and runtime-aware handoff
+- **Issue #1533** (closed): Reconcile the reported recursive-delete and SQL decisions with canonical guard policy
 - **PR #1538**: fix(guard): deny SQL DDL that echo or printf pipes to a client
 - **PR #1508**: fix: name /repo:sudo's drop-in so sudo reads it and verify the grant
 - **PR #1510**: fix(guard): resolve the rm command word behind compound keywords
