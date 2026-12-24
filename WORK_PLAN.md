@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T08:06:25Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T10:38:18Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -32,6 +32,7 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
+- **#1134**: guard: the catastrophic anchor misses the subshell and process-substitution openers, so `(gh repo delete …)` and `<(gh repo delete …)` are allowed
 - **#1458**: Preserve local files beside a stale Codex skill during resync
 - **#1460**: Detect and repair missing execute permissions during copy-mode resync
 - **#1464**: Refresh the tracked Loom surfaces to the current Loom release
@@ -53,7 +54,6 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#952**: Apply Repo Skills guard policies to commands behind leading sudo options
-- **#1143**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and runtime-aware handoff
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions
 - **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209)
 - **#1303**: guard: the command-position anchors need exactly one blank between words, so `gh  repo delete o/r` (two blanks, or a tab, between the words) is allowed
@@ -70,17 +70,14 @@ Issues currently being built (`loom:building`).
 - **#1517**: rm-scope guard misses an rm operand behind >& or &>, an rm with a redirection before its flags, and an rm behind a quoted env assignment
 - **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink
 - **#1532**: Apply checkout-write policy consistently to the three reported fixture families
-- **#1533**: Reconcile the reported recursive-delete and SQL decisions with canonical guard policy
 - **#1554**: feat(install): add --global symlink/linked install for Antigravity (~/.gemini/config) and Claude
-- **#1572**: check-promotion-landed.sh re-adds loom:issue when the label was written just before the APPROVED comment
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
-- **#1573**: test(guard): pin function-body rm denial for an unset path root
+- **#1578**: fix(guard): deny rm behind redirections, distant flags, quoted env
 
 ## Approved (Awaiting Merge)
 
@@ -157,10 +154,9 @@ Issues carrying `loom:curated`.
 - **#1517**: rm-scope guard misses an rm operand behind >& or &>, an rm with a redirection before its flags, and an rm behind a quoted env assignment *(curated)*
 - **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink *(curated)*
 - **#1532**: Apply checkout-write policy consistently to the three reported fixture families *(curated)*
-- **#1533**: Reconcile the reported recursive-delete and SQL decisions with canonical guard policy *(curated)*
 - **#1548**: Refuse a login /repo:sudo cannot write as exactly one account in the sudoers user field *(curated)*
 - **#1554**: feat(install): add --global symlink/linked install for Antigravity (~/.gemini/config) and Claude *(curated)*
-- **#1572**: check-promotion-landed.sh re-adds loom:issue when the label was written just before the APPROVED comment *(curated)*
+- **#1577**: rm-scope guard misses a quoted rm flag, an env -S payload, a line continuation and a backslash inside the rm word *(curated)* *(held)*
 
 ## Proposed (Architect / Hermit)
 
@@ -176,13 +172,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 13 |
 | Very important | 0 |
-| Important | 3 |
+| Important | 4 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 21 |
-| Held, no other bucket | 29 |
-| PRs awaiting review | 3 |
+| In Progress (`loom:building`) | 18 |
+| Held, no other bucket | 27 |
+| PRs awaiting review | 2 |
 | Approved PRs awaiting merge | 13 |
-| Curated | 57 |
+| Curated | 56 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
