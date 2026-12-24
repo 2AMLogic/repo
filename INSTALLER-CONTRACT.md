@@ -402,6 +402,11 @@ accepts `--root <dir>` (default `/opt/2amlogic`) and `--channel <name>`
   version over an existing tree **MUST** either verify it is byte-identical and
   report so, or refuse. It **MUST NOT** rewrite files in place: a session may
   be executing them.
+- Before publishing a new tree, the installer **MUST** clear owner, group and
+  other write bits on every file and directory, preserving execute bits. This
+  prevents accidental edits. Earlier trees retain their installed modes.
+  The installing user needs write access to `versions/` to install and prune
+  releases and to its parent to move channels.
 - The tree **MUST** carry `VERSION` and `layout_version` at its top level, and
   **MUST NOT** contain anything rendered for one consumer (L4).
 - `--host` writes outside any consumer, so by C3 it is its own explicit flag
@@ -479,9 +484,11 @@ Nothing under a version tree may depend on which consumer reads it.
   the link root. Their own location is the right way to find *sibling payload
   files*, and the wrong way to find the repo.
 - The payload **MUST NOT** write beneath itself at runtime. Logs, caches and
-  state go to a consumer-owned path or a per-user state directory. The link
-  root is read-only to agent sessions, which is a feature: a guard that no
-  session and no pull request can edit.
+  state go to a consumer-owned path or a per-user state directory. A session
+  running as the installing owner can restore write permission, replace a
+  version tree or repoint a channel. Preventing a session from changing the
+  shared guard requires a payload owner that sessions do not run as and
+  permissions that also keep sessions from writing the parent directories.
 
 > Spot-check: install the same version into two scratch consumers with
 > different remotes; one version tree serves both, and after a session in each

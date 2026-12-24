@@ -211,6 +211,16 @@ run_cut() {
     OUT="$(cd "$REPO" && ./scripts/cut-release.sh "$@" 2>&1)" || RC=$?
 }
 
+assert_run() {
+    local assertion="$1" label="$2" failed_before="$FAIL"
+    shift 2
+    "$assertion" "$label" "$@"
+    if [[ "$FAIL" -gt "$failed_before" ]]; then
+        printf 'rc=%s\n' "$RC" | sed 's/^/        /'
+        printf '%s\n' "$OUT" | sed 's/^/          | /'
+    fi
+}
+
 # normalized_changelog: CHANGELOG.md with the date of the heading just cut
 # replaced by DATE, so a case can compare the whole file.
 normalized_changelog() {
@@ -425,8 +435,9 @@ fragment "41-s.md" '- after (#41)'
 commit_edits "docs: changelog entry"
 land s
 run_cut
-assert_eq "the next surface merge releases after the carried bump" "1.0.2" "$(version)"
-assert_contains "the next release folds only the entry pending for it" "$(cat "$REPO/CHANGELOG.md")" "- after (#41)"
+assert_run assert_eq "the next surface merge after the carried bump exits 0" "0" "$RC"
+assert_run assert_eq "the next surface merge releases after the carried bump" "1.0.2" "$(version)"
+assert_run assert_contains "the next release folds only the entry pending for it" "$(cat "$REPO/CHANGELOG.md")" "- after (#41)"
 
 # ---------------------------------------------------------------------------
 echo ""
