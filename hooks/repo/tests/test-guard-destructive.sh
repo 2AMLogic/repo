@@ -2182,6 +2182,208 @@ _rm1507_command "xargs preview with replacement in arguments" 'xargs -I NAME env
 _rm1507_command "xargs lookup with replacement in arguments" 'xargs -I NAME command -v NAME sample' command
 rm -rf "$RM1507_DIR"
 
+# =========================================================================
+echo -e "${YELLOW}--- rm-scope: an operand behind a redirection ampersand, a flag away from rm, and a quoted env assignment (#1517) ---${NC}"
+# =========================================================================
+#
+# Three shapes let an out-of-repo rm past this scan while its plain form is
+# denied. ml_segment() ends a segment at the `&` of `2>&1`, `>&`, `&>` and
+# `&>>`, so an operand behind the redirection belonged to a fragment whose
+# command word is not rm. The text gate in front of the scan wanted a short
+# flag holding r or f directly after the bare word `rm`, so a redirection
+# between the two, a flag after its operand, a long option, an upper-case flag
+# and a quoted or escaped `rm` never reached the extractor. And a NAME=value
+# word that env reads after quote removal (`env 'A=b c' rm`) is no assignment
+# to the shell, so the resolver took it for the command word. With the gate
+# wider, the extractor's own flag test decides what a recursive or force flag
+# is: it used to take any option holding an r or an f, so `rm --verbose x`
+# would have been read as one. The scan reads the raw command, so the same
+# text as quoted data is the control. Every deny below carries the plain
+# form's verdict and tag. The cwd is a plain scratch repo, so no verdict
+# depends on the checkout hosting this suite.
+
+# ---- Controls: the plain forms already deny, and must keep doing so. ----
+assert_deny_tag "rm-scope #1517: plain rm -rf /opt/x denied (control)" \
+    'rm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: plain rm with an in-repo and an outside-repo operand denied (control)" \
+    'rm -rf build/x /opt/y' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: env with an unquoted assignment before rm denied (control)" \
+    'env A=b rm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+
+# ---- An operand behind a redirection ampersand. ----
+assert_deny_tag "rm-scope #1517: operand behind 2>&1 denied outside-repo" \
+    'rm -rf build/x 2>&1 /opt/y' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: operand behind &> denied outside-repo" \
+    'rm -rf build/x &> /dev/null /opt/y' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: operand behind >& denied outside-repo" \
+    'rm -rf build/x >& /dev/null /opt/y' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: operand behind >&2 denied outside-repo" \
+    'rm -rf build/x >&2 /opt/y' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: operand behind &>> denied outside-repo" \
+    'rm -rf build/x &>> /dev/null /opt/y' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: second operand behind 2>&1 denied outside-repo" \
+    'rm -rf build/x 2>&1 build/y /opt/y' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+
+# ---- A flag that does not sit directly after the bare word rm. ----
+assert_deny_tag "rm-scope #1517: stderr redirection before the flags denied outside-repo" \
+    'rm 2> /dev/null -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: attached stderr redirection before the flags denied outside-repo" \
+    'rm 2>/dev/null -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: output redirection before the flags denied outside-repo" \
+    'rm > /dev/null -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: input redirection before the flags denied outside-repo" \
+    'rm < /dev/null -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: two redirections before the flags denied outside-repo" \
+    'rm >/dev/null 2>&1 -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: sudo and a redirection before the flags denied outside-repo" \
+    'sudo rm 2> /dev/null -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: flag after the operand denied outside-repo" \
+    'rm /opt/x -rf' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: other flag before the recursive one denied outside-repo" \
+    'rm -v -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: upper-case recursive flag denied outside-repo" \
+    'rm -R /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: long recursive option denied outside-repo" \
+    'rm --recursive /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: long force option denied outside-repo" \
+    'rm --force /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: abbreviated long options denied outside-repo" \
+    'rm --rec --fo /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: other option before the long force option denied outside-repo" \
+    'rm --verbose --force /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: double-quoted rm command word denied outside-repo" \
+    '"rm" -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: single-quoted rm command word denied outside-repo" \
+    "'rm' -rf /opt/x" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: backslash-escaped rm command word denied outside-repo" \
+    '\rm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: backslash-escaped rm behind an unmodelled sudo option denied outside-repo" \
+    'sudo -h \rm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+
+# ---- A NAME=value word that env reads after quote removal. ----
+assert_deny_tag "rm-scope #1517: single-quoted env assignment denied outside-repo" \
+    "env 'A=1' rm -rf /opt/x" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: double-quoted env assignment denied outside-repo" \
+    'env "A=1" rm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: quoted env assignment holding a blank denied outside-repo" \
+    "env 'A=b c' rm -rf /opt/x" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: double-quoted env assignment holding a blank denied outside-repo" \
+    'env "A=b c" rm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: env -i with a quoted assignment denied outside-repo" \
+    "env -i 'A=b c' rm -rf /opt/x" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: sudo env with a quoted assignment denied outside-repo" \
+    "sudo env 'A=b c' rm -rf /opt/x" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1517: quoted and plain env assignments before rm denied outside-repo" \
+    "env 'A=b c' B=d rm -rf /opt/x" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+
+# ---- The same shapes with an in-repo target stay allowed: a redirection
+# ---- target is not an operand. ----
+assert_allow "rm-scope #1517: in-repo operands around 2>&1 allowed" \
+    'rm -rf build/x 2>&1 build/y' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: stderr redirection before in-repo flags allowed" \
+    'rm 2> /dev/null -rf build/x' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: quoted env assignment before an in-repo rm allowed" \
+    "env 'A=b c' rm -rf build/x" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: redirection target after an in-repo operand is not an operand" \
+    'rm -rf build/x &> /dev/null build/y' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: redirection target behind >& is not an operand" \
+    'rm -rf build/x >& /dev/null' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: redirection target of a second rm is not an operand" \
+    'rm -f build/a; rm 2> /dev/null -rf build/x' "$GUARD_PLAIN_REPO"
+
+# ---- What stays out of the rule. ----
+assert_allow "rm-scope #1517: a background ampersand still ends the command" \
+    'rm -rf build/x &' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: a quoted assignment without env is not rm" \
+    "'A=b c' rm -rf /opt/x" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: a double-quoted assignment without env is not rm" \
+    '"A=1" rm -rf /opt/x' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: rm without a recursive or force flag is outside the rule" \
+    'rm /opt/x' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: another long option of rm holding an r is not a recursive or force flag" \
+    'rm --verbose /opt/x' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: interactive option holding an f and an r is not a recursive or force flag" \
+    'rm --interactive=never /opt/x' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: one-file-system option is not a recursive or force flag" \
+    'rm --one-file-system /opt/x' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: a flag-shaped word behind the option terminator is an operand" \
+    'rm /opt/x -- -rf' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: single-quoted rm shape as echo data allowed" \
+    "echo 'rm 2> /dev/null -rf /opt/x'" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: double-quoted rm shape as echo data allowed" \
+    'echo "rm -R /opt/x"' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: quoted rm command word with an in-repo target allowed" \
+    '"rm" -rf build/x' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1517: backslash-escaped rm command word with an in-repo target allowed" \
+    '\rm -rf build/x' "$GUARD_PLAIN_REPO"
+
+# ---- What the extractor itself emits, so a redirection operator and its
+# ---- destination can be told apart from a scan that never ran. Same lift of
+# ---- the production awk sources as the #1507 block above.
+RM1517_DIR="$(scratch_dir)"
+RM1517_LIB="$RM1517_DIR/extract-rm-targets.sh"
+for _v1517 in _ESCAPE_AWK _HASLIVESUBST_AWK _ML_QSPLIT_AWK _CDWORD_AWK _CMDWORD_AWK; do
+    sed -n "/^${_v1517}='/,/^'\$/p" "$GUARD"
+done > "$RM1517_LIB"
+sed -n '/^extract_rm_targets() {$/,/^}$/p' "$GUARD" >> "$RM1517_LIB"
+
+# _rm1517_parser DESCRIPTION COMMAND EXPECTED -- EXPECTED is the target list,
+# one target per line.
+_NL1517=$'\n'
+_rm1517_parser() {
+    local got
+    got="$( (
+        # shellcheck disable=SC1090
+        source "$RM1517_LIB"
+        extract_rm_targets "$2" ) 2>&1 | tr '\000' '\n' )" || got="<extract_rm_targets failed>"
+    if [[ "$got" == "$3" ]]; then
+        gi_assert "#1517 parser: $1" 0
+    else
+        gi_assert "#1517 parser: $1" 1 "expected [${3//$_NL1517/ | }], got [${got//$_NL1517/ | }], for: ${2//$_NL1517/<newline>}"
+    fi
+}
+_rm1517_parser "operand behind 2>&1 is kept" \
+    'rm -rf build/x 2>&1 /opt/y' $'build/x\n/opt/y'
+_rm1517_parser "operand behind &> is kept" \
+    'rm -rf build/x &> /dev/null /opt/y' $'build/x\n/opt/y'
+_rm1517_parser "operand behind >& is kept" \
+    'rm -rf build/x >& /dev/null /opt/y' $'build/x\n/opt/y'
+_rm1517_parser "operand behind >&2 is kept" \
+    'rm -rf build/x >&2 /opt/y' $'build/x\n/opt/y'
+_rm1517_parser "operand behind &>> is kept" \
+    'rm -rf build/x &>> /dev/null /opt/y' $'build/x\n/opt/y'
+_rm1517_parser "an operand glued to &> ends before the operator" \
+    'rm -rf build/x&>/dev/null /opt/y' $'build/x\n/opt/y'
+_rm1517_parser "a background ampersand still ends the command" \
+    'rm -rf build/x & echo /opt/y' 'build/x'
+_rm1517_parser "a redirection before the flags leaves neither operator nor destination" \
+    'rm >/dev/null 2>&1 -rf build/x' 'build/x'
+_rm1517_parser "a flag after the operand is still a flag" \
+    'rm /opt/x -rf' '/opt/x'
+_rm1517_parser "long options are flags" \
+    'rm --recursive --force /opt/x' '/opt/x'
+_rm1517_parser "abbreviated long options are flags" \
+    'rm --rec --fo /opt/x' '/opt/x'
+_rm1517_parser "another option holding an r or an f is not a flag" \
+    'rm --verbose --interactive=never --one-file-system /opt/x' ""
+_rm1517_parser "the recursive flag behind another option is still seen" \
+    'rm --verbose --force /opt/x' '/opt/x'
+_rm1517_parser "the option terminator ends the flags" \
+    'rm /opt/x -- -rf' ""
+_rm1517_parser "the operand after the option terminator is kept" \
+    'rm -rf -- /opt/x' '/opt/x'
+_rm1517_parser "a double-quoted rm command word is rm" \
+    '"rm" -rf build/x' 'build/x'
+_rm1517_parser "a backslash-escaped rm command word is rm" \
+    '\rm -rf build/x' 'build/x'
+_rm1517_parser "a backslash before a quoted rm names a different command" \
+    "'\\rm' -rf build/x" ""
+_rm1517_parser "a quoted assignment after env is stepped over" \
+    "env 'A=b c' rm -rf build/x" 'build/x'
+_rm1517_parser "a quoted assignment without env is the command word" \
+    '"A=1" rm -rf /opt/x' ""
+rm -rf "$RM1517_DIR"
+
 echo ""
 
 # =========================================================================
