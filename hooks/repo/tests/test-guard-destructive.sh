@@ -6821,6 +6821,13 @@ assert_deny_tag "#981 row kept: no apostrophe on the live line of an unquoted da
 assert_deny_tag "#981 row kept: quoted delimiter, the write after the terminator denies" \
     "cat <<'EOF'${_NL1209}It's${_NL1209}EOF${_NL1209}cp /tmp/src.txt $WTC_MAIN/e1297.sh" \
     "$WTC_WT" "worktree-write-confinement"
+# A multi-line quoted word on a LATER line of a substitution, followed by a
+# redirect: the walk joins both line breaks, and the write must still be seen.
+_wtc1297_row "#1297: a redirect after a multi-line quoted word on a later line of a substitution denies" \
+    "x=\$(true${_NL1209}echo 'a${_NL1209}b' > $WTC_MAIN/z1297.sh)" "$WTC_MAIN/z1297.sh"
+_wtc1297_row "#1297: a redirect after a two-line python3 -c script on a later line of a substitution denies" \
+    "x=\$(true${_NL1209}python3 -c 'a=1${_NL1209}b=2' > $WTC_MAIN/z1297.sh)" "$WTC_MAIN/z1297.sh"
+
 # Legitimate shapes: the operand list is preserved and worktree writes allow.
 assert_allow "#1297: a later multiline assignment leaves an earlier function write allowed" \
     'report() { tee "$*"; }; report draft notes; IFS=:; msg="a'"${_NL1209}"'b"' "$WTC_WT"
