@@ -6801,6 +6801,12 @@ assert_deny "creators (#693): ln -s TARGET... DIR(main) denies" \
     "ln -s /tmp/a /tmp/b $WTC_MAIN" "$WTC_WT"
 assert_deny "creators (#693): hard link into main denies" \
     "ln /tmp/a $WTC_MAIN/hard" "$WTC_WT"
+# A tab after `ln` is the same command to the shell, so the prefilter that
+# gates the whole write scan must not need a literal space there (#1545). The
+# tag is the assertion that matters: it is recorded only when the link path was
+# resolved and found inside the main checkout.
+assert_deny_tag "creators (#1545): tab-separated ln -s with link path in main denies" \
+    $'ln\t-s\t/tmp/x\t'"$WTC_MAIN/link" "$WTC_WT" "worktree-write-confinement"
 assert_deny "creators (#693): install -m 644 SRC main/dest denies" \
     "install -m 644 /tmp/src $WTC_MAIN/f" "$WTC_WT"
 assert_deny "creators (#693): install -d main/dir denies" \
@@ -6830,6 +6836,8 @@ assert_allow "creators (#693): ln -s referent in main, link absolute in worktree
     "ln -s $WTC_MAIN/file $WTC_WT/link" "$WTC_WT"
 assert_allow "creators (#693): ln -s x -t worktree dir allows" \
     "ln -s $WTC_MAIN/file -t $WTC_WT" "$WTC_WT"
+assert_allow "creators (#1545): tab-separated ln -s with link path in worktree allows" \
+    $'ln\t-s\t/tmp/x\t'"$WTC_WT/link" "$WTC_WT"
 assert_allow "creators (#693): install main source into worktree dest allows" \
     "install $WTC_MAIN/src ./dest" "$WTC_WT"
 assert_allow "creators (#693): install -m 644 -o -g values are not paths" \
