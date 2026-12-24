@@ -1914,6 +1914,10 @@ assert_deny_tag "rm-scope #1507: function body sudo rm -f \"\$X\" denied" \
     $'f() { if ! sudo rm -f "$X"; then echo a; fi; }\nf' "$REPO_ROOT" rm-scope-unresolved-var
 assert_deny_tag "rm-scope #1507: function keyword, body on the next lines, denied" \
     $'function cleanup {\n    rm -rf "$X"\n}' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1529: function body, unset variable as the path root, denied" \
+    'f() { rm -rf "$UNSET_DIR/build"; }; f' "$REPO_ROOT" rm-scope-unresolved-var
+assert_allow "rm-scope #1529: function body, literal in-repo target, allowed" \
+    'f() { rm -rf "build/x"; }; f'
 
 # ---- The keywords and launchers on their own. ----
 assert_deny_tag "rm-scope #1507: negation ! rm -f \"\$X\" denied" \
