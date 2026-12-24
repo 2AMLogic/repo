@@ -171,11 +171,43 @@ if [[ -x "$BRIDGE" ]]; then
         "Next: verify bridge"
     rm -f "$WT_REPO/.claude/handoff.md"
 
-    # Malformed stdin -> fail-open {} and exit 0
+    # Malformed stdin -> {} and exit 0
     OUT_BAD="$(printf 'not-json' | bash "$BRIDGE" 2>/dev/null)"
     RC_BAD=$?
     assert_eq "malformed stdin exits 0" "0" "$RC_BAD"
     assert_eq "malformed stdin emits {}" "{}" "$(printf '%s' "$OUT_BAD" | jq -c .)"
+
+    # A guard that cannot give a verdict denies (#1143 operator ruling).
+    FAULT_DIR="$SCRATCH/fault-bridge"
+    mkdir -p "$FAULT_DIR"
+    cp "$BRIDGE" "$FAULT_DIR/guard-agy-bridge.sh"
+    FAULT_PAYLOAD="$(jq -nc --arg w "$WT_REPO" '{cwd:$w, hookEventName:"PreToolUse",
+        toolCall:{name:"run_command", args:{CommandLine:"ls -la"}}}')"
+    assert_fault_denies() {  # <label>
+        local out rc
+        out="$(printf '%s' "$FAULT_PAYLOAD" | bash "$FAULT_DIR/guard-agy-bridge.sh" 2>/dev/null)"
+        rc=$?
+        assert_eq "$1 exits 0" "0" "$rc"
+        assert_eq "$1 denies" "deny" "$(jq -r '.decision // empty' <<<"$out")"
+        assert_matches "$1 gives a reason" "$(jq -r '.reason // empty' <<<"$out")" '.+'
+    }
+    assert_fault_denies "missing guard"
+    printf '#!/bin/sh\nexit 0\n' >"$FAULT_DIR/guard-destructive.sh"
+    assert_fault_denies "non-executable guard"
+    chmod +x "$FAULT_DIR/guard-destructive.sh"
+    printf '#!/bin/sh\nexit 1\n' >"$FAULT_DIR/guard-destructive.sh"
+    assert_fault_denies "guard exiting non-zero"
+    printf '#!/bin/sh\necho not-json\n' >"$FAULT_DIR/guard-destructive.sh"
+    assert_fault_denies "guard printing a non-decision"
+
+    # Without jq the bridge cannot consult the guard at all.
+    NOJQ_BIN="$SCRATCH/nojq-bin"
+    mkdir -p "$NOJQ_BIN"
+    for _tool in bash cat dirname; do ln -s "$(command -v "$_tool")" "$NOJQ_BIN/$_tool"; done
+    NOJQ_OUT="$(printf '%s' "$FAULT_PAYLOAD" | PATH="$NOJQ_BIN" "$NOJQ_BIN/bash" "$BRIDGE" 2>/dev/null)"
+    assert_eq "run_command without jq denies" "deny" "$(jq -r '.decision // empty' <<<"$NOJQ_OUT")"
+    assert_eq "SessionStart without jq emits {}" "{}" \
+        "$(printf '%s' '{"hookEventName":"SessionStart"}' | PATH="$NOJQ_BIN" "$NOJQ_BIN/bash" "$BRIDGE" 2>/dev/null)"
 
     # Snake_case wire payloads (hook_event_name / tool_call) -> handled identically
     OUT_SNAKE_DENY="$(jq -nc --arg w "$WT_REPO" '{
