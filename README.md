@@ -343,8 +343,9 @@ commands/repo/tests/test-*.sh  Command-contract suites — branches loss check,
                              followups pre-filing scrub step, /repo:all orphan-stage
                              ownership, CHANGELOG merged-work and version-citation
                              checks, label-description lint,
-                             version.sh, the installed-surface VERSION-bump gate, and
-                             per-command contracts (deps, followups, handoff, tidy,
+                             version.sh, the installed-surface VERSION gate, the
+                             release cut on main, and per-command contracts (deps,
+                             followups, handoff, tidy,
                              update-tools, release notes, gitignore, fixtures). The
                              full delegated list is in hooks/repo/tests/run.sh's header
 commands/repo/tests/test_*.py  Python suites for repo-optimize-ci.py, repo-org-policy.py and the
@@ -372,9 +373,14 @@ lib/resync-ignore.sh         C10 repo-owned pins: the one reader of .claude/skil
 lib/retired-files.sh         Install and resync verify ownership before removing retired files,
                              honor repo-owned pins and limit Codex cleanup to managed installs
 scripts/version.sh           Single source of truth for VERSION (`print|check|bump <level>|set <x.y.z>`, both accepting
-                             `--tag`/`--no-commit`; bump/set stage without committing mid merge/rebase/cherry-pick),
-                             used by /repo:release and CI
-scripts/check-installed-surface-version-bump.sh  CI gate: installed-surface changes need a VERSION bump or the no-surface-change marker
+                             `--tag`/`--no-commit`; bump/set stage without committing mid merge/rebase/cherry-pick;
+                             bump folds the pending changelog.d/ entries), used by /repo:release and the release cut
+scripts/check-installed-surface-version-bump.sh  Installed-surface VERSION gate: on main, is a change waiting for a release;
+                             on a PR (--forbid-bump), does it change a version value
+scripts/cut-release.sh       The release cut on main (tag-version.yml): judges each merge since the last release
+                             and bumps, folds the pending entries a PR left in changelog.d/<name>.md and verifies
+                             one release for what is due (the directory exists only while entries are pending);
+                             --publish tags and publishes what main has released, oldest first
 ```
 
 ## Adding a skill

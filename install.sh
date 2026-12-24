@@ -488,6 +488,15 @@ host_list() {
   return 0
 }
 
+# Removing entries needs write access to their parent directories. Leave files
+# alone and use find's default physical traversal to avoid following symlinks.
+host_remove_tree() {
+  if [[ -d "$1" ]]; then
+    find "$1" -type d ! -perm -0200 -exec chmod u+w {} + || return 1
+  fi
+  rm -rf -- "$1"
+}
+
 # host_prune — remove version trees no channel points at (L2). A tree a channel
 # points at is never removed; anything under versions/ that is not a tree this
 # installer wrote (no VERSION) is reported and left alone. --dry-run lists.
@@ -515,7 +524,7 @@ host_prune() {
       echo "Would remove version tree $v ($entry)"
       removed=$((removed + 1))
     else
-      rm -rf -- "$entry" || { warning "could not remove $entry"; continue; }
+      host_remove_tree "$entry" || { warning "could not remove $entry"; continue; }
       success "Removed version tree $v"
       removed=$((removed + 1))
     fi
@@ -562,10 +571,14 @@ host_install() {
   else
     mkdir -p "$LINK_ROOT/$LINKED_TOOL/versions"
     stage="$LINK_ROOT/$LINKED_TOOL/versions/.staging-$VERSION.$$"
-    rm -rf -- "$stage"
+    host_remove_tree "$stage"
     host_stage_or_die "$stage"
+    if ! chmod -R a-w "$stage"; then
+      host_remove_tree "$stage"
+      error "could not make the staged version tree read-only at $stage"
+    fi
     if [[ -e "$tree" ]] || ! mv -- "$stage" "$tree" 2>/dev/null || [[ -d "$stage" ]]; then
-      rm -rf -- "$stage"
+      host_remove_tree "$stage"
       error "could not move the staged tree into place at $tree (a concurrent install may have created it; re-run to verify it)"
     fi
     success "Wrote version tree $tree ($(cd "$tree" && find . -type f | wc -l | tr -d ' ') files; immutable)"

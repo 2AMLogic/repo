@@ -12,7 +12,7 @@ source "$test_dir/lib/assert.sh"
 source "$test_dir/lib/git-fixture.sh"
 git_fixture_scrub_env
 scratch="$(cd "$(mktemp -d)" && pwd -P)"
-trap 'rm -rf "$scratch"' EXIT
+trap 'find "$scratch" -type d ! -perm -0200 -exec chmod u+w {} +; rm -rf "$scratch"' EXIT
 
 fixture_home="$scratch/home"
 mkdir -p "$fixture_home"

@@ -6801,6 +6801,12 @@ assert_deny "creators (#693): ln -s TARGET... DIR(main) denies" \
     "ln -s /tmp/a /tmp/b $WTC_MAIN" "$WTC_WT"
 assert_deny "creators (#693): hard link into main denies" \
     "ln /tmp/a $WTC_MAIN/hard" "$WTC_WT"
+# A tab after `ln` is the same command to the shell, so the prefilter that
+# gates the whole write scan must not need a literal space there (#1545). The
+# tag is the assertion that matters: it is recorded only when the link path was
+# resolved and found inside the main checkout.
+assert_deny_tag "creators (#1545): tab-separated ln -s with link path in main denies" \
+    $'ln\t-s\t/tmp/x\t'"$WTC_MAIN/link" "$WTC_WT" "worktree-write-confinement"
 assert_deny "creators (#693): install -m 644 SRC main/dest denies" \
     "install -m 644 /tmp/src $WTC_MAIN/f" "$WTC_WT"
 assert_deny "creators (#693): install -d main/dir denies" \
@@ -6830,6 +6836,8 @@ assert_allow "creators (#693): ln -s referent in main, link absolute in worktree
     "ln -s $WTC_MAIN/file $WTC_WT/link" "$WTC_WT"
 assert_allow "creators (#693): ln -s x -t worktree dir allows" \
     "ln -s $WTC_MAIN/file -t $WTC_WT" "$WTC_WT"
+assert_allow "creators (#1545): tab-separated ln -s with link path in worktree allows" \
+    $'ln\t-s\t/tmp/x\t'"$WTC_WT/link" "$WTC_WT"
 assert_allow "creators (#693): install main source into worktree dest allows" \
     "install $WTC_MAIN/src ./dest" "$WTC_WT"
 assert_allow "creators (#693): install -m 644 -o -g values are not paths" \
@@ -13079,6 +13087,30 @@ assert_deny_tag_target '#1054: a subshell function cannot replace a binding in i
     "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
 assert_deny_tag '#1054: a brace group still leaves a directory change in the caller' \
     "{ :; cd '$WTC1054_MAIN'; }; : > note.log" "$WTC1054_WT" "$_U1054"
+
+# #1539: bash reads `then(` and `then (` the same way. Each opener below must
+# track the child directory without a blank before the parenthesis. The benign
+# rows use the same opener, session directory and fixture.
+for _form1539 in 'if true; then@; fi' 'if false; then :; elif@; then :; fi' \
+    'if false; then :; else@; fi' 'if@; then :; fi' 'for i in 1; do@; done' \
+    'while@; do break; done' 'until@; do break; done' 'time@' '!@' 'coproc@' 'if !@; then :; fi'; do
+    _open1539="${_form1539%%@*}("
+    _close1539=")${_form1539##*@}"
+    assert_deny_tag "#1539: '$_open1539' keeps a leading child cd unresolved" \
+        "${_open1539}cd '$WTC1054_MAIN' >/dev/null; : > rel.txt$_close1539" "$WTC1054_WT" "$_U1054"
+    assert_deny_tag_target "#1539: '$_open1539' resolves a write in the protected child directory" \
+        "${_open1539}:; cd '$WTC1054_MAIN' && : > rel.txt$_close1539" \
+        "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/rel.txt"
+    assert_allow "#1539: '$_open1539' allows the same write in the managed worktree" \
+        "${_open1539}:; cd '$WTC1054_WT' && : > rel.txt$_close1539" "$WTC1054_WT"
+done
+assert_deny_tag_target "#1539: a glued subshell restores the protected parent" \
+    'if true; then(:; cd /tmp); fi; : > parent.log' "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
+assert_allow "#1539: a glued subshell restores the managed-worktree parent" \
+    "if true; then(:; cd '$WTC1054_MAIN'); fi; : > parent.log" "$WTC1054_WT"
+assert_allow "#1539: a word that only ends in a keyword opens no subshell" \
+    "x_then=(cd '$WTC1054_MAIN'); : > rel.txt" "$WTC1054_WT"
+unset _form1539 _open1539 _close1539
 # A write-scan awk that cannot run must deny, not leave the hook silent.
 _SHIM1054=$(mktemp -d)
 REAL_AWK1054=$(command -v awk)

@@ -213,19 +213,28 @@ suite_count() { strip_ansi "$2" | awk -v f="$1:" '$1 == f { print $2; exit }'; }
 # diagnostic (Expected/Got/conc_diag detail from no(), or the guard suite's
 # `Got:` continuation) on SEPARATE, differently-indented lines, so the old
 # inline `grep -E '^ *FAIL'` kept the case name but dropped the one thing a
-# reader needs (repo#817). This prints each FAIL line plus its continuation
-# lines — indented lines up to the next PASS/FAIL/SKIP case line, the suite
-# summary block, or any blank/column-0 section line. When nothing parses (the
-# suite died before printing any case line), fall back to a bounded tail of
-# the output, exactly as the no-parseable-summary branch does.
+# reader needs (repo#817). This prints each FAIL line plus every following line
+# up to the next PASS/SKIP case line or the suite summary block
+# (Total:/Passed:/Failed:/Skipped:), at any indent — and nothing else ends a
+# block. A diagnostic can carry a raw multi-line value: the guard suite's
+# assert_deny echoes the command after `Command:`, and a multi-line --body
+# puts that command's next line at column 0. Ending the block at the first
+# blank or column-0 line dropped the Expected:/Got: verdict — the one thing a
+# flake investigation needs — from the CI log (repo#1555). Blank and `=`-only
+# lines are kept but held back, and emitted only when more of the block
+# follows, so the summary's `=====` frame and the blank line suites print
+# before it never trail a last-case FAIL, while an `=` line inside a value is
+# still kept. When nothing parses (the suite died before printing any case
+# line), fall back to a bounded tail of the output, exactly as the
+# no-parseable-summary branch does.
 print_failures() {
     local failures
     failures="$(strip_ansi "$1" | awk '
-        /^[ \t]*FAIL/ { printing = 1; print; next }
-        printing && (/^[ \t]+(PASS|SKIP)/ ||
-                     /^[ \t]+(Total|Passed|Failed|Skipped):/ ||
-                     $0 == "" || $0 !~ /^[ \t]/) { printing = 0; next }
-        printing { print }
+        /^[ \t]*FAIL/ { printing = 1; print; pending = ""; next }
+        printing && (/^[ \t]*(PASS|SKIP)/ ||
+                     /^[ \t]*(Total|Passed|Failed|Skipped):/) { printing = 0; pending = ""; next }
+        printing && /^(=+|[ \t]*)$/ { pending = pending $0 "\n"; next }
+        printing { printf "%s%s\n", pending, $0; pending = "" }
     ')"
     if [[ -n "$failures" ]]; then
         printf '%s\n' "$failures" | sed 's/^/  /'
@@ -749,6 +758,11 @@ add_suite "test-changelog-version-heading.sh" \
     "$REPO_TOP/commands/repo/tests/test-changelog-version-heading.sh" \
     "bash" 3 "CHANGELOG heading per VERSION" \
     "-- CHANGELOG heading per VERSION (delegated suite) --"
+
+add_suite "test-cut-release.sh" \
+    "$REPO_TOP/commands/repo/tests/test-cut-release.sh" \
+    "bash" 18 "release cut on main" \
+    "-- cut-release.sh release cut on main (delegated suite) --"
 
 add_suite "test-deps-security-updates-paused.sh" \
     "$REPO_TOP/commands/repo/tests/test-deps-security-updates-paused.sh" \
