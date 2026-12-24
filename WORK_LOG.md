@@ -11,6 +11,22 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-24
+
+- **PR #1569**: fix: track .loom/AGENTS.md from the Loom v0.20.175 template
+- **PR #1566**: test: pin C collation in test-release-npm-commit.sh file sort
+- **Issue #1567** (closed): Dangling links: five references to .loom/AGENTS.md, which this repo does not track (check-links exits 6 on main)
+- **Issue #1564** (closed): test: test-release-npm-commit.sh sorts file lists in the host locale and fails outside LC_ALL=C
+- **Issue #1541** (closed): Verify the first main-side release cut after #1427 lands
+- **PR #1536**: fix: publish read-only host version trees
+- **Issue #1530** (closed): install --host: the shared payload is writable by the user sessions run as, though the contract calls it read-only
+- **PR #1546**: fix(guard): accept a tab after ln in the worktree-confinement prefilter
+- **PR #1543**: fix(guard): track a subshell written directly after a shell keyword
+- **PR #1518**: docs(guard): record the line-continuation limit of the primary-checkout resolver
+- **Issue #1545** (closed): guard: tab-separated `ln` skips the worktree-confinement prefilter, so the write is never checked
+- **Issue #1539** (closed): Reconcile the 43 remaining expected denials in the v0.29.61 Bash guard baseline
+- **Issue #1415** (closed): guard: document and test static command spelling limitations in the primary-checkout resolver
+
 ### 2026-12-23
 
 - **PR #1558**: fix: keep column-0 lines in the test runner's FAIL diagnostics

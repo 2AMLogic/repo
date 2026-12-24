@@ -664,6 +664,11 @@ add_suite "test-sudo-rm-guard-contract.sh" \
     "bash" 9 "sudo.md guard note vs guard" \
     "-- sudo.md guard note doc+behaviour contract (delegated suite) --"
 
+add_suite "test-sudo-policy-verification.sh" \
+    "$REPO_TOP/commands/repo/tests/test-sudo-policy-verification.sh" \
+    "bash" 245 "sudo.md paths, ownership and policy verification" \
+    "-- sudo.md path/ownership/policy verification against captured sudo output (delegated suite) --"
+
 add_suite "test-release-preflight-branch.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-preflight-branch.sh" \
     "bash" 1 "release.md Phase 1 default branch check" \
