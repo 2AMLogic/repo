@@ -13,6 +13,11 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-24
 
+- **PR #1569**: fix: track .loom/AGENTS.md from the Loom v0.20.175 template
+- **PR #1566**: test: pin C collation in test-release-npm-commit.sh file sort
+- **Issue #1567** (closed): Dangling links: five references to .loom/AGENTS.md, which this repo does not track (check-links exits 6 on main)
+- **Issue #1564** (closed): test: test-release-npm-commit.sh sorts file lists in the host locale and fails outside LC_ALL=C
+- **Issue #1541** (closed): Verify the first main-side release cut after #1427 lands
 - **PR #1536**: fix: publish read-only host version trees
 - **Issue #1530** (closed): install --host: the shared payload is writable by the user sessions run as, though the contract calls it read-only
 - **PR #1546**: fix(guard): accept a tab after ln in the worktree-confinement prefilter
