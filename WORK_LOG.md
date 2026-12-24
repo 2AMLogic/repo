@@ -13,6 +13,12 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-23
 
+- **PR #1558**: fix: keep column-0 lines in the test runner's FAIL diagnostics
+- **PR #1557**: test: show cut-release.sh's rc and output when case 8 fails
+- **Issue #1555** (closed): test flake: '#3898: command-substitution inside a multi-line --body still denies' fails on pnpm test (guard/handoff/loss-check suite)
+- **Issue #1559** (closed): Guard-suite helpers still indent FAIL continuations for a truncation that no longer exists
+- **Issue #1553** (closed): test flake: test-cut-release.sh case 8 'the next surface merge releases after the carried bump' fails on pnpm test (guard/handoff/loss-check suite)
+- **Issue #1017** (closed): guard: extract_write_targets output is truncated to 20 targets, so 20 harmless redirects hide a later write into the primary checkout (worktree confinement)
 - **PR #1542**: feat: cut releases on main from per-PR changelog files instead of a VERSION bump on each PR
 - **Issue #1427** (closed): Remove the per-PR VERSION bump and CHANGELOG cut: 101 of 165 bump commits since 2026-11-09 re-bumped a version another PR took first
 - **Issue #1552** (closed): rm-target loop is unbounded after the head -20 cap removal (measured 10x at 2000 operands)
