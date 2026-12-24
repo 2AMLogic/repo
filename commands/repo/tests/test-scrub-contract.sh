@@ -318,7 +318,8 @@ assert_contains "README records the Azure and Google Cloud deny default" "$READM
 # Loom's dispatcher runs the canonical guard only when the installed copy is
 # readable and passes all four probes (repo#1383). README.md and the shipped
 # guard reference describe that rule: each must name every probe, make the
-# fallback conditional on a readable vendored copy, and stop short of claiming
+# fallback conditional on a readable vendored copy, say the command is denied
+# when neither guard can run, name the vendored pin, and stop short of claiming
 # the selection holds, because which guard runs depends on the Repo Skills and
 # Loom versions installed together. The search/jq masking probe is two markers
 # counted as one capability.
@@ -336,7 +337,11 @@ assert_selection_doc() {  # <file> <section heading prefix>
         "only when the installed copy is readable and passes all four probes"
     assert_contains "$label conditions the fallback on a readable vendored copy" "$txt" \
         '`guard-destructive-generic.sh` when that copy is readable'
-    for claim in "it now holds" "it holds" "passes **both**" "passes both"; do
+    assert_contains "$label says the command is denied when neither guard can run" "$txt" \
+        'When neither guard can run, Loom v0.20.175 denies the command'
+    assert_contains "$label names the fail-open override" "$txt" 'LOOM_GUARD_WIRING_FAILOPEN=1'
+    assert_contains "$label names the vendored guard pin" "$txt" 'guards.genericGuard'
+    for claim in "allows the command when neither" "it now holds" "it holds" "passes **both**" "passes both"; do
         assert_not_contains "$label no longer claims: $claim" "$txt" "$claim"
     done
     for probe in "${DISPATCHER_PROBES[@]}"; do
@@ -349,7 +354,8 @@ assert_selection_doc "$GUARD_CONFIG_MD" '## Loom guard deferral & parity'
 # The probe list above describes the dispatcher's own selection condition, so
 # exercise that condition instead of trusting a single marker: a canonical copy
 # carrying every documented probe must be selected, and a copy missing any one
-# of them, absent, or unreadable must fall back to the vendored guard. A probe
+# of them, absent, or unreadable must fall back to the vendored guard. With no
+# usable guard the dispatcher denies, unless the fail-open override is set. A probe
 # added or dropped in .loom/hooks/guard-destructive.sh fails here until the
 # docs move with it.
 GUARD_SH="$REPO_ROOT/hooks/repo/guard-destructive.sh"
@@ -369,7 +375,8 @@ if [[ -f "$DISPATCHER_SH" ]]; then
           done; } > "$CANONICAL"
     }
     dispatches_to() {  # <project root> <dispatcher>
-        LOOM_PROJECT_ROOT="$1" bash "$2" <<< "$PAYLOAD" 2>/dev/null
+        LOOM_GUARD_WIRING_FAILOPEN="${3:-0}" LOOM_PROJECT_ROOT="$1" \
+            bash "$2" <<< "$PAYLOAD" 2>/dev/null
     }
     write_canonical ""
     assert_eq "dispatcher selects a canonical copy carrying every documented probe" "CANONICAL" \
@@ -385,9 +392,24 @@ if [[ -f "$DISPATCHER_SH" ]]; then
     ln -s "$SCRATCH/nowhere" "$CANONICAL"
     assert_eq "dispatcher falls back when the canonical copy is unreadable" "VENDORED" \
         "$(dispatches_to "$SCRATCH/present" "$SCRATCH/hooks/guard-destructive.sh")"
-    neither="$(dispatches_to "$SCRATCH/absent" "$SCRATCH/bare/guard-destructive.sh")"; rc=$?
-    assert_eq "dispatcher allows the command when neither copy is readable" "" "$neither"
-    assert_eq "dispatcher exits 0 when neither copy is readable" "0" "$rc"
+    neither="$(dispatches_to "$SCRATCH/absent" "$SCRATCH/bare/guard-destructive.sh")"
+    assert_contains "dispatcher denies the command when neither guard can run" "$neither" \
+        '"permissionDecision":"deny"'
+    : > "$SCRATCH/bare/guard-destructive-generic.sh"
+    assert_contains "dispatcher denies the command when the only vendored copy is empty" \
+        "$(dispatches_to "$SCRATCH/absent" "$SCRATCH/bare/guard-destructive.sh")" \
+        '"permissionDecision":"deny"'
+    neither="$(dispatches_to "$SCRATCH/absent" "$SCRATCH/bare/guard-destructive.sh" 1)"
+    assert_contains "dispatcher warns instead under the fail-open override" "$neither" \
+        'Commands are running unguarded'
+    assert_not_contains "dispatcher does not deny under the fail-open override" "$neither" \
+        '"permissionDecision"'
+    rm -f -- "$CANONICAL"
+    write_canonical ""
+    mkdir -p "$SCRATCH/present/.loom"
+    printf '{"guards":{"genericGuard":"vendored"}}\n' > "$SCRATCH/present/.loom/config.json"
+    assert_eq "dispatcher keeps the vendored guard when the repository pins it" "VENDORED" \
+        "$(dispatches_to "$SCRATCH/present" "$SCRATCH/hooks/guard-destructive.sh")"
 else
     skip "dispatcher selection matches the documented probes" "Loom dispatcher not installed at $DISPATCHER_SH"
 fi
