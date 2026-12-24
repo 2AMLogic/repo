@@ -164,20 +164,14 @@ mdutil -s . 2>/dev/null || true
 
 #### 2.4 sudo posture — portable
 
-Detect only; **never** write to `/etc/sudoers.d/`.
-
-```bash
-USER_NAME="$(id -un)"
-ls "/etc/sudoers.d/${USER_NAME}-nopasswd" 2>/dev/null && echo 'nopasswd drop-in present'
-sudo -n true 2>/dev/null && echo 'passwordless sudo works' || echo 'sudo requires a password'
-```
-
-- **warn**: no passwordless drop-in on an unattended agent build host — a remote
-  agent is blocked on every root-level fix.
-- **info**: drop-in present and `sudo -n` succeeds.
+Detect only. **Never** write to `/etc/sudoers.d/`. Read the host posture
+check in `.claude/skills/repo/references/sudo-reference.md`
+(or `.agents/skills/repo/references/sudo-reference.md`). Run its posture fence
+with the read-only helpers in one Bash call. Report the scope and which
+managed drop-ins are active.
 
 Remediation is **delegated to `/repo:sudo` (#49)**, or the printed manual recipe —
-see step 5. Never installed here.
+see step 6. Never installed here.
 
 #### 2.5 Build-tree bloat — portable
 
@@ -292,7 +286,7 @@ then list what the apply phase *will* do per tier before doing it.
 | critical | concurrency      | .loom concurrency 6 vs 20 cores of a large Rust WS — load 118 risk |
 | warn     | gatekeeper       | Developer Tools exemption list empty |
 | warn     | backup agents    | Backblaze present; target/ not excluded |
-| warn     | sudo posture     | no /etc/sudoers.d/<user>-nopasswd drop-in |
+| warn     | sudo posture     | neither /etc/sudoers.d/repo-sudo-<hex-login> nor the legacy <user>-nopasswd drop-in grants the requested scope |
 | warn     | build-tree bloat | 9.7 GB target/ across 4 dead worktrees; 77 GB main target/; 104 GiB across 6 sibling repos under ~/GitHub |
 | info     | cache infra      | sccache working; 41% disk free |
 | info     | remote access    | SSH on, Screen Sharing on, sleep disabled |
@@ -438,13 +432,17 @@ reclaiming turns "delete this again next month" into a one-time cleanup.
   CLI half alone is not always sufficient.
 - **sudo drop-in** (portable): **delegated to `/repo:sudo` (#49)** — never
   reimplemented here. If `/repo:sudo` is installed, point the user at it (or its
-  `--sudo` flag). Until #49 ships, print the manual recipe and stop:
+  `--sudo` flag). Without it, print the manual recipe and stop:
 
   ```
-  To grant passwordless sudo for unattended agent work, run visudo and add a
-  validated drop-in (do NOT edit /etc/sudoers.d/ by hand without visudo -c):
-    sudo visudo -f /etc/sudoers.d/<user>-nopasswd
+  To grant passwordless sudo for unattended agent work, use /repo:sudo, or add a
+  validated drop-in by hand (do NOT edit /etc/sudoers.d/ by hand without visudo -c):
+    sudo visudo -f /etc/sudoers.d/repo-sudo-<hex-login>
     <user> ALL=(ALL) NOPASSWD: ALL
+  <hex-login> is printf %s "$(id -un)" | od -An -v -tx1 | tr -d '[:space:]' — the
+  login name in hexadecimal. Keep that name: sudo silently ignores a sudoers.d
+  file whose name contains a '.' or ends in '~', so a file named after a dotted
+  login (first.last-nopasswd) grants nothing.
   visudo validates syntax before saving — a malformed sudoers file can lock you
   out. This skill will not write that file for you.
   ```

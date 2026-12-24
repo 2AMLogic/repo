@@ -1,0 +1,3 @@
+User alice may run the following commands on testhost:
+    (ALL) NOPASSWD: ALL
+    (ALL) PASSWD: /usr/bin/pkill
