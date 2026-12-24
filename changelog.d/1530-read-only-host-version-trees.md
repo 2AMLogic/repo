@@ -1,0 +1,1 @@
+- `install.sh --host` clears write permissions on new version trees before publishing them, protecting shared hooks and commands from accidental edits. Existing trees keep their modes. `--host --prune` can remove read-only releases once their channels have moved (#1530).
