@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T01:36:08Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T03:20:00Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -23,8 +23,8 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#1510**: fix(guard): resolve the rm command word behind compound keywords *(held: champion merge-risk hold)*
 - **#1514**: fix: match the copy installer pointer preview to apply *(held: champion merge-risk hold)*
 - **#1522**: fix(install): list only enabled symlinks in linked CLAUDE.md *(held: champion merge-risk hold)*
-- **#1536**: fix: publish read-only host version trees *(held: champion merge-risk hold)*
 - **#1538**: fix(guard): deny SQL DDL that echo or printf pipes to a client *(held: champion merge-risk hold)*
+- **#1563**: chore(loom): resync installed Loom to v0.20.175 *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -44,7 +44,7 @@ _None._
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#1554**: feat(install): add --global symlink/linked install for Antigravity (~/.gemini/config) and Claude
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -74,8 +74,9 @@ Issues currently being built (`loom:building`).
 - **#1507**: rm-scope guard does not see an rm inside a case body or behind a compound keyword
 - **#1512**: Copy installer preview says CLAUDE.md is skipped when commands are tracked and skills are ignored
 - **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink
-- **#1530**: install --host: the shared payload is writable by the user sessions run as, though the contract calls it read-only
 - **#1532**: Apply checkout-write policy consistently to the three reported fixture families
+- **#1554**: feat(install): add --global symlink/linked install for Antigravity (~/.gemini/config) and Claude
+- **#1567**: Dangling links: five references to .loom/AGENTS.md, which this repo does not track (check-links exits 6 on main)
 
 ## PRs Awaiting Review
 
@@ -102,8 +103,8 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#1510**: fix(guard): resolve the rm command word behind compound keywords — closes #1507 *(held: champion merge-risk hold)*
 - **#1514**: fix: match the copy installer pointer preview to apply — closes #1512 *(held: champion merge-risk hold)*
 - **#1522**: fix(install): list only enabled symlinks in linked CLAUDE.md — closes #1521 *(held: champion merge-risk hold)*
-- **#1536**: fix: publish read-only host version trees — closes #1530 *(held: champion merge-risk hold)*
 - **#1538**: fix(guard): deny SQL DDL that echo or printf pipes to a client *(held: champion merge-risk hold)*
+- **#1563**: chore(loom): resync installed Loom to v0.20.175 — closes #1464 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -162,11 +163,11 @@ Issues carrying `loom:curated`.
 - **#1507**: rm-scope guard does not see an rm inside a case body or behind a compound keyword *(curated)*
 - **#1512**: Copy installer preview says CLAUDE.md is skipped when commands are tracked and skills are ignored *(curated)*
 - **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink *(curated)*
-- **#1530**: install --host: the shared payload is writable by the user sessions run as, though the contract calls it read-only *(curated)*
 - **#1532**: Apply checkout-write policy consistently to the three reported fixture families *(curated)*
 - **#1533**: Reconcile the reported recursive-delete and SQL decisions with canonical guard policy *(curated)* *(held)*
 - **#1548**: Refuse a login /repo:sudo cannot write as exactly one account in the sudoers user field *(curated)* *(held)*
 - **#1554**: feat(install): add --global symlink/linked install for Antigravity (~/.gemini/config) and Claude *(curated)*
+- **#1567**: Dangling links: five references to .loom/AGENTS.md, which this repo does not track (check-links exits 6 on main) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -183,9 +184,9 @@ _None._
 | Operator merge-risk holds | 17 |
 | Very important | 0 |
 | Important | 3 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 20 |
-| Held, no other bucket | 31 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 21 |
+| Held, no other bucket | 30 |
 | PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 17 |
 | Curated | 58 |
