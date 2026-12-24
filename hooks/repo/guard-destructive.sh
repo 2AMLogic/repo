@@ -7438,6 +7438,8 @@ done < <(lifecycle_or_cloud_reason "$COMMAND_NO_COMMENT")
 # `grep` for the phrase, and this very comment, both used to deny. Loom's
 # vendored copy has always scanned the redacted copy here; the raw scan was the
 # single largest source of behavioral divergence between the two guards.
+# That copy also blanks echo/printf data, so DDL piped from them into a client is
+# checked separately: see sql_ddl_piped_to_client() (repo#1533).
 SQL_DDL_PATTERN='DROP DATABASE|DROP TABLE|DROP SCHEMA|TRUNCATE TABLE'
 
 # Heredoc bodies fed to an inert text consumer (cat/tee/gh/git) are prose, not
@@ -16945,6 +16947,92 @@ if worktree_isolation_guard_enabled && \
     if [[ "${COMMAND_COMMENT_AMBIGUOUS:-0}" -eq 1 ]] && _wt_isolation_in_play && _wt_command_has_possible_write "$COMMAND_COMMENT_WRITE_SCAN"; then
         deny "BLOCKED: comment parsing could not classify the full command unambiguously, leaving a possible write whose target cannot be confirmed inside the permitted worktree, and a Loom-managed worktree exists in this repository ('${_WT_MAIN_ROOT}'). Write confinement fails closed on ambiguous comment/syntax boundaries (#1189). Simplify or properly terminate the shell syntax, or run the command without trailing comments. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-ambiguous-comment" "$(_wt_confinement_context "")"
     fi
+fi
+
+# =============================================================================
+# SQL DDL PIPED TO A CLIENT - Database safety (repo#1533)
+#
+# The SQL_DDL_PATTERN check further up reads COMMAND_ASK_SCAN, where quoted
+# echo/printf arguments are blanked as inert data. They are not inert when a SQL
+# client reads them: `echo 'DROP TABLE t;' | sqlite3 db` runs the statement. The
+# DELETE scan below avoids the same gap by reading COMMAND_NO_COMMENT; this check
+# covers the DDL phrases the same way, limited to text that a pipeline carries
+# into a client so that DDL prose in an echo keeps passing.
+#
+# Prints "<phrase> piped to <client>" for the first match, nothing otherwise.
+# Clients behind a launcher are found through cw_resolve(); on its -1 (ssh,
+# docker exec, ...) any word may be the client. A group or compound command that
+# ends in the pipe feeds what was written before it, so that is checked too,
+# except a finished echo/printf that cannot reach it (see inert_print()).
+# =============================================================================
+sql_ddl_piped_to_client() {
+    printf '%s' "$1" | awk -v ddl="$SQL_DDL_PATTERN" \
+        "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CMDWORD_AWK"'
+    function client_name(w) {
+        w = cw_base(cw_unq(w))
+        return (w ~ /^(sqlite3?|psql|mysql|mariadb|duckdb|clickhouse-client|sqlcmd|wrangler|turso)$/) ? w : ""
+    }
+    function stage_client(s,   toks, m, k, w) {
+        gsub(/[()]/, " ", s)
+        m = split(s, toks, /[ \t]+/)
+        k = cw_resolve(toks, m)
+        if (k >= 0) return client_name(toks[k])
+        for (k = 1; k <= m; k++) if ((w = client_name(toks[k])) != "") return w
+        return ""
+    }
+    # True for an echo/printf whose text can only reach the terminal: no
+    # redirect, expansion, group or `printf -v`. Anything unsure is false.
+    function inert_print(s) {
+        if (s !~ /^[ \t]*(echo|printf)([ \t]|$)/ || s ~ /^[ \t]*printf[ \t]+-/) return 0
+        gsub(/\047[^\047]*\047|"([^"\\$`]|\\.)*"/, "", s)
+        return s !~ /[\047"$`<>(){}\\]/
+    }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END {
+        ddl = tolower(ddl)
+        n = ml_segment(buf, segs)
+        # `$_` hands the last argument on, so then no print is inert.
+        opened = (buf ~ /[$][{]?_([^A-Za-z0-9_]|$)/)
+        for (i = 1; i <= n; i++) {
+            stage = stage segs[i]
+            p = ml_segsep[i]
+            c = substr(buf, p, 1)
+            prev = substr(buf, p - 1, 1)
+            # Not command boundaries: `2>&1`, `&>f`, `>|f`, a continued line.
+            if ((c == "&" && (prev ~ /[<>]/ || substr(buf, p + 1, 1) == ">")) || (c == "|" && prev == ">")) {
+                stage = stage c
+                continue
+            }
+            if (c == "\n" && bs_escaped(buf, p)) { sub(/\\$/, " ", stage); continue }
+            if (stage ~ /^[ \t]*$/) {
+                # A pipe still feeds the next command across `|&` or a newline.
+                if (!(c == "\n" || (c == "&" && prev == "|"))) fed = ""
+                stage = ""
+                continue
+            }
+            if (fed != "" && (client = stage_client(stage)) != "" && match(tolower(fed), ddl)) {
+                print toupper(substr(fed, RSTART, RLENGTH)) " piped to " client
+                exit
+            }
+            # Until a group or compound command may have opened, a finished
+            # inert print is not input to a later one. `||` is not a pipe.
+            if (opened || (c == "|" && substr(buf, p + 1, 1) != "|") || !inert_print(stage)) {
+                before = before stage "\n"
+                if (stage ~ /[({]/ || stage ~ /(^|[ \t])(for|while|until|if|case|select|coproc|exec)([ \t]|$)/) opened = 1
+            }
+            if (c != "|") fed = ""
+            else if (stage ~ /^[ \t]*([}]|done|fi|esac)([ \t]|$)/ || stage ~ /[)][ \t]*$/) fed = before
+            else fed = fed stage "\n"
+            stage = ""
+        }
+    }'
+}
+if [[ "$COMMAND_NO_COMMENT" == *"|"* ]] && \
+   [[ "$COMMAND_NO_COMMENT" == *"echo"* || "$COMMAND_NO_COMMENT" == *"printf"* ]] && \
+   grep -qiE "$SQL_DDL_PATTERN" <<< "$COMMAND_NO_COMMENT" && \
+   _SQL_PIPED=$(sql_ddl_piped_to_client "$COMMAND_NO_COMMENT") && \
+   [[ -n "$_SQL_PIPED" ]] && sql_guard_enabled; then
+    deny "BLOCKED: Command matches dangerous pattern: ${_SQL_PIPED}" "sql-ddl"
 fi
 
 # =============================================================================
