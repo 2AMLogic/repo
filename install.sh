@@ -1816,10 +1816,6 @@ if [[ "$DRY_RUN" == true ]]; then
     linked_agents_manifest "$TARGET" false true || true
   fi
   echo "  $TARGET/.claude/skills/repo/SKILL.md"
-  for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
-    [[ -f "$_ref" ]] || continue
-    echo "  $TARGET/.claude/skills/repo/references/${_ref##*/}"
-  done
   echo "  $TARGET/.claude/skills/repo/install-metadata.json"
   echo "  $TARGET/.claude/skills/repo/.install-local.json (machine-local, gitignored)"
   if [[ "$GUARD_POLICY" == disabled ]]; then

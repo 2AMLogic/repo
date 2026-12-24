@@ -98,8 +98,8 @@ set_diff() {
 # annotation, so the path is everything before the first blank. An indented
 # line that is pure annotation (`(…)`) names no path; the first line that is
 # not indented ends the section, so the `Would remove` and pin listings that
-# follow it are never read as writes. Sorted and de-duplicated, because
-# `.claude/settings.json` is listed once per hook merge.
+# follow it are never read as writes (a blank line ends it too). Sorted but NOT
+# de-duplicated, so that a path listed twice stays visible to the caller.
 preview_planned_paths() {
     local line rest in_list=false
     while IFS= read -r line; do
@@ -112,7 +112,7 @@ preview_planned_paths() {
         [[ "$rest" == "$2/"* ]] || continue
         rest="${rest#"$2"/}"
         printf '%s\n' "${rest%% *}"
-    done <<<"$1" | LC_ALL=C sort -u
+    done <<<"$1" | LC_ALL=C sort
 }
 
 new_target() { mkdir -p "$1"; git_fixture_init "$1"; }
@@ -180,6 +180,15 @@ C4_WRITTEN="$(set_diff "$(target_files "$C4_T")" "$C4_BASELINE")"
 C4_MISSING="$(set_diff "$C4_WRITTEN" "$C4_PLANNED")"
 C4_EXTRA="$(set_diff "$C4_PLANNED" "$C4_WRITTEN")"
 assert_matches "the preview's Would write listing was found and parsed" "$C4_PLANNED" '\.claude/skills/repo/SKILL\.md$'
+# The set comparisons above cannot see a repeated entry, so check that apart.
+# `.claude/settings.json` is the one intended repeat (once per hook merge).
+C4_REPEATED="$(printf '%s\n' "$C4_PLANNED" | uniq -d | grep -vxF '.claude/settings.json')"
+if [[ -z "$C4_REPEATED" ]]; then
+    ok "the --dry-run preview lists no path twice (settings.json hook merges aside)"
+else
+    no "the --dry-run preview lists no path twice (settings.json hook merges aside)" \
+        "listed more than once (target-relative):"$'\n'"$C4_REPEATED"
+fi
 if [[ -z "$C4_MISSING" ]]; then
     ok "the --dry-run preview lists every file install.sh -y creates"
 else
@@ -234,7 +243,7 @@ if [[ -z "$C4_REF_DIFFERS" ]]; then
 else
     no "each installed reference guide is byte-identical to its shipped source" "${C4_REF_DIFFERS%$'\n'}"
 fi
-[[ "$C4_RC" -eq 0 && "$C4_BEFORE" == "$C4_AFTER" && -z "$C4_MISSING" && -z "$C4_EXTRA" ]] && C4=yes
+[[ "$C4_RC" -eq 0 && "$C4_BEFORE" == "$C4_AFTER" && -z "$C4_MISSING" && -z "$C4_EXTRA" && -z "$C4_REPEATED" ]] && C4=yes
 
 # ---------------------------------------------------------------------------
 echo ""
