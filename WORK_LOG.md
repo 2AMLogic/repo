@@ -13,6 +13,7 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-24
 
+- **Issue #1521** (closed): install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink
 - **PR #1563**: chore(loom): resync installed Loom to v0.20.175
 - **PR #1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab
 - **PR #1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts
