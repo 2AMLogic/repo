@@ -13,6 +13,11 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-24
 
+- **PR #1538**: fix(guard): deny SQL DDL that echo or printf pipes to a client
+- **PR #1508**: fix: name /repo:sudo's drop-in so sudo reads it and verify the grant
+- **PR #1510**: fix(guard): resolve the rm command word behind compound keywords
+- **Issue #1465** (closed): Name the sudo drop-in so sudo reads it, and fail the install when it does not
+- **Issue #1507** (closed): rm-scope guard does not see an rm inside a case body or behind a compound keyword
 - **PR #1569**: fix: track .loom/AGENTS.md from the Loom v0.20.175 template
 - **PR #1566**: test: pin C collation in test-release-npm-commit.sh file sort
 - **Issue #1567** (closed): Dangling links: five references to .loom/AGENTS.md, which this repo does not track (check-links exits 6 on main)
