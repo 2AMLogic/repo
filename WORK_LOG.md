@@ -13,6 +13,9 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-24
 
+- **PR #1575**: fix: accept a label written before its APPROVED comment in check-promotion-landed.sh
+- **Issue #1572** (closed): check-promotion-landed.sh re-adds loom:issue when the label was written just before the APPROVED comment
+- **Issue #1296** (closed): Confirm Antigravity accepts {} as a no-opinion PreToolUse response from guard-agy-bridge.sh
 - **PR #1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff
 - **PR #1573**: test(guard): pin function-body rm denial for an unset path root
 - **Issue #1288** (closed): resync-installed.sh: name .agents/hooks.json in the EXPLICITLY OUT OF SCOPE list
