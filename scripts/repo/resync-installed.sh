@@ -652,6 +652,12 @@ emit() {
   esac
 }
 
+# exec_bit_missing <exec:0|1> <dest-abs> — true when the plan requires the
+# destination to be executable and it is not. The mode half of "in sync"
+# (repo#1460): install.sh marks every hook and helper executable, so a copy
+# whose bytes match but which nobody can run is drift, not `unchanged`.
+exec_bit_missing() { [[ "$1" == 1 && ! -x "$2" ]]; }
+
 sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
   local src="$SOURCE_ROOT/$1" dst="$TARGET/$2" is_exec="$3" xform="$4" tmp dstdir
 
@@ -704,7 +710,11 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
     if [[ ! -e "$dst" ]]; then
       N_CREATED=$((N_CREATED + 1)); report "would add" "$GREEN" "$2"
     elif cmp -s "$tmp" "$dst"; then
-      N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$2"
+      if exec_bit_missing "$is_exec" "$dst"; then
+        N_UPDATED=$((N_UPDATED + 1)); report "would sync" "$GREEN" "$2" "execute bit missing"
+      else
+        N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$2"
+      fi
     else
       N_UPDATED=$((N_UPDATED + 1)); report "would sync" "$GREEN" "$2"
     fi
@@ -730,21 +740,37 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
     report "FAILED" "$RED" "$2" "unsubstituted ${RENDER_LEAKED[*]}"; return
   fi
 
-  local existed=false
+  local existed=false detail=""
   [[ -e "$dst" ]] && existed=true
   if [[ "$existed" == true ]] && cmp -s "$tmp" "$dst"; then
-    rm -f "$tmp"
-    N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$2"
-    return
+    if ! exec_bit_missing "$is_exec" "$dst"; then
+      rm -f "$tmp"
+      N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$2"
+      return
+    fi
+    # Preserve the copy's permissions on the staged inode. Changing the
+    # installed inode directly would also change any consumer-local hard links.
+    if ! cp -p "$dst" "$tmp" 2>/dev/null; then
+      rm -f "$tmp"
+      N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (copy failed)")
+      report "FAILED" "$RED" "$2" "cannot stage permission repair"; return
+    fi
+    detail="execute bit restored"
   fi
 
-  [[ "$is_exec" == 1 ]] && chmod +x "$tmp" 2>/dev/null
+  # chmod can return success without making the file executable (for example
+  # under umask 0111 or on a noexec mount). Verify before publishing the copy.
+  if [[ "$is_exec" == 1 ]] && { ! chmod +x "$tmp" 2>/dev/null || exec_bit_missing "$is_exec" "$tmp"; }; then
+    rm -f "$tmp"
+    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (not executable)")
+    report "FAILED" "$RED" "$2" "cannot make executable"; return
+  fi
   if ! mv -f "$tmp" "$dst" 2>/dev/null; then
     rm -f "$tmp"
     N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (rename failed)"); report "FAILED" "$RED" "$2" "cannot replace"; return
   fi
   if [[ "$existed" == true ]]; then
-    N_UPDATED=$((N_UPDATED + 1)); report "synced" "$GREEN" "$2"
+    N_UPDATED=$((N_UPDATED + 1)); report "synced" "$GREEN" "$2" "$detail"
   else
     N_CREATED=$((N_CREATED + 1)); report "added" "$GREEN" "$2"
   fi
