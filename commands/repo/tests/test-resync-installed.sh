@@ -308,28 +308,28 @@ assert_contains "the report names what it left alone" "$RS_OUT" "left alone"
 assert_contains "the left-alone list names the consumer command" "$RS_OUT" "local-only.md"
 assert_not_contains "config.json is not reported as an orphan" "$RS_OUT" "config.json"
 
-# The strongest form of the guarantee: the script contains no removal of any
-# path in the target. Every `rm` in it must be a temp file it created itself.
+# Every removal in this script targets a temp file it created itself or
+# the staged marker from an otherwise empty stale managed skill directory.
 # $block_file/$scratch/$CLAUDE_MD_BLOCK_BACKUP (repo#407) are sync_claude_md_block()'s
-# own mktemp-created staging files for the CLAUDE.md version-token restamp —
-# same category as $tmp/$SCRATCH, just named differently since that function
-# juggles more than one temp file at once.
+# own mktemp-created staging files for the CLAUDE.md version-token restamp.
 RESYNC_BODY="$(grep -nE '(^|[^[:alnum:]_])(rm|unlink)[[:space:]]' "$RESYNC_SRC" \
     | grep -v '^[0-9]*:#' | grep -v 'rm -f "\$tmp"' | grep -v 'rm -rf "\$SCRATCH"' \
     | grep -v 'rm -f "\$block_file"' | grep -v 'rm -f "\$CLAUDE_MD_BLOCK_BACKUP"' \
-    | grep -v 'rm -rf -- "\$_d"')"
-assert_eq "no rm/unlink targets anything but this script's own temp files" "" "$RESYNC_BODY"
+    | grep -v 'rm -f -- "\$backup/SKILL.md"')"
+assert_eq "no rm/unlink targets anything but staging files" "" "$RESYNC_BODY"
 
-# The one deliberate exception (repo#676): the stale per-command Codex skill
-# removal. It must stay narrow — a single `rm -rf -- "$_d"`, reached only for a
-# repo-<verb>/ dir under the Codex skills root that carries our managed marker.
-assert_eq "exactly one rm -rf -- \"\$_d\" (the stale Codex skill removal)" "1" \
-    "$(grep -cF 'rm -rf -- "$_d"' "$RESYNC_SRC")"
-STALE_LOOP="$(sed -n '/^  for _d in /,/rm -rf -- "\$_d"/p' "$RESYNC_SRC")"
+# Stale skill cleanup (repo#676, repo#1458) must use a nonrecursive rmdir
+# after staging the managed marker, so an entry that arrives late survives.
+assert_eq "exactly one rmdir of the stale skill directory" "1" \
+    "$(grep -cF 'rmdir -- "$dir"' "$RESYNC_SRC")"
+STALE_LOOP="$(sed -n '/^  for _d in /,/remove_stale_skill_dir "\$_d"/p' "$RESYNC_SRC")"
 assert_contains "the stale removal only walks repo-<verb> dirs under the Codex skills root" \
     "$STALE_LOOP" '"$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/'
 assert_contains "the stale removal skips any dir without our managed marker" \
     "$STALE_LOOP" 'codex_skill_is_managed "$_d/SKILL.md" --include-pinned || continue'
+# shellcheck disable=SC2016
+assert_contains "the stale removal inspects all entries before removing a skill" \
+    "$STALE_LOOP" 'stale_skill_dir_local_entries "$_d"'
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -369,6 +369,145 @@ fi
 assert_file "the filtered install keeps the commands it did install" "$FTGT/.claude/commands/repo/reset.md"
 assert_contains "an unfiltered install records filtered:false" \
     "$(cat "$TGT/.claude/skills/repo/install-metadata.json")" '"filtered": false'
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- repo#1458: a stale Codex skill dir that holds local files is kept, not dropped --"
+SL_TGT="$SCRATCH/stale-local"
+new_target "$SL_TGT"
+do_install "$SRC" "$SL_TGT" "--skills=reset,tidy,scrub,audit"
+do_install "$SRC" "$SL_TGT" "--skills=reset"
+SL_POP="$SL_TGT/.agents/skills/repo-tidy"
+SL_DOT="$SL_TGT/.agents/skills/repo-audit"
+SL_POP_REL=".agents/skills/repo-tidy/"
+SL_DOT_REL=".agents/skills/repo-audit/"
+SL_PURE_REL=".agents/skills/repo-scrub/"
+SL_PURE_DIR="$SL_TGT/.agents/skills/repo-scrub"
+SL_KEPT_POP="kept      $SL_POP_REL"
+SL_KEPT_DOT="kept      $SL_DOT_REL"
+mkdir -p "$SL_POP/notes"
+printf 'nested note\n' >"$SL_POP/notes/note.md"
+printf 'dot\n' >"$SL_POP/.local-note"
+printf 'hidden only\n' >"$SL_DOT/.hidden-note"
+assert_contains "stale skill with local files: the stale skill carries the managed marker" \
+    "$(cat "$SL_POP/SKILL.md")" "<!-- repo-skills:codex-managed -->"
+SL_TREE_BEFORE="$(tree_fingerprint "$SL_TGT")"
+SL_POP_BEFORE="$(tree_fingerprint "$SL_POP")"
+SL_DOT_BEFORE="$(tree_fingerprint "$SL_DOT")"
+
+run_resync "$SL_TGT" --dry-run
+assert_eq "stale skill with local files: preview exits 2 (the bare stale dir still drifts)" "2" "$RS_RC"
+assert_contains "stale skill with local files: preview names the populated dir as kept" "$RS_OUT" "$SL_KEPT_POP"
+assert_contains "stale skill with local files: preview names the hidden-only dir as kept" "$RS_OUT" "$SL_KEPT_DOT"
+assert_not_contains "stale skill with local files: preview offers no drop of the populated dir" "$RS_OUT" "would drop $SL_POP_REL"
+assert_not_contains "stale skill with local files: preview offers no drop of the hidden-only dir" "$RS_OUT" "would drop $SL_DOT_REL"
+assert_contains "stale skill with local files: preview still offers to drop the bare stale dir" "$RS_OUT" "would drop $SL_PURE_REL"
+assert_eq "stale skill with local files: preview wrote nothing" "$SL_TREE_BEFORE" "$(tree_fingerprint "$SL_TGT")"
+
+run_resync "$SL_TGT"
+assert_eq "stale skill with local files: apply exits 0" "0" "$RS_RC"
+assert_contains "stale skill with local files: apply names the populated dir as kept" "$RS_OUT" "$SL_KEPT_POP"
+assert_contains "stale skill with local files: apply names the hidden-only dir as kept" "$RS_OUT" "$SL_KEPT_DOT"
+assert_contains "stale skill with local files: apply removed the bare stale dir" "$RS_OUT" "removed   $SL_PURE_REL"
+if [[ -e "$SL_PURE_DIR" ]]; then
+    no "stale skill with local files: the bare stale dir is gone after apply" "$SL_PURE_REL still exists"
+else
+    ok "stale skill with local files: the bare stale dir is gone after apply"
+fi
+assert_eq "stale skill with local files: the populated dir is byte-for-byte intact" "$SL_POP_BEFORE" "$(tree_fingerprint "$SL_POP")"
+assert_eq "stale skill with local files: the hidden-only dir is byte-for-byte intact" "$SL_DOT_BEFORE" "$(tree_fingerprint "$SL_DOT")"
+assert_file "stale skill with local files: the stale SKILL.md survives beside local files" "$SL_POP/SKILL.md"
+assert_file "stale skill with local files: the local dotfile survives" "$SL_POP/.local-note"
+assert_file "stale skill with local files: the nested note survives" "$SL_POP/notes/note.md"
+
+run_resync "$SL_TGT"
+assert_eq "stale skill with local files: second apply exits 0" "0" "$RS_RC"
+assert_contains "stale skill with local files: second run reports in sync" "$RS_OUT" "Already in sync"
+assert_not_contains "stale skill with local files: second run has no pending removal" "$RS_OUT" "would drop"
+assert_not_contains "stale skill with local files: second run removed nothing" "$RS_OUT" "removed   "
+assert_contains "stale skill with local files: second run still names the kept dir" "$RS_OUT" "$SL_KEPT_POP"
+assert_eq "stale skill with local files: second run leaves the populated dir intact" "$SL_POP_BEFORE" "$(tree_fingerprint "$SL_POP")"
+
+# Reinstall and narrow again for the review regressions. The late-entry shim
+# writes a consumer file after the marker has been moved out of the directory.
+echo ""
+echo "-- repo#1458: case variants, unreadable directories and late consumer files --"
+do_install "$SRC" "$SL_TGT" "--skills=reset,branches,deps,scrub"
+do_install "$SRC" "$SL_TGT" "--skills=reset"
+SL_CASE="$SL_TGT/.agents/skills/repo-branches"
+SL_DENIED="$SL_TGT/.agents/skills/repo-deps"
+SL_LATE="$SL_TGT/.agents/skills/repo-scrub"
+SL_CASE_REL=".agents/skills/repo-branches/"
+SL_DENIED_REL=".agents/skills/repo-deps/"
+SL_LATE_REL=".agents/skills/repo-scrub/"
+SL_CASE_DISTINCT=false
+if [[ ! -e "$SL_CASE/skill.md" ]]; then
+    SL_CASE_DISTINCT=true
+    printf 'consumer lowercase skill\n' >"$SL_CASE/skill.md"
+    SL_CASE_BEFORE="$(tree_fingerprint "$SL_CASE")"
+else
+    skip "case-variant skill beside SKILL.md" "case-insensitive filesystem"
+fi
+printf 'unlistable local note\n' >"$SL_DENIED/note.md"
+SL_DENIED_BEFORE="$(tree_fingerprint "$SL_DENIED")"
+SL_DENIED_UNREADABLE=false
+chmod 300 "$SL_DENIED"
+if [[ ! -r "$SL_DENIED" ]]; then
+    SL_DENIED_UNREADABLE=true
+else
+    skip "unreadable stale skill directory" "process can list the directory despite chmod"
+fi
+SL_LATE_MARKER="$(cksum <"$SL_LATE/SKILL.md")"
+
+RS_OUT="$(cd "$SL_TGT" && HOME="$FAKE_HOME" bash -O nocasematch "$RESYNC_SRC" --dry-run 2>&1)"
+RS_RC=$?
+assert_eq "stale skill edge cases: preview exits 2 for the bare stale directory" "2" "$RS_RC"
+if [[ "$SL_CASE_DISTINCT" == true ]]; then
+    assert_contains "nocasematch preview keeps a separate lowercase skill" "$RS_OUT" "kept      $SL_CASE_REL"
+    assert_not_contains "nocasematch preview does not offer to drop the lowercase skill" "$RS_OUT" "would drop $SL_CASE_REL"
+    assert_eq "nocasematch preview preserves both case variants" "$SL_CASE_BEFORE" "$(tree_fingerprint "$SL_CASE")"
+fi
+if [[ "$SL_DENIED_UNREADABLE" == true ]]; then
+    assert_contains "preview explains why the unlistable directory is kept" "$RS_OUT" "$SL_DENIED_REL  (verb not in this install; could not inspect directory contents)"
+    assert_not_contains "preview does not offer to drop the unlistable dir" "$RS_OUT" "would drop $SL_DENIED_REL"
+fi
+assert_contains "preview still offers to drop the bare stale directory" "$RS_OUT" "would drop $SL_LATE_REL"
+
+SL_BIN="$SCRATCH/stale-rmdir-bin"
+mkdir -p "$SL_BIN"
+SL_REAL_RMDIR="$(command -v rmdir)"
+cat >"$SL_BIN/rmdir" <<'SHIM'
+#!/usr/bin/env bash
+if [[ "${!#}" == "$SL_LATE" ]]; then
+    printf 'late local note\n' >"$SL_LATE/.late"
+fi
+exec "$SL_REAL_RMDIR" "$@"
+SHIM
+chmod +x "$SL_BIN/rmdir"
+RS_OUT="$(cd "$SL_TGT" && HOME="$FAKE_HOME" PATH="$SL_BIN:$PATH" SL_LATE="$SL_LATE" SL_REAL_RMDIR="$SL_REAL_RMDIR" bash -O nocasematch "$RESYNC_SRC" 2>&1)"
+RS_RC=$?
+assert_eq "late consumer entry prevents stale removal and reports failure" "1" "$RS_RC"
+if [[ "$SL_CASE_DISTINCT" == true ]]; then
+    assert_contains "nocasematch apply keeps the lowercase skill's directory" "$RS_OUT" "kept      $SL_CASE_REL"
+    assert_eq "nocasematch apply preserves both case variants" "$SL_CASE_BEFORE" "$(tree_fingerprint "$SL_CASE")"
+fi
+if [[ "$SL_DENIED_UNREADABLE" == true ]]; then
+    assert_contains "apply explains why the unlistable directory is kept" "$RS_OUT" "$SL_DENIED_REL  (verb not in this install; could not inspect directory contents)"
+fi
+chmod 700 "$SL_DENIED" 2>/dev/null || true
+assert_eq "apply preserves the unlistable directory's files" "$SL_DENIED_BEFORE" "$(tree_fingerprint "$SL_DENIED")"
+assert_contains "apply reports the failed stale removal" "$RS_OUT" "$SL_LATE_REL (stale skill removal failed)"
+assert_not_contains "apply does not report the late-entry directory removed" "$RS_OUT" "removed   $SL_LATE_REL"
+assert_eq "the late consumer file survives the removal attempt" "late local note" "$(cat "$SL_LATE/.late" 2>/dev/null)"
+if [[ -f "$SL_LATE/SKILL.md" ]]; then
+    assert_eq "failed rmdir restores the exact managed marker" "$SL_LATE_MARKER" "$(cksum <"$SL_LATE/SKILL.md")"
+else
+    no "failed rmdir restores the exact managed marker" "missing SKILL.md"
+fi
+run_resync "$SL_TGT"
+assert_eq "retry with the late consumer file exits 0" "0" "$RS_RC"
+assert_contains "retry reports the late-entry directory as kept" "$RS_OUT" "kept      $SL_LATE_REL"
+assert_not_contains "retry has no remaining removals" "$RS_OUT" "removed   "
 
 echo ""
 echo "-- repo#1345: unreadable or unparseable Claude metadata refuses resync --"
@@ -764,6 +903,164 @@ else
     no "the dev symlink is still a symlink after resync"
 fi
 assert_eq "resync left every dev-install surface byte-identical" "$DEV_BEFORE" "$DEV_AFTER"
+
+# ---------------------------------------------------------------------------
+# repo#1460: the plan marks every hook and helper executable (install.sh runs
+# chmod +x on each), so a copied file whose bytes match but whose execute bit
+# is gone is drift, not "unchanged" — a resync that reports success while
+# leaving a SessionStart hook nobody can run has not refreshed the install.
+echo ""
+echo "-- a copied hook that lost its execute bit is drift, and is repaired (#1460) --"
+ESRC="$SCRATCH/src-exec"; ETGT="$SCRATCH/tgt-exec"
+new_source "$ESRC"
+new_target "$ETGT"
+do_install "$ESRC" "$ETGT"
+EHOOK="$ETGT/.claude/skills/repo/hooks/session-start-handoff.sh"
+ERESYNC="$ETGT/.claude/skills/repo/scripts/resync-installed.sh"
+ESKILL="$ETGT/.claude/skills/repo/SKILL.md"
+
+file_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+# tree_fingerprint minus the two stamps a clean apply always rewrites.
+exec_fingerprint() { tree_fingerprint "$1" | grep -v 'install-metadata\|install-local'; }
+
+assert_file "exec repair: the SessionStart hook is installed" "$EHOOK"
+if [[ -x "$EHOOK" ]]; then ok "exec repair: the installed hook starts executable"; else no "exec repair: the installed hook starts executable"; fi
+cp "$EHOOK" "$SCRATCH/exec-hook-content"
+chmod 644 "$EHOOK"
+assert_eq "exec repair: the hook under test starts at mode 644" "644" "$(file_mode "$EHOOK")"
+
+EX_BEFORE="$(tree_fingerprint "$ETGT")"
+run_resync "$ETGT" --dry-run
+assert_eq "exec repair: dry-run on a hook with no execute bit exits 2" "2" "$RS_RC"
+assert_contains "exec repair: dry-run names the hook as drift" \
+    "$RS_OUT" "would sync .claude/skills/repo/hooks/session-start-handoff.sh"
+assert_contains "exec repair: dry-run says why it would sync" "$RS_OUT" "execute bit missing"
+assert_not_contains "exec repair: dry-run does not report the hook as unchanged" \
+    "$RS_OUT" "unchanged .claude/skills/repo/hooks/session-start-handoff.sh"
+assert_eq "exec repair: dry-run left the whole tree (modes included) untouched" \
+    "$EX_BEFORE" "$(tree_fingerprint "$ETGT")"
+assert_eq "exec repair: dry-run left the hook's mode alone" "644" "$(file_mode "$EHOOK")"
+
+run_resync "$ETGT"
+assert_eq "exec repair: apply exits 0" "0" "$RS_RC"
+assert_contains "exec repair: apply reports the repaired hook" \
+    "$RS_OUT" "synced    .claude/skills/repo/hooks/session-start-handoff.sh"
+assert_contains "exec repair: apply says what it restored" "$RS_OUT" "execute bit restored"
+if [[ -x "$EHOOK" ]]; then ok "exec repair: apply restored the hook's execute bit"; else no "exec repair: apply restored the hook's execute bit"; fi
+cmp -s "$SCRATCH/exec-hook-content" "$EHOOK"
+assert_eq "exec repair: apply preserved the hook's contents" "0" "$?"
+assert_contains "exec repair: apply counts the repair as the one synced file" "$RS_OUT" "1 synced, 0 added"
+
+run_resync "$ETGT" --dry-run
+assert_eq "exec repair: a second dry-run exits 0 (in sync)" "0" "$RS_RC"
+assert_contains "exec repair: a second dry-run reports the hook unchanged" \
+    "$RS_OUT" "unchanged .claude/skills/repo/hooks/session-start-handoff.sh"
+
+# Only the plan's own requirement is enforced: SKILL.md is planned non-executable,
+# so an execute bit it happens to carry is not drift.
+chmod 755 "$ESKILL"
+run_resync "$ETGT" --dry-run
+assert_eq "exec repair: an execute bit on a non-executable planned file is not drift" "0" "$RS_RC"
+chmod 644 "$ESKILL"
+
+# The updater's own installed copy carries the same requirement, and the repair
+# is safe while that copy is the script running.
+cp "$ERESYNC" "$SCRATCH/exec-resync-content"
+chmod 644 "$ERESYNC"
+EX_BEFORE="$(tree_fingerprint "$ETGT")"
+ur_run_installed "$ETGT" --dry-run
+assert_eq "exec repair (self): the installed updater's dry-run exits 2" "2" "$RS_RC"
+assert_contains "exec repair (self): dry-run names the installed updater" \
+    "$RS_OUT" "would sync .claude/skills/repo/scripts/resync-installed.sh"
+assert_eq "exec repair (self): dry-run left the whole tree untouched" \
+    "$EX_BEFORE" "$(tree_fingerprint "$ETGT")"
+ur_run_installed "$ETGT"
+assert_eq "exec repair (self): apply exits 0" "0" "$RS_RC"
+if [[ -x "$ERESYNC" ]]; then ok "exec repair (self): apply restored the updater's execute bit"; else no "exec repair (self): apply restored the updater's execute bit"; fi
+cmp -s "$SCRATCH/exec-resync-content" "$ERESYNC"
+assert_eq "exec repair (self): apply preserved the updater's contents" "0" "$?"
+
+# The unmanaged backup shares the hook's inode before the repair. Apply must
+# preserve the existing read/write permissions and leave the backup alone.
+ELOCAL="${EHOOK%/*}/handoff-backup.sh"
+chmod 640 "$EHOOK"
+ln "$EHOOK" "$ELOCAL"
+RS_OUT="$( umask 0027 && cd "$ETGT" && HOME="$FAKE_HOME" bash "$RESYNC_SRC" 2>&1 )"
+RS_RC=$?
+assert_eq "exec repair (hard link): apply exits 0" "0" "$RS_RC"
+assert_contains "exec repair (hard link): apply reports the repair" "$RS_OUT" "execute bit restored"
+assert_eq "exec repair (hard link): hook gains execute permissions only" "750" "$(file_mode "$EHOOK")"
+assert_eq "exec repair (hard link): backup keeps its mode" "640" "$(file_mode "$ELOCAL")"
+cmp -s "$SCRATCH/exec-hook-content" "$EHOOK"
+assert_eq "exec repair (hard link): hook keeps its contents" "0" "$?"
+cmp -s "$SCRATCH/exec-hook-content" "$ELOCAL"
+assert_eq "exec repair (hard link): backup keeps its contents" "0" "$?"
+rm -f "$ELOCAL"
+
+# A pinned copy is the consumer's, mode included (C10): the pin check runs ahead
+# of the repair, so neither the preview nor the apply offers to touch it.
+printf '%s\n' ".claude/skills/repo/hooks/session-start-handoff.sh" >"$ETGT/.claude/skills/repo/resync-ignore"
+chmod 644 "$EHOOK"
+EX_BEFORE="$(tree_fingerprint "$ETGT")"
+EX_BEFORE_NOSTAMP="$(exec_fingerprint "$ETGT")"
+run_resync "$ETGT" --dry-run
+assert_eq "exec repair (pinned): dry-run exits 0 — the local mode is the consumer's" "0" "$RS_RC"
+assert_contains "exec repair (pinned): dry-run reports the hook pinned" \
+    "$RS_OUT" "pinned    .claude/skills/repo/hooks/session-start-handoff.sh"
+assert_not_contains "exec repair (pinned): dry-run offers no sync for the hook" \
+    "$RS_OUT" "would sync .claude/skills/repo/hooks/session-start-handoff.sh"
+assert_eq "exec repair (pinned): dry-run left the whole tree untouched" \
+    "$EX_BEFORE" "$(tree_fingerprint "$ETGT")"
+run_resync "$ETGT"
+assert_eq "exec repair (pinned): apply exits 0" "0" "$RS_RC"
+assert_eq "exec repair (pinned): apply left the hook's mode alone" "644" "$(file_mode "$EHOOK")"
+cmp -s "$SCRATCH/exec-hook-content" "$EHOOK"
+assert_eq "exec repair (pinned): apply preserved the hook's contents" "0" "$?"
+assert_eq "exec repair (pinned): apply wrote nothing but the stamps" \
+    "$EX_BEFORE_NOSTAMP" "$(exec_fingerprint "$ETGT")"
+rm -f "$ETGT/.claude/skills/repo/resync-ignore"
+
+# Simulate a chmod error during the hook repair. The wrapper refuses chmod
+# for the hook (including its staged copy) and delegates other calls.
+EX_FAIL_BIN="$SCRATCH/exec-fail-bin"
+mkdir -p "$EX_FAIL_BIN"
+# The generated wrapper expands its own positional arguments.
+# shellcheck disable=SC2016
+printf '%s\n' '#!/usr/bin/env bash' \
+    'case "$2" in */hooks/session-start-handoff.sh|*/hooks/.resync-installed.*) exit 1 ;; esac' \
+    "exec '$(command -v chmod)' \"\$@\"" >"$EX_FAIL_BIN/chmod"
+chmod +x "$EX_FAIL_BIN/chmod"
+EX_BEFORE="$(tree_fingerprint "$ETGT")"
+RS_OUT="$( cd "$ETGT" && HOME="$FAKE_HOME" PATH="$EX_FAIL_BIN:$PATH" bash "$RESYNC_SRC" 2>&1 )"
+RS_RC=$?
+assert_eq "exec repair (failure): apply exits 1 when the chmod fails" "1" "$RS_RC"
+assert_contains "exec repair (failure): the hook is reported FAILED" \
+    "$RS_OUT" "FAILED    .claude/skills/repo/hooks/session-start-handoff.sh"
+assert_contains "exec repair (failure): the summary counts the failure" "$RS_OUT" "1 FAILED"
+assert_contains "exec repair (failure): the run is reported as partial" "$RS_OUT" "PARTIAL resync"
+assert_eq "exec repair (failure): the tree is exactly as it was" \
+    "$EX_BEFORE" "$(tree_fingerprint "$ETGT")"
+
+# With no explicit classes, chmod +x can succeed under umask 0111 without
+# granting execute access. Exercise a mode repair, a replacement, and an add.
+EHELPER="${ERESYNC%/*}/repo-scrub-forks.sh"
+EMISSING="${ERESYNC%/*}/repo-optimize-ci.py"
+printf '\n# consumer edit\n' >>"$EHELPER"
+rm -f "$EMISSING"
+EX_BEFORE="$(tree_fingerprint "$ETGT")"
+RS_OUT="$( umask 0111 && cd "$ETGT" && HOME="$FAKE_HOME" bash "$RESYNC_SRC" 2>&1 )"
+RS_RC=$?
+assert_eq "exec repair (umask): apply exits 1 when the files remain unrunnable" "1" "$RS_RC"
+assert_contains "exec repair (umask): the hook is reported FAILED" \
+    "$RS_OUT" "FAILED    .claude/skills/repo/hooks/session-start-handoff.sh"
+assert_contains "exec repair (umask): the replacement is reported FAILED" \
+    "$RS_OUT" "FAILED    .claude/skills/repo/scripts/repo-scrub-forks.sh"
+assert_contains "exec repair (umask): the addition is reported FAILED" \
+    "$RS_OUT" "FAILED    .claude/skills/repo/scripts/repo-optimize-ci.py"
+assert_contains "exec repair (umask): the summary counts all the failures" "$RS_OUT" "3 FAILED"
+assert_not_contains "exec repair (umask): apply claims no successful repair" "$RS_OUT" "execute bit restored"
+assert_eq "exec repair (umask): installed files and stamps are untouched" \
+    "$EX_BEFORE" "$(tree_fingerprint "$ETGT")"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -1520,8 +1817,10 @@ BEFORE="$(tree_fingerprint "$UM_TGT")"
 run_resync "$UM_TGT" --dry-run
 assert_eq "local reference + sibling: dry-run detects migration drift" "2" "$RS_RC"
 assert_eq "local reference + sibling: dry-run writes nothing" "$BEFORE" "$(tree_fingerprint "$UM_TGT")"
-assert_contains "local reference + sibling: dry-run drops legacy sibling" "$RS_OUT" ".agents/skills/repo/references/tidy.md"
-assert_not_contains "local reference + sibling: dry-run does not drop local remote.md" "$RS_OUT" "references/remote.md"
+assert_contains "local reference + sibling: dry-run drops legacy sibling" "$RS_OUT" "would drop .agents/skills/repo/references/tidy.md"
+assert_not_contains "local reference + sibling: dry-run does not drop local remote.md" "$RS_OUT" "would drop .agents/skills/repo/references/remote.md"
+assert_eq "local reference + sibling: only the local reference is listed under left alone" \
+    ".agents/skills/repo/references/remote.md" "$(extract_left_alone_paths "$RS_OUT")"
 run_resync "$UM_TGT" --quiet --dry-run
 assert_eq "local reference + sibling: quiet preview exits 2" "2" "$RS_RC"
 assert_contains "local reference + sibling: quiet preview reports drift" "$RS_OUT" "Drift found"

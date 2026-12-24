@@ -11,8 +11,46 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-24
+
+- **PR #1575**: fix: accept a label written before its APPROVED comment in check-promotion-landed.sh
+- **Issue #1572** (closed): check-promotion-landed.sh re-adds loom:issue when the label was written just before the APPROVED comment
+- **Issue #1296** (closed): Confirm Antigravity accepts {} as a no-opinion PreToolUse response from guard-agy-bridge.sh
+- **PR #1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff
+- **PR #1573**: test(guard): pin function-body rm denial for an unset path root
+- **Issue #1288** (closed): resync-installed.sh: name .agents/hooks.json in the EXPLICITLY OUT OF SCOPE list
+- **Issue #1143** (closed): feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and runtime-aware handoff
+- **Issue #1533** (closed): Reconcile the reported recursive-delete and SQL decisions with canonical guard policy
+- **PR #1538**: fix(guard): deny SQL DDL that echo or printf pipes to a client
+- **PR #1508**: fix: name /repo:sudo's drop-in so sudo reads it and verify the grant
+- **PR #1510**: fix(guard): resolve the rm command word behind compound keywords
+- **Issue #1465** (closed): Name the sudo drop-in so sudo reads it, and fail the install when it does not
+- **Issue #1507** (closed): rm-scope guard does not see an rm inside a case body or behind a compound keyword
+- **PR #1569**: fix: track .loom/AGENTS.md from the Loom v0.20.175 template
+- **PR #1566**: test: pin C collation in test-release-npm-commit.sh file sort
+- **Issue #1567** (closed): Dangling links: five references to .loom/AGENTS.md, which this repo does not track (check-links exits 6 on main)
+- **Issue #1564** (closed): test: test-release-npm-commit.sh sorts file lists in the host locale and fails outside LC_ALL=C
+- **Issue #1541** (closed): Verify the first main-side release cut after #1427 lands
+- **PR #1536**: fix: publish read-only host version trees
+- **Issue #1530** (closed): install --host: the shared payload is writable by the user sessions run as, though the contract calls it read-only
+- **PR #1546**: fix(guard): accept a tab after ln in the worktree-confinement prefilter
+- **PR #1543**: fix(guard): track a subshell written directly after a shell keyword
+- **PR #1518**: docs(guard): record the line-continuation limit of the primary-checkout resolver
+- **Issue #1545** (closed): guard: tab-separated `ln` skips the worktree-confinement prefilter, so the write is never checked
+- **Issue #1539** (closed): Reconcile the 43 remaining expected denials in the v0.29.61 Bash guard baseline
+- **Issue #1415** (closed): guard: document and test static command spelling limitations in the primary-checkout resolver
+
 ### 2026-12-23
 
+- **PR #1558**: fix: keep column-0 lines in the test runner's FAIL diagnostics
+- **PR #1557**: test: show cut-release.sh's rc and output when case 8 fails
+- **Issue #1555** (closed): test flake: '#3898: command-substitution inside a multi-line --body still denies' fails on pnpm test (guard/handoff/loss-check suite)
+- **Issue #1559** (closed): Guard-suite helpers still indent FAIL continuations for a truncation that no longer exists
+- **Issue #1553** (closed): test flake: test-cut-release.sh case 8 'the next surface merge releases after the carried bump' fails on pnpm test (guard/handoff/loss-check suite)
+- **Issue #1017** (closed): guard: extract_write_targets output is truncated to 20 targets, so 20 harmless redirects hide a later write into the primary checkout (worktree confinement)
+- **PR #1542**: feat: cut releases on main from per-PR changelog files instead of a VERSION bump on each PR
+- **Issue #1427** (closed): Remove the per-PR VERSION bump and CHANGELOG cut: 101 of 165 bump commits since 2026-11-09 re-bumped a version another PR took first
+- **Issue #1552** (closed): rm-target loop is unbounded after the head -20 cap removal (measured 10x at 2000 operands)
 - **PR #1480**: fix: read the branch, not a same-named tag, in the prune loss check
 - **Issue #1470** (closed): Use the branch ref when local prune checks encounter a same-named tag
 - **Issue #1550** (closed): repo-branches' generated skill has 47 bytes of headroom under the 24,000-byte preload cap

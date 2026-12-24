@@ -275,6 +275,89 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+echo "-- print_failures: blank and column-0 lines inside a FAIL block (repo#1555) --"
+
+# A diagnostic can carry a RAW multi-line value. The guard suite's assert_deny
+# echoes the command after `Command:`, and a multi-line --body puts that
+# command's 2nd and 3rd lines at column 0. print_failures used to end the block
+# at the first one, so the CI log showed the FAIL and the first command line
+# but not the Expected:/Got: verdict — the one thing a flake investigation
+# needs. `_DANGER` is split the way the guard suite splits it, so neither this
+# file nor the harness call that writes it carries the contiguous command.
+_DANGER='rm -r''f /'
+FIXTURE_ML_CMD="$(printf '  PASS: passing guard case\n  FAIL: #3898: command-substitution inside a multi-line --body still denies\n       Command: gh issue create --body "safe intro\nwrap $(%s)\ntrailing"\n       Expected: deny\n       Got: {"hookSpecificOutput":{"permissionDecision":"allow"}}\n  PASS: after failure\n=========================================\n  Total:  2\n  Passed: 1\n  Failed: 1\n=========================================\n' "$_DANGER")"
+
+OUT_ML_CMD="$(print_failures "$FIXTURE_ML_CMD")"
+assert_eq "print_failures: column-0 lines of a multi-line Command kept, Expected/Got follow (repo#1555)" \
+    "$(printf '    FAIL: #3898: command-substitution inside a multi-line --body still denies\n         Command: gh issue create --body "safe intro\n  wrap $(%s)\n  trailing"\n         Expected: deny\n         Got: {"hookSpecificOutput":{"permissionDecision":"allow"}}' "$_DANGER")" \
+    "$OUT_ML_CMD"
+
+assert_contains "print_failures: the Got: verdict after a column-0 command line survives (repo#1555)" \
+    "$OUT_ML_CMD" 'Got: {"hookSpecificOutput":{"permissionDecision":"allow"}}'
+
+assert_not_contains "print_failures: indented PASS still terminates a block that reached column 0" \
+    "$OUT_ML_CMD" "PASS:"
+
+# A blank line inside the block (an empty heredoc body line in the command, or
+# a blank line inside a multi-line Got:) must not end it either.
+FIXTURE_BLANK="$(printf '  FAIL: heredoc case\n       Command: gh pr comment 1 --body "$(cat <<EOF\nfirst\n\nEOF\n)"\n       Expected: allow\n       Got: line one of the verdict\n\nline three of the verdict\n  PASS: next case\n')"
+OUT_BLANK="$(print_failures "$FIXTURE_BLANK")"
+assert_contains "print_failures: lines after a blank line inside the block are kept" \
+    "$OUT_BLANK" "Got: line one of the verdict"
+assert_contains "print_failures: a multi-line Got: is kept past its own blank line" \
+    "$OUT_BLANK" "line three of the verdict"
+assert_not_contains "print_failures: indented PASS still terminates a block that crossed a blank line" \
+    "$OUT_BLANK" "PASS:"
+
+# Dropping the column-0 stop must not let a block run past the case lines and
+# summary labels of the suites that print them at column 0
+# (test-shell-wrapper.sh; test-handoff-preflight.sh, test-update-tools-squad.sh).
+OUT_COL0_PASS="$(print_failures "$(printf 'PASS: ok case\nFAIL: failing case -> [x]\n       detail line\nPASS: after failure\nPASS: another\n')")"
+assert_eq "print_failures: a column-0 PASS case line still terminates the block" \
+    '  FAIL: failing case -> [x]
+         detail line' "$OUT_COL0_PASS"
+
+OUT_COL0_SUM="$(print_failures "$(printf '  PASS: ok case\n  FAIL: last case\n       expected [x], got [y]\n\n==============================\nPassed: 1\nFailed: 1\nTotal:  2\n==============================\n')")"
+if [[ "$OUT_COL0_SUM" != *"Passed:"* && "$OUT_COL0_SUM" != *"Failed:"* && "$OUT_COL0_SUM" != *"Total:"* ]]; then
+    ok "print_failures: column-0 summary labels (Passed:/Failed:/Total:) still end the block"
+else
+    no "print_failures: column-0 summary labels (Passed:/Failed:/Total:) still end the block" \
+        "got: $OUT_COL0_SUM"
+fi
+
+# The summary's `=====` frame and the blank line a suite prints before it are
+# held back, not printed after a last-case FAIL — whether the labels that
+# follow them are indented (most suites) or at column 0 (handoff-preflight).
+assert_eq "print_failures: last-case FAIL is not followed by the blank + ===== summary frame" \
+    '    FAIL: last case
+         expected [x], got [y]' "$OUT_COL0_SUM"
+OUT_FRAME="$(print_failures "$(printf '  FAIL: only case\n       Got: x\n\n=========================================\n  Total:  1\n  Passed: 0\n  Failed: 1\n=========================================\n')")"
+assert_eq "print_failures: indented summary: blank + ===== frame held back before Total:" \
+    '    FAIL: only case
+         Got: x' "$OUT_FRAME"
+
+# ...but only because more of the block did NOT follow. An `=`-only line that
+# sits INSIDE a multi-line value is kept: nothing but a case line or a summary
+# label may end a block (a bare `^=+$` stop would re-create repo#1555 for
+# any heredoc body carrying a setext-style underline).
+OUT_EQUALS="$(print_failures "$(printf '  FAIL: markdown heredoc\n       Command: gh issue create --body "$(cat <<EOF\nTitle\n=====\n\nEOF\n)"\n       Expected: allow\n       Got: {"hookSpecificOutput":{"permissionDecision":"deny"}}\n  PASS: next\n')")"
+assert_contains "print_failures: an =-only line inside a multi-line value is kept" \
+    "$OUT_EQUALS" "Title
+  ====="
+assert_contains "print_failures: the Got: verdict after an =-only line survives" \
+    "$OUT_EQUALS" 'Got: {"hookSpecificOutput":{"permissionDecision":"deny"}}'
+
+# A held-back line belongs to the block it followed: when the next case line is
+# itself a FAIL, the blank between the two blocks is dropped, not emitted ahead
+# of the new block's first detail line.
+OUT_TWO_FAILS="$(print_failures "$(printf '  FAIL: first\n       Got: a\n\n  FAIL: second\n       Got: b\n  PASS: next\n')")"
+assert_eq "print_failures: a blank held back at a block's end is not leaked into the next FAIL block" \
+    '    FAIL: first
+         Got: a
+    FAIL: second
+         Got: b' "$OUT_TWO_FAILS"
+
+# ---------------------------------------------------------------------------
 echo "-- gd4_aggregate_suite: guard-suite part aggregation (#1276) --"
 
 # The sharded guard suite's parts are folded into ONE breakdown row by

@@ -1,0 +1,9 @@
+Matching Defaults entries for alice on testhost:
+    env_reset, mail_badpass,
+    secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/sbin\:/usr/bin\:/sbin\:/bin
+
+User alice may run the following commands on testhost:
+    (ALL : ALL) ALL
+    (ALL) NOPASSWD: ALL
+    (ALL) NOPASSWD: /bin/launchctl, /usr/bin/pkill, /usr/sbin/spctl,
+        /usr/bin/renice

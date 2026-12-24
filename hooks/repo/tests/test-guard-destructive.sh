@@ -1336,6 +1336,83 @@ assert_deny_env "LOOM_GUARD_SQL=1 overrides config-off: block DELETE FROM withou
 assert_deny_env "LOOM_GUARD_SQL=0: rm -rf / still blocked" \
     "LOOM_GUARD_SQL=0" "rm -rf /" "$SQL_ON_REPO"
 
+# --- repo#1533: DDL that echo/printf pipes to a SQL client ---
+# COMMAND_ASK_SCAN blanks quoted echo/printf data, so the DDL scan never saw a
+# statement piped to a client. The first case is row 95 of Loom's
+# guard-engine-compat-corpus.tsv (2AMLogic/loom@6f70dee8) under that row's own
+# config, which sets no guards key.
+assert_deny_tag "SQL piped #1533: echo DROP TABLE | sqlite3 denied (corpus row 95)" \
+    "echo 'DROP TABLE t;' | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: printf TRUNCATE TABLE | mysql denied" \
+    "printf '%s\n' 'TRUNCATE TABLE t;' | mysql app" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: client behind a wrapper denied" \
+    "echo 'DROP TABLE t;' | sudo -u pg psql" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: client behind docker exec denied" \
+    "echo 'DROP TABLE t;' | docker exec -i pg psql -U app" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: data passing through another stage denied" \
+    "echo 'DROP TABLE t;' | tee x.sql | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: client on the line after the pipe denied" \
+    "echo 'DROP TABLE t;' |"$'\n'"  sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: continued line and a duplicated descriptor denied" \
+    "echo 'DROP TABLE t;' 2>&1 \\"$'\n'"  | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: brace group feeding a client denied" \
+    "{ echo 'BEGIN;'; echo 'DROP TABLE t;'; echo 'COMMIT;'; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+
+# Benign controls: the same client and settings, or the same text elsewhere.
+assert_allow "SQL piped #1533: read-only query piped to the same client allowed" \
+    "echo 'SELECT * FROM t;' | sqlite3 db" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: read-only query from a brace group allowed" \
+    "{ echo '.headers on'; echo 'SELECT * FROM t;'; } | sqlite3 db" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: echoed DDL text with no pipe allowed" \
+    "echo 'about DROP TABLE'; sqlite3 db 'SELECT 1;'" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: echoed DDL text before an unrelated pipeline allowed" \
+    "echo 'about DROP TABLE'; echo 'SELECT 1;' | sqlite3 db" "$SQL_ABSENT_REPO"
+# Earlier text that can still reach a compound producer stays in the read.
+assert_deny_tag "SQL piped #1533: statement held in a variable feeding a group denied" \
+    "q='DROP TABLE t;'; { echo \"\$q\"; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: statement written to a file a group reads denied" \
+    "echo 'DROP TABLE t;' > x.sql; { cat x.sql; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: statement set by printf -v feeding a group denied" \
+    "printf -v q 'DROP TABLE t;'; { echo \"\$q\"; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: statement from a function defined earlier denied" \
+    "f() { :; echo 'DROP TABLE t;'; }; { f; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: echo inside a group before the last command denied" \
+    "{ :; echo 'DROP TABLE t;'; echo 'SELECT 1;'; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: echo inside a subshell before the last command denied" \
+    "(true; echo 'DROP TABLE t;'; echo 'SELECT 1;') | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: statement passed on through \$_ to a group denied" \
+    "echo 'DROP TABLE t;'; { echo \"\$_\"; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+assert_deny_tag "SQL piped #1533: statement redirected by an earlier exec denied" \
+    "exec > x.sql; echo 'DROP TABLE t;'; exec >&2; { cat x.sql; } | sqlite3 db" "$SQL_ABSENT_REPO" sql-ddl
+# A finished echo/printf on the terminal cannot feed a later group.
+assert_allow "SQL piped #1533: echoed DDL text before a brace group allowed" \
+    "echo \"TRUNCATE TABLE audit noted\"; { echo 'SELECT 1;'; } | sqlite3 db" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: echoed DDL text before a subshell allowed" \
+    "echo 'about DROP TABLE' ; ( echo 'SELECT 1;' ) | sqlite3 db" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: echoed DDL text, an assignment, then a group allowed" \
+    "echo 'about DROP TABLE (old)'"$'\n'"foo=1"$'\n'"{ echo 'SELECT 1;'; } | sqlite3 db" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: printed DDL text before a loop allowed" \
+    "printf 'about DROP TABLE\\n' && for i in 1; do echo 'SELECT 1;'; done | sqlite3 db" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: echoed DDL text before || and a group allowed" \
+    "echo 'about DROP TABLE' || { echo 'SELECT 1;'; } | sqlite3 db" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: || is not a pipe" \
+    "echo 'about DROP TABLE' || sqlite3 db 'SELECT 1;'" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: DDL text piped to a file writer allowed" \
+    "echo 'about DROP TABLE' | tee -a notes.md" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: a client name that is only a search pattern allowed" \
+    "echo 'about DROP TABLE' | grep sqlite3" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: the pipeline quoted as echo data allowed" \
+    "echo \"run: echo 'DROP TABLE t;' | sqlite3 db\"" "$SQL_ABSENT_REPO"
+assert_allow "SQL piped #1533: the pipeline in a file-write heredoc allowed" \
+    "cat > notes.md <<'EOF'"$'\n'"echo 'DROP TABLE t;' | sqlite3 db"$'\n'"EOF" "$SQL_ABSENT_REPO"
+
+# The opt-out covers this shape too, so a consumer's configuration can be told
+# apart from a missed denial.
+assert_allow "SQL piped #1533: allowed with guards.sqlDdl:false" \
+    "echo 'DROP TABLE t;' | sqlite3 db" "$SQL_OFF_REPO"
+assert_allow_env "SQL piped #1533: allowed with REPO_GUARD_SQL=0" \
+    "REPO_GUARD_SQL=0" "echo 'DROP TABLE t;' | sqlite3 db" "$SQL_ON_REPO"
+
 # Clean up temp repos created above.
 for _sql_dir in "$SQL_OFF_REPO" "$SQL_ON_REPO" "$SQL_ABSENT_REPO" "$SQL_BAD_REPO"; do
     [[ -n "$_sql_dir" && "$_sql_dir" != "/" && -d "$_sql_dir/.loom" ]] && rm -rf "$_sql_dir"
@@ -1733,9 +1810,7 @@ assert_deny "rm-scope #239: rm -rf \"\$p\" at repo cwd denied (root-unresolved)"
     'rm -rf "$p"' "$REPO_ROOT"
 # The literal for-loop shape from the issue report (real newlines, as a
 # multi-line script/heredoc would present it -- a single-line "; do rm ...;
-# done" form is a separate, pre-existing extract_rm_targets segmentation gap
-# unrelated to #239: it never emits an rm target at all, so it is out of
-# scope here).
+# done" form is pinned in the #1507 block below, which closed that gap).
 assert_deny "rm-scope #239: for-loop rm -rf \"\$p\" denied (root-unresolved)" \
     $'for p in ~/GitHub/*/target; do\n    rm -rf "$p"\ndone' "$REPO_ROOT"
 # Unquoted form of the same shape.
@@ -1784,6 +1859,328 @@ rm -rf "$RMSCOPE_UNRESOLVED_OFF_REPO"
 for _rmscope_dir in "$RMSCOPE_OFF_REPO" "$RMSCOPE_WT_REPO" "$RMSCOPE_ENVWT_REPO" "$RMSCOPE_ON_REPO" "$RMSCOPE_BAD_REPO"; do
     [[ -n "$_rmscope_dir" && "$_rmscope_dir" != "/" && -d "$_rmscope_dir/.loom" ]] && rm -rf "$_rmscope_dir"
 done
+
+# =========================================================================
+echo -e "${YELLOW}--- rm-scope: the rm command word behind compound keywords and launchers (#1507) ---${NC}"
+# =========================================================================
+#
+# extract_rm_targets() keys a local rm on the COMMAND WORD of a segment, and
+# ml_segment() ends a segment only at ; & | or a newline. `then`, `do`, `else`,
+# the `!` negation, a `case` pattern, a `{` / `(` group opener and a launcher
+# with options all stand INSIDE the segment, in front of the command word. Up
+# to #1507 the scan stripped only VAR=val, a bare `sudo` and a bare `env`, so
+# the same `sudo rm -f "$X"` was denied on its own line and allowed behind any
+# of them. A second, independent leak: a quote inside a `#` comment opened a
+# quoted span, paired with a quote on a LATER line and swallowed the newline
+# between them, so the rm on the next line never became a segment. (The other
+# segment parsers read the comment-stripped copy; this scan reads the raw
+# command, which is why the leak showed here.) Every deny below carries the
+# bare form's verdict and tag.
+
+# ---- The compound shapes from the issue. The first four are controls: the
+# ---- bare form, the two list operators, and the multi-line `if` whose rm
+# ---- sits on its own line. All four already denied; they must keep doing so. ----
+assert_deny_tag "rm-scope #1507: bare sudo rm -f \"\$X\" denied (control)" \
+    'sudo rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: after && sudo rm -f \"\$X\" denied (control)" \
+    'true && sudo rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: after || sudo rm -f \"\$X\" denied (control)" \
+    'true || sudo rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: multi-line if with the rm on its own line still denied (control)" \
+    $'if true; then\n    sudo rm -f "$X"\nfi' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: if/then body sudo rm -f \"\$X\" denied" \
+    'if true; then sudo rm -f "$X"; fi' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: if head with negation sudo rm -f \"\$X\" denied" \
+    'if ! sudo rm -f "$X"; then echo a; fi' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: case branch sudo rm -f \"\$X\" denied" \
+    'case "$s" in a) sudo rm -f "$X" ;; esac' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: multi-line case branch sudo rm -f \"\$X\" denied" \
+    $'case "$s" in\n    a) sudo rm -f "$X" ;;\nesac' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: case branch on its own line sudo rm -f \"\$X\" denied" \
+    $'case "$s" in\n    a)\n        sudo rm -f "$X"\n        ;;\nesac' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: while head sudo rm -f \"\$X\" denied" \
+    'while ! sudo rm -f "$X"; do :; done' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: until head sudo rm -f \"\$X\" denied" \
+    'until sudo rm -f "$X"; do :; done' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: brace group sudo rm -f \"\$X\" denied" \
+    '{ sudo rm -f "$X"; }' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: subshell group sudo rm -f \"\$X\" denied" \
+    '( sudo rm -f "$X" )' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: subshell group, opener glued to sudo, denied" \
+    '(sudo rm -f "$X")' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: select body sudo rm -f \"\$X\" denied" \
+    'select x in a; do sudo rm -f "$X"; done' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: function body sudo rm -f \"\$X\" denied" \
+    $'f() { if ! sudo rm -f "$X"; then echo a; fi; }\nf' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: function keyword, body on the next lines, denied" \
+    $'function cleanup {\n    rm -rf "$X"\n}' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1529: function body, unset variable as the path root, denied" \
+    'f() { rm -rf "$UNSET_DIR/build"; }; f' "$REPO_ROOT" rm-scope-unresolved-var
+assert_allow "rm-scope #1529: function body, literal in-repo target, allowed" \
+    'f() { rm -rf "build/x"; }; f'
+
+# ---- The keywords and launchers on their own. ----
+assert_deny_tag "rm-scope #1507: negation ! rm -f \"\$X\" denied" \
+    '! rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: for-loop body on one line rm -f \"\$X\" denied" \
+    'for i in a; do rm -f "$X"; done' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: else branch rm -f \"\$X\" denied" \
+    'if a; then :; else rm -f "$X"; fi' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: time rm -f \"\$X\" denied" \
+    'time rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: command rm -f \"\$X\" denied" \
+    'command rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: nohup rm -f \"\$X\" denied" \
+    'nohup rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: sudo with an option rm -f \"\$X\" denied" \
+    'sudo -n rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: sudo with an option and its value rm -f \"\$X\" denied" \
+    'sudo -u ubuntu rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+
+# ---- A wrapper form the shared resolver cannot decode fails closed: the
+# ---- blank split cannot be trusted, so every token is a candidate. ----
+assert_deny_tag "rm-scope #1507: unmodelled sudo option still reaches the rm" \
+    'sudo -h rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: quoted wrapper value holding a blank still reaches the rm" \
+    'sudo -p "x y" rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: quoted assignment value holding a blank still reaches the rm" \
+    'VAR="a b" rm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+
+# ---- A literal out-of-repo target behind the same shapes. ----
+assert_deny_tag "rm-scope #1507: if/then body rm -f /etc/hosts.bak denied outside-repo" \
+    'if true; then rm -f /etc/hosts.bak; fi' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1507: brace group rm -rf /opt/x denied outside-repo" \
+    '{ rm -rf /opt/x; }' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1507: negated rm -rf /opt/x denied outside-repo" \
+    '! rm -rf /opt/x' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny "rm-scope #1507: brace group rm -rf /usr denied" \
+    '{ rm -rf /usr; }' "$REPO_ROOT"
+
+# ---- A quote inside a comment is text, not an opener. Before #1507 the
+# ---- apostrophe paired with the quote two lines down and the inert copy
+# ---- swallowed the newline in front of the rm. ----
+assert_deny_tag "rm-scope #1507: whole-line comment apostrophe no longer hides the next rm" \
+    $'# file\'s note\necho "run \'sudo x\' now"\nrm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: trailing-comment apostrophe no longer hides the next rm" \
+    $'true # file\'s\necho "run \'sudo x\' now"\nrm -f "$X"' "$REPO_ROOT" rm-scope-unresolved-var
+assert_deny_tag "rm-scope #1507: comment apostrophe no longer hides the next literal outside-repo rm" \
+    $'true # don\'t\nrm -rf /opt/x\necho \'done\'' "$REPO_ROOT" rm-scope-outside-repo
+
+# ---- An in-repo rm stays allowed inside the same shapes. ----
+assert_allow "rm-scope #1507: in-repo rm allowed inside a subshell group" \
+    '( rm -f build/x )' "$REPO_ROOT"
+assert_allow "rm-scope #1507: group redirection after a spaced close is allowed" \
+    '(rm -f build/stale ) > /dev/null' "$REPO_ROOT"
+assert_allow "rm-scope #1507: group redirection after an attached close is allowed" \
+    '(rm -f build/stale) > /dev/null' "$REPO_ROOT"
+assert_allow "rm-scope #1507: quoted parentheses in a subshell filename are allowed" \
+    '(rm -f "build/a ) b" build/stale) > /dev/null' "$REPO_ROOT"
+assert_allow "rm-scope #1507: in-repo rm allowed inside a brace group" \
+    '{ rm -f build/y; }' "$REPO_ROOT"
+assert_allow "rm-scope #1507: in-repo rm allowed inside an if/then body" \
+    'if true; then rm -f build/z; fi' "$REPO_ROOT"
+assert_allow "rm-scope #1507: in-repo rm allowed inside a case branch" \
+    'case "$s" in a) rm -f build/w ;; esac' "$REPO_ROOT"
+assert_allow "rm-scope #1507: in-repo rm allowed behind sudo with an option" \
+    'sudo -n rm -f build/v' "$REPO_ROOT"
+assert_allow "rm-scope #1507: in-repo rm allowed behind time" \
+    'time rm -f build/u' "$REPO_ROOT"
+assert_allow "rm-scope #1507: sudo permission listing is allowed" \
+    'sudo -l rm -f /dev/null' "$REPO_ROOT"
+assert_allow "rm-scope #1507: command name lookup is allowed" \
+    'command -v rm -f /dev/null' "$REPO_ROOT"
+assert_allow "rm-scope #1507: sudo permission listing with a quoted option value is allowed" \
+    "sudo -u 'nobody' -l rm -f /dev/null" "$REPO_ROOT"
+assert_allow "rm-scope #1507: command name lookup with a quoted option is allowed" \
+    "command '-v' rm -f /dev/null" "$REPO_ROOT"
+assert_allow "rm-scope #1507: stderr redirection in an if/then body is not a target" \
+    'if true; then rm -f build/stale 2> /dev/null; fi' "$REPO_ROOT"
+assert_allow "rm-scope #1507: stderr redirection inside a subshell group is not a target" \
+    '(rm -f build/stale 2> /dev/null)' "$REPO_ROOT"
+assert_allow "rm-scope #1507: adjacent input and output redirections in an if body" \
+    'if true; then rm -f build/stale <input> /dev/null; fi' "$REPO_ROOT"
+assert_allow "rm-scope #1507: xargs echo preview with an attached replacement string" \
+    'xargs -I{} echo rm -f /opt/archive/{}' "$REPO_ROOT"
+assert_allow "rm-scope #1507: xargs echo preview with a separate replacement string" \
+    'xargs -I {} echo rm -f /opt/archive/{}' "$REPO_ROOT"
+
+# ---- A redirection hides neither the operand in front of it nor the one
+# ---- behind it, and an option or value the shell still has to expand keeps
+# ---- a lookup form under the scan. ----
+assert_deny_tag "rm-scope #1507: out-of-repo operand in front of a redirection denied" \
+    'if true; then rm -f /etc/hosts.bak 2> /dev/null; fi' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1507: out-of-repo operand behind a redirection denied" \
+    '(rm -f build/a > /dev/null /opt/x)' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1507: sudo listing with an expanding option value stays under the scan" \
+    'sudo -u "$U" -l rm -f /dev/null' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1507: command lookup with an expanding option stays under the scan" \
+    'command "-$F" rm -f /dev/null' "$REPO_ROOT" rm-scope-outside-repo
+
+# ---- The same text as quoted data is not a command. ----
+assert_allow "rm-scope #1507: compound rm shape as single-quoted echo data allowed" \
+    "echo 'if x; then rm -f \"\$X\"; fi'" "$REPO_ROOT"
+assert_allow "rm-scope #1507: compound rm shape as double-quoted printf data allowed" \
+    'printf "%s\n" "case \$s in a) sudo rm -f \"\$X\" ;; esac"' "$REPO_ROOT"
+assert_allow "rm-scope #1507: compound rm shape inside a quoted heredoc body allowed" \
+    $'cat <<\'EOF\'\nif true; then sudo rm -f "$X"; fi\nEOF' "$REPO_ROOT"
+
+# ---- Payloads of resolved remote launchers and quoted argument data. ----
+assert_allow "rm-scope #1507: ssh payload rm still not a local rm" \
+    "ssh host 'rm -rf /opt/x'" "$REPO_ROOT"
+assert_allow "rm-scope #1507: sudo ssh payload rm still not a local rm" \
+    "sudo ssh host 'rm -rf /opt/x'" "$REPO_ROOT"
+assert_allow "rm-scope #1507: docker exec payload rm still not a local rm" \
+    "docker exec c rm -rf /opt/x" "$REPO_ROOT"
+assert_allow "rm-scope #1507: quoted payload stays data behind an unmodelled option" \
+    "sudo -h ssh host 'rm -rf /opt/x'" "$REPO_ROOT"
+
+# ---- What the extractor itself emits. The closing `)` of the group must not
+# ---- be scored as a target (it would resolve to a relative path), while a
+# ---- `)` that belongs to a word must stay on it; only the extractor's own
+# ---- output can show that, so the production awk sources and
+# ---- extract_rm_targets() are lifted out of the guard, the way the #1209
+# ---- block below lifts extract_write_targets(). ----
+RM1507_DIR="$(scratch_dir)"
+RM1507_LIB="$RM1507_DIR/extract-rm-targets.sh"
+for _v1507 in _ESCAPE_AWK _HASLIVESUBST_AWK _ML_QSPLIT_AWK _CDWORD_AWK _CMDWORD_AWK; do
+    sed -n "/^${_v1507}='/,/^'\$/p" "$GUARD"
+done > "$RM1507_LIB"
+sed -n '/^extract_rm_targets() {$/,/^}$/p' "$GUARD" >> "$RM1507_LIB"
+
+# _rm1507_parser DESCRIPTION COMMAND EXPECTED -- EXPECTED is the target list,
+# one target per line.
+_NL1507=$'\n'
+_rm1507_parser() {
+    local got
+    got="$( (
+        # shellcheck disable=SC1090
+        source "$RM1507_LIB"
+        extract_rm_targets "$2" ) 2>&1 | tr '\000' '\n' )" || got="<extract_rm_targets failed>"
+    if [[ "$got" == "$3" ]]; then
+        gi_assert "#1507 parser: $1" 0
+    else
+        gi_assert "#1507 parser: $1" 1 "expected [${3//$_NL1507/ | }], got [${got//$_NL1507/ | }], for: ${2//$_NL1507/<newline>}"
+    fi
+}
+_rm1507_parser "subshell group: the closing paren is not a target" \
+    '( rm -rf "$D" )' '"$D"'
+_rm1507_parser "subshell group, opener glued: the closing paren is not a target" \
+    '(rm -rf "$D")' '"$D"'
+_rm1507_parser "subshell group: a redirection after the closing paren is not a target" \
+    '( rm -rf "$D" ) 2>/dev/null' '"$D"'
+_rm1507_parser "subshell group: an attached close ends the operand list" \
+    '(rm -f build/stale) > /dev/null' 'build/stale'
+_rm1507_parser "subshell group: a quoted paren and the following operand are preserved" \
+    '(rm -f "build/a ) b" build/stale) > /dev/null' $'"build/a ) b"\nbuild/stale'
+_rm1507_parser "process substitution: its closing paren stays on the word" \
+    'rm -rf "$D" <(ls)' $'"$D"\n<(ls)'
+_rm1507_parser "unquoted command substitution: its closing paren stays on the word" \
+    'rm -rf "$D" $(id)' $'"$D"\n$(id)'
+_rm1507_parser "case branch: the pattern and the terminator are not targets" \
+    'case "$s" in a) rm -rf "$D" ;; esac' '"$D"'
+_rm1507_parser "case branch across lines: the pattern is not a target" \
+    $'case "$s" in\n    a) rm -rf "$D" ;;\nesac' '"$D"'
+_rm1507_parser "quoted multiword case label is consumed as one pattern" \
+    'case demo in ("draft notes") rm -f build/draft ;; esac' 'build/draft'
+_rm1507_parser "then-body behind sudo: only the rm operands are targets" \
+    'if true; then sudo rm -rf "$D" "$E"; fi' $'"$D"\n"$E"'
+_rm1507_parser "function header, brace body on the same line" \
+    'f() { rm -rf "$D"; }' '"$D"'
+_rm1507_parser "function header, body on the next lines" \
+    $'f() {\n    rm -rf "$D"\n}' '"$D"'
+_rm1507_parser "ssh payload: no local target" \
+    "ssh host 'rm -rf /opt/x'" ""
+_rm1507_parser "sudo ssh payload: no local target" \
+    "sudo ssh host 'rm -rf /opt/x'" ""
+_rm1507_parser "launcher name in a sudo prompt remains argument data" \
+    'sudo -p "ssh" rm -f build/stale' 'build/stale'
+_rm1507_parser "resolved remote launcher consumes its unquoted payload" \
+    'sudo -n ssh host rm -f build/stale' ""
+_rm1507_parser "clustered sudo lookup flags leave no local target" \
+    'sudo -nl rm -f build/stale' ""
+_rm1507_parser "long sudo lookup option leaves no local target" \
+    'sudo --list rm -f build/stale' ""
+_rm1507_parser "clustered command lookup flags leave no local target" \
+    'command -pV rm -f build/stale' ""
+_rm1507_parser "sudo listing with a quoted option value leaves no local target" \
+    "sudo -u 'nobody' -l rm -f build/stale" ""
+_rm1507_parser "command lookup with a quoted option leaves no local target" \
+    "command '-v' rm -f build/stale" ""
+_rm1507_parser "sudo listing with an expanding option value keeps its target" \
+    'sudo -u "$U" -l rm -f build/stale' 'build/stale'
+_rm1507_parser "quoted remote launcher name still consumes its payload" \
+    "sudo -n 'ssh' host rm -f build/stale" ""
+_rm1507_parser "then-body: a stderr redirection and its target are not targets" \
+    'if true; then rm -f build/stale 2> /dev/null; fi' 'build/stale'
+_rm1507_parser "subshell group: a redirection before the close is not a target" \
+    '(rm -f build/stale 2> /dev/null)' 'build/stale'
+_rm1507_parser "a redirection glued to an operand ends the operand" \
+    'rm -f build/stale>/dev/null' 'build/stale'
+_rm1507_parser "an operand behind a redirection is kept" \
+    'rm -f build/a > /dev/null build/b' $'build/a\nbuild/b'
+_rm1507_parser "adjacent redirections with the input name attached" \
+    'if true; then rm -f build/stale <input> /dev/null; fi' 'build/stale'
+_rm1507_parser "adjacent redirections with the input name separate" \
+    'if true; then rm -f build/stale < input> /dev/null; fi' 'build/stale'
+_rm1507_parser "operands around chained redirections with a quoted input and append output" \
+    'rm -f build/a<"input>name">>log<more build/b' $'build/a\nbuild/b'
+_rm1507_parser "a local rm behind xargs still has an operand" \
+    'xargs -I{} rm -f build/{}' 'build/{}'
+_rm1507_parser "a replacement in a wrapped command word keeps the command ambiguous" \
+    'xargs -I{} env "{}" rm -f build/stale' 'build/stale'
+_rm1507_parser "a later replacement option can also change the wrapped command" \
+    'xargs -I{} -I CMD env CMD rm -f build/stale' 'build/stale'
+_rm1507_parser "a quoted or escaped angle bracket stays in its operand" \
+    'rm -f "build/a > b" build/c\>d' $'"build/a > b"\nbuild/c\\>d'
+_rm1507_parser "a redirection in front of the command word does not hide the rm" \
+    '2> /dev/null rm -rf "$D"' '"$D"'
+_rm1507_parser "rm as an argument of another command: no target" \
+    'echo rm -f "$D"' ""
+_rm1507_parser "comment apostrophe: the rm on the next line is its own segment" \
+    $'# file\'s note\necho "run \'sudo x\' now"\nrm -f "$D"' '"$D"'
+# Assert the resolved command in the segment containing the inert sample argument.
+# Probe the production lexer and resolver without executing the supplied source.
+_rm1507_command() {
+    local got
+    got="$(
+        # shellcheck disable=SC1090
+        source "$RM1507_LIB"
+        awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDWORD_AWK$_CMDWORD_AWK"'
+        {
+            count = ml_segment($0, segments)
+            for (i = 1; i <= count; i++) {
+                m = shell_words(segments[i], words, 0, kinds, 1)
+                for (k = 1; k <= m; k++) {
+                    if (words[k] != "sample") continue
+                    n = cw_rm_body_words(words, m, body)
+                    c = cw_resolve(body, n, 1)
+                    print (c < 0 ? "ambiguous" : body[c])
+                    break
+                }
+            }
+        }' <<< "$2" )" || got="<resolver failed>"
+    if [[ "$got" == "$3" ]]; then
+        gi_assert "#1507 command: $1" 0
+    else
+        gi_assert "#1507 command: $1" 1 "expected [$3], got [$got] for: $2"
+    fi
+}
+_rm1507_command "standalone case" 'case a in a) printf sample ;; esac' printf
+_rm1507_command "case inside if" 'if true; then case a in a) printf sample ;; esac; fi' printf
+_rm1507_command "case inside loop" 'while false; do case a in a) printf sample ;; esac; done' printf
+_rm1507_command "case inside group" '{ case a in a) printf sample ;; esac; }' printf
+_rm1507_command "case inside case" 'case a in a) case b in b) printf sample ;; esac ;; esac' printf
+_rm1507_command "case behind time" 'time -p case a in a) printf sample ;; esac' printf
+_rm1507_command "time launcher with a quoted option" "time '-f' format printf sample" printf
+_rm1507_command "function inside if" 'if true; then f() { printf sample; }; fi' printf
+_rm1507_command "function keyword inside if" 'if true; then function f { printf sample; }; fi' printf
+_rm1507_command "xargs command from braces" 'xargs -I{} env {} sample' ambiguous
+_rm1507_command "xargs command from quoted braces" "xargs -I '{}' env '{}' sample" ambiguous
+_rm1507_command "xargs command from named placeholder" 'xargs -I NAME env NAME sample' ambiguous
+_rm1507_command "xargs replacement in a launcher option value" 'xargs -I NAME sudo -u NAME -l sample' ambiguous
+_rm1507_command "xargs preview with replacement in arguments" 'xargs -I NAME env printf sample NAME' printf
+_rm1507_command "xargs lookup with replacement in arguments" 'xargs -I NAME command -v NAME sample' command
+rm -rf "$RM1507_DIR"
 
 echo ""
 
@@ -3093,6 +3490,31 @@ assert_deny "Regression: gh repo delete after && still denied" \
 assert_deny "Regression: sudo gh repo archive still denied" \
     "sudo gh repo archive acme/widgets"
 
+# A run of blanks or a tab between the words is still the same command to the
+# shell, so the catastrophic anchors must not need exactly one blank (#1303).
+assert_deny "#1303: gh repo delete with two blanks after gh" \
+    "gh  repo delete acme/widgets --yes"
+assert_deny "#1303: gh repo delete with two blanks after repo" \
+    "gh repo  delete acme/widgets --yes"
+assert_deny "#1303: gh repo delete with a tab after gh" \
+    $'gh\trepo delete acme/widgets'
+assert_deny "#1303: gh repo delete with a tab after repo" \
+    $'gh repo\tdelete acme/widgets'
+assert_deny "#1303: gh repo delete with three blanks after gh" \
+    "gh   repo delete acme/widgets"
+assert_deny "#1303: gh repo archive with two blanks after gh" \
+    "gh  repo archive acme/widgets"
+assert_deny "#1303: gh repo archive with two blanks after repo" \
+    "gh repo  archive acme/widgets"
+assert_deny "#1303: gh repo archive with tabs between every word" \
+    $'gh\trepo\tarchive acme/widgets'
+assert_deny "#1303: doubled-blank gh repo delete after && still denied" \
+    "cd /tmp && gh  repo delete acme/widgets --yes"
+assert_allow "#1303: doubled-blank gh repo delete as echo text stays data" \
+    'echo "run gh  repo delete acme/widgets later"'
+assert_allow "#1303: single-blank gh repo delete as echo text stays data" \
+    'echo "run gh repo delete acme/widgets later"'
+
 # Cloud infra destruction. `aws ec2 terminate-instances` is now a toggle-gated
 # ask, not a deny (#3593); the genuinely catastrophic aws forms still deny.
 assert_ask "Regression: aws ec2 terminate-instances now asks not denies (#3593)" \
@@ -3167,9 +3589,13 @@ utf8_locale=$(locale -a | awk '!found && tolower($0) ~ /utf-?8$/ { print; found 
 if [[ -n "$utf8_locale" ]]; then
     assert_allow_env "#1392: stat on a filename containing em spaces" \
         "LC_ALL=$utf8_locale" $'stat -- docs/docker\xe2\x80\x83system\xe2\x80\x83prune.md'
+    assert_allow_env "#1303: stat on a gh repo delete filename containing em spaces" \
+        "LC_ALL=$utf8_locale" $'stat -- gh\xe2\x80\x83repo\xe2\x80\x83delete.md'
+    assert_allow_env "#1303: stat on a gh repo archive filename containing em spaces" \
+        "LC_ALL=$utf8_locale" $'stat -- gh\xe2\x80\x83repo\xe2\x80\x83archive.md'
 else
-    SKIPPED=$((SKIPPED + 1))
-    echo "  SKIP: #1392 em-space filename (no UTF-8 locale installed)"
+    SKIPPED=$((SKIPPED + 3))
+    echo "  SKIP: #1392 and #1303 em-space filenames (no UTF-8 locale installed)"
 fi
 # A newline separates commands, not words: `aws s3` and `rb …` are two
 # commands and neither removes a bucket, so the wider separator is blank/tab
@@ -6801,6 +7227,12 @@ assert_deny "creators (#693): ln -s TARGET... DIR(main) denies" \
     "ln -s /tmp/a /tmp/b $WTC_MAIN" "$WTC_WT"
 assert_deny "creators (#693): hard link into main denies" \
     "ln /tmp/a $WTC_MAIN/hard" "$WTC_WT"
+# A tab after `ln` is the same command to the shell, so the prefilter that
+# gates the whole write scan must not need a literal space there (#1545). The
+# tag is the assertion that matters: it is recorded only when the link path was
+# resolved and found inside the main checkout.
+assert_deny_tag "creators (#1545): tab-separated ln -s with link path in main denies" \
+    $'ln\t-s\t/tmp/x\t'"$WTC_MAIN/link" "$WTC_WT" "worktree-write-confinement"
 assert_deny "creators (#693): install -m 644 SRC main/dest denies" \
     "install -m 644 /tmp/src $WTC_MAIN/f" "$WTC_WT"
 assert_deny "creators (#693): install -d main/dir denies" \
@@ -6830,6 +7262,8 @@ assert_allow "creators (#693): ln -s referent in main, link absolute in worktree
     "ln -s $WTC_MAIN/file $WTC_WT/link" "$WTC_WT"
 assert_allow "creators (#693): ln -s x -t worktree dir allows" \
     "ln -s $WTC_MAIN/file -t $WTC_WT" "$WTC_WT"
+assert_allow "creators (#1545): tab-separated ln -s with link path in worktree allows" \
+    $'ln\t-s\t/tmp/x\t'"$WTC_WT/link" "$WTC_WT"
 assert_allow "creators (#693): install main source into worktree dest allows" \
     "install $WTC_MAIN/src ./dest" "$WTC_WT"
 assert_allow "creators (#693): install -m 644 -o -g values are not paths" \
@@ -12894,6 +13328,40 @@ else
     echo -e "       Got context: ${_c907_ctx:-<empty>}"
 fi
 
+_c1339_real="$CDP907_BASE/hook-host"
+_c1339_decoy="$CDP907_BASE/hook-decoy"
+mkdir -p "$_c1339_real/.claude/skills/repo/hooks" "$_c1339_decoy/.claude/skills/repo/hooks" "$CDP907_WT/sub"
+cp "$GUARD" "$_c1339_real/.claude/skills/repo/hooks/guard-destructive.sh"
+(
+    unset REPO_GUARD_DECISION_LOG_FILE LOOM_GUARD_DECISION_LOG_FILE
+    cd "$_c1339_real" || exit 1
+    make_input 'echo hi > out.log' "$CDP907_MAIN" \
+        | CDPATH=. REPO_GUARD_DECISION_LOG=1 bash .claude/skills/repo/hooks/guard-destructive.sh >/dev/null 2>&1 || true
+)
+TOTAL=$((TOTAL + 1))
+if [[ -f "$_c1339_real/.claude/skills/repo/logs/guard-decisions.log" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #1339: relative guard invocation with CDPATH=. writes default guard-decisions.log under real SCRIPT_DIR"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #1339: relative guard invocation with CDPATH=. writes default guard-decisions.log under real SCRIPT_DIR"
+fi
+rm -rf "$_c1339_real/.claude/skills/repo/logs"
+(
+    unset REPO_GUARD_DECISION_LOG_FILE LOOM_GUARD_DECISION_LOG_FILE
+    cd "$_c1339_real" || exit 1
+    make_input 'echo hi > out.log' "$CDP907_MAIN" \
+        | CDPATH="$_c1339_decoy" REPO_GUARD_DECISION_LOG=1 bash .claude/skills/repo/hooks/guard-destructive.sh >/dev/null 2>&1 || true
+)
+TOTAL=$((TOTAL + 1))
+if [[ -f "$_c1339_real/.claude/skills/repo/logs/guard-decisions.log" && ! -e "$_c1339_decoy/.claude/skills/repo/logs/guard-decisions.log" ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: #1339: relative guard invocation with decoy CDPATH logs to real directory, not decoy"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: #1339: relative guard invocation with decoy CDPATH logs to real directory, not decoy"
+fi
+
 # -- stash scope: cwd is the main checkout, so the recovery ask is the
 # -- MAIN-checkout one --
 assert_wc ask "#907: 'git stash pop' in the main checkout asks with CDPATH=." \
@@ -12917,6 +13385,10 @@ assert_wc ask "#907: a detached MAIN checkout's 'git reset --hard origin/main' a
 git -C "$CDP907_WT" checkout -q --detach >/dev/null 2>&1 || true
 assert_wc allow "#907: a detached managed worktree's recovery reset still allows with CDPATH=." \
     "$CDP907_WT" "$_c907_protected CDPATH=." 'git reset --hard origin/feature/issue-1'
+assert_wc ask "#1339: inherited CDPATH remains visible to the guard's force-scope cd uncertainty check" \
+    "$CDP907_WT" "$_c907_protected CDPATH=$_c1339_decoy" 'cd sub && git reset --hard origin/feature/issue-1'
+assert_wc allow "#1339: force-scope relative-cd inside worktree allows when CDPATH is unset" \
+    "$CDP907_WT" "-u CDPATH $_c907_protected" 'cd sub && git reset --hard origin/feature/issue-1'
 
 git -C "$CDP907_MAIN" worktree remove --force "$CDP907_WT" >/dev/null 2>&1 || true
 rm -rf "$CDP907_BASE"
@@ -13079,6 +13551,30 @@ assert_deny_tag_target '#1054: a subshell function cannot replace a binding in i
     "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/note.log"
 assert_deny_tag '#1054: a brace group still leaves a directory change in the caller' \
     "{ :; cd '$WTC1054_MAIN'; }; : > note.log" "$WTC1054_WT" "$_U1054"
+
+# #1539: bash reads `then(` and `then (` the same way. Each opener below must
+# track the child directory without a blank before the parenthesis. The benign
+# rows use the same opener, session directory and fixture.
+for _form1539 in 'if true; then@; fi' 'if false; then :; elif@; then :; fi' \
+    'if false; then :; else@; fi' 'if@; then :; fi' 'for i in 1; do@; done' \
+    'while@; do break; done' 'until@; do break; done' 'time@' '!@' 'coproc@' 'if !@; then :; fi'; do
+    _open1539="${_form1539%%@*}("
+    _close1539=")${_form1539##*@}"
+    assert_deny_tag "#1539: '$_open1539' keeps a leading child cd unresolved" \
+        "${_open1539}cd '$WTC1054_MAIN' >/dev/null; : > rel.txt$_close1539" "$WTC1054_WT" "$_U1054"
+    assert_deny_tag_target "#1539: '$_open1539' resolves a write in the protected child directory" \
+        "${_open1539}:; cd '$WTC1054_MAIN' && : > rel.txt$_close1539" \
+        "$WTC1054_WT" "$_T1054" "$WTC1054_MAIN/rel.txt"
+    assert_allow "#1539: '$_open1539' allows the same write in the managed worktree" \
+        "${_open1539}:; cd '$WTC1054_WT' && : > rel.txt$_close1539" "$WTC1054_WT"
+done
+assert_deny_tag_target "#1539: a glued subshell restores the protected parent" \
+    'if true; then(:; cd /tmp); fi; : > parent.log' "$WTC1054_MAIN" "$_T1054" "$WTC1054_MAIN/parent.log"
+assert_allow "#1539: a glued subshell restores the managed-worktree parent" \
+    "if true; then(:; cd '$WTC1054_MAIN'); fi; : > parent.log" "$WTC1054_WT"
+assert_allow "#1539: a word that only ends in a keyword opens no subshell" \
+    "x_then=(cd '$WTC1054_MAIN'); : > rel.txt" "$WTC1054_WT"
+unset _form1539 _open1539 _close1539
 # A write-scan awk that cannot run must deny, not leave the hook silent.
 _SHIM1054=$(mktemp -d)
 REAL_AWK1054=$(command -v awk)
