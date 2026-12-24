@@ -53,10 +53,13 @@
 #        (loom:building/loom:blocked) is currently present, proving the
 #        promotion landed and the issue has since progressed independent of
 #        the timeline read (#7299); or loom:issue is currently absent but the
-#        label timeline shows it WAS applied after the newest APPROVED
-#        comment and the issue has since legitimately progressed further,
-#        e.g. loom:issue -> loom:building or -> loom:blocked — nothing to
-#        reconcile in any of these cases, #6933).
+#        label timeline shows the promotion landed anyway — a `labeled
+#        loom:issue` event after the newest APPROVED comment (#6933) or no
+#        earlier than SAME_APPROVAL_WINDOW_S before it (#1572), or a `labeled
+#        loom:triage` event after that comment (#1572) — and the issue has
+#        since legitimately moved on, e.g. loom:issue -> loom:building, ->
+#        loom:blocked or -> loom:triage — nothing to reconcile in any of
+#        these cases).
 #        ALSO used for DECISION=ALREADY_ESCALATED (the issue carries
 #        loom:operator — a human already owns it, #6942).
 #   1  = usage or environment error (bad args, `gh`/`jq` missing, a required
@@ -80,6 +83,16 @@ set -uo pipefail
 
 ISSUE=""
 APPLY=0
+
+# A `labeled loom:issue` event this many seconds or less BEFORE the newest
+# APPROVED comment belongs to that same approval (#1572). Step 3b writes the
+# label first and posts the comment second, and the two gaps seen on #1533
+# were 2 s and 24 s; the margin is a chosen value that also covers a slow or
+# retried `gh` call between those two writes. A re-approval that follows an
+# earlier one inside the window, with its own label write lost, cannot be
+# told from a landed promotion and is left alone: Step 3b's own read-back is
+# what prevents that loss, and this backstop does not guess.
+SAME_APPROVAL_WINDOW_S=600
 
 usage() {
   echo "Usage: $0 --issue <n> [--apply]" >&2
@@ -234,6 +247,25 @@ fi
 # check the label timeline for a `labeled loom:issue` event that happened
 # AFTER the newest APPROVED comment: if one exists, the promotion landed and
 # this is not #6862's failure mode at all (#6933).
+#
+# "After the comment" alone is too strict (#1572). Step 3b writes the label
+# FIRST and comments second (header above), so in a healthy promotion the
+# label event predates its comment by however long the two `gh` calls take
+# (2 s and 24 s on #1533), and once anything legitimately removed loom:issue
+# again the strict test read that as a lost write and a Pass 0c --apply
+# re-added loom:issue over the issue's current state — on #1533, over a
+# `loom:landed-route` to loom:triage. The promotion therefore also counts as
+# landed when
+#   - the label event is no earlier than SAME_APPROVAL_WINDOW_S before the
+#     comment (the same approval), or
+#   - a `labeled loom:triage` event is later than the comment: the issue was
+#     routed away after being approved, and that later route stands. This is
+#     the timeline EVENT, not the current label set — Curator removes
+#     loom:triage when it keeps a landed-routed issue, and a current-label
+#     check would let the next pass re-add loom:issue.
+# A genuinely lost write still reports MISMATCH: no `labeled loom:issue`
+# event at all, or only one from an earlier approval, further back than the
+# window.
 APPROVED_AT="$(printf '%s\n' "$APPROVED_COMMENT" | jq -r '.created_at // empty' 2>"$GH_STDERR")" || {
   echo "ERROR: could not read the APPROVED comment's created_at on #$ISSUE: $(cat "$GH_STDERR" 2>/dev/null)" >&2
   exit 1
@@ -263,6 +295,50 @@ LATEST_LABELED_AT="$(printf '%s\n' "$TIMELINE_JSON" | jq -r '
 if [[ -n "$LATEST_LABELED_AT" && -n "$APPROVED_AT" && "$LATEST_LABELED_AT" > "$APPROVED_AT" ]]; then
   emit "OK" "loom:issue was applied after the APPROVED comment and the issue has since progressed — nothing to reconcile"
   exit 0
+fi
+
+# Newest `labeled loom:triage` event (by created_at), same selection as
+# LATEST_LABELED_AT. An event later than the newest APPROVED comment is a
+# route away from the promotion that came after it, and it stands (#1572).
+# Only loom:triage is read as that route; any other label's event is not.
+LATEST_TRIAGE_LABELED_AT="$(printf '%s\n' "$TIMELINE_JSON" | jq -r '
+  [.[] | select(.event=="labeled" and .label.name=="loom:triage") | .created_at]
+  | sort
+  | last // empty
+' 2>"$GH_STDERR")" || {
+  echo "ERROR: could not parse #$ISSUE's label timeline for loom:triage routes (#1572): $(cat "$GH_STDERR" 2>/dev/null)" >&2
+  exit 1
+}
+
+if [[ -n "$LATEST_TRIAGE_LABELED_AT" && -n "$APPROVED_AT" && "$LATEST_TRIAGE_LABELED_AT" > "$APPROVED_AT" ]]; then
+  emit "OK" "the issue was routed to loom:triage after the newest APPROVED comment — that later route supersedes the promotion; nothing to reconcile (#1572)"
+  exit 0
+fi
+
+# Seconds from the newest `labeled loom:issue` event forward to the newest
+# APPROVED comment (negative when the event is the later of the two). The
+# window is epoch arithmetic, unlike the string comparisons around it, so
+# both timestamps go through jq: RFC3339 UTC strings and their epochs order
+# the same way, but only epochs can be subtracted. Fractional seconds are
+# dropped. Fails closed (#15253): a value jq cannot parse exits 1 rather
+# than being read as "outside the window", which would report a lost write
+# nobody established — and under --apply write a label on it.
+if [[ -n "$LATEST_LABELED_AT" && -n "$APPROVED_AT" ]]; then
+  LABEL_TO_COMMENT_S="$(jq -r -n --arg approved "$APPROVED_AT" --arg labeled "$LATEST_LABELED_AT" '
+    def epoch: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
+    ($approved | epoch) - ($labeled | epoch)
+  ' 2>"$GH_STDERR")" || {
+    echo "ERROR: could not compare #$ISSUE's APPROVED comment time ($APPROVED_AT) with its newest labeled loom:issue event ($LATEST_LABELED_AT) (#1572): $(cat "$GH_STDERR" 2>/dev/null)" >&2
+    exit 1
+  }
+  if [[ ! "$LABEL_TO_COMMENT_S" =~ ^-?[0-9]+$ ]]; then
+    echo "ERROR: comparing #$ISSUE's APPROVED comment time ($APPROVED_AT) with its newest labeled loom:issue event ($LATEST_LABELED_AT) gave '$LABEL_TO_COMMENT_S', not a number of seconds (#1572)" >&2
+    exit 1
+  fi
+  if [[ "$LABEL_TO_COMMENT_S" -le "$SAME_APPROVAL_WINDOW_S" ]]; then
+    emit "OK" "loom:issue was labeled up to ${SAME_APPROVAL_WINDOW_S}s before the APPROVED comment — the same approval, since Step 3b writes the label first — and the issue has since moved on; nothing to reconcile (#1572)"
+    exit 0
+  fi
 fi
 
 # --- MISMATCH: an APPROVED verdict exists but loom:issue never landed --------
