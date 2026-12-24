@@ -1371,11 +1371,13 @@ echo "13. Files an earlier release wrote: derived headers, status, removal, repa
 # ---------------------------------------------------------------------------
 # Provenance of the three earlier headers. Before repo#1465 the command wrote
 # its header with `echo "# Installed by /repo:sudo (<slug>) — …"`, using the
-# former owner through v0.26.9. The Codex form of a command is its body
-# with /repo:<verb> rewritten to $repo-<verb> (lib/codex-skill.sh): inside
-# those double quotes, with no shell variable `repo`, the line wrote "-sudo".
-# The released writer line is run here as each surface ran it, through the
-# real renderer, so the list the classifier accepts is derived, not restated.
+# former owner through v0.26.9. The Codex form those releases installed was the
+# body with /repo:<verb> rewritten to $repo-<verb>: inside those double quotes,
+# with no shell variable `repo`, the line wrote "-sudo".
+# The released writer line is run here as each surface ran it, so the list the
+# classifier accepts is derived, not restated. The renderer now writes
+# /repo-<verb> (#1143), so the released rewrite is pinned here.
+released_codex_form() { sed -E 's#/repo:([a-z][a-z0-9]*(-[a-z0-9]+)*)#$repo-\1#g' "$1"; }
 codex_form() {   # <command.md>: the Codex skill the installer renders from it
     ( . "$REPO_ROOT/lib/render.sh" && . "$REPO_ROOT/lib/codex-skill.sh" && codex_command_skill_render "$1" )
 }
@@ -1386,7 +1388,7 @@ for slug in 2AMLogic/repo "${LEGACY_OWNER}/repo"; do
         '```bash' "echo \"# Installed by /repo:sudo ($slug) — see .claude/commands/repo/sudo.md\"" '```' \
         > "$SCRATCH/released/sudo.md"
     AS_CLAUDE="$(env -u repo bash -c "$(grep '^echo ' "$SCRATCH/released/sudo.md")")"
-    AS_CODEX="$(env -u repo bash -c "$(codex_form "$SCRATCH/released/sudo.md" | grep '^echo ')")"
+    AS_CODEX="$(env -u repo bash -c "$(released_codex_form "$SCRATCH/released/sudo.md" | grep '^echo ')")"
     DERIVED="$DERIVED$AS_CLAUDE
 $AS_CODEX
 "
@@ -1408,7 +1410,7 @@ $HDR_H3" "$OUT"
 # spells it, so the body shows no header line and no shell line that names the
 # command; the reference, which is installed unrewritten, shows the one header.
 CODEX_SUDO="$(codex_form "$SUDO_MD")"
-assert_contains "the Codex form does rewrite the command name in prose" "$CODEX_SUDO" '$repo-sudo --status'
+assert_contains "the Codex form does rewrite the command name in prose" "$CODEX_SUDO" '/repo-sudo --status'
 assert_eq "the Codex form of the command shows no header line of its own" "0" "$(grep -c 'Installed by' <<< "$CODEX_SUDO")"
 CODEX_FENCES="$(awk '
     /^[[:space:]]*```bash[[:space:]]*$/ { f = 1; next }
