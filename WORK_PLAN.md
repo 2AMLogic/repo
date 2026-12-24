@@ -3,12 +3,11 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T03:20:00Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T08:06:25Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff *(held: champion merge-risk hold)*
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab *(held: champion merge-risk hold)*
 - **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts *(held: champion merge-risk hold)*
 - **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore *(held: champion merge-risk hold)*
@@ -19,11 +18,8 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#1446**: fix(install): replace a symlinked destination instead of writing through it *(held: champion merge-risk hold)*
 - **#1474**: fix(resync): report and repair a copied hook that lost its execute bit *(held: champion merge-risk hold)*
 - **#1476**: fix(resync): keep a stale Codex skill dir that holds consumer files *(held: champion merge-risk hold)*
-- **#1508**: fix: name /repo:sudo's drop-in so sudo reads it and verify the grant *(held: champion merge-risk hold)*
-- **#1510**: fix(guard): resolve the rm command word behind compound keywords *(held: champion merge-risk hold)*
 - **#1514**: fix: match the copy installer pointer preview to apply *(held: champion merge-risk hold)*
 - **#1522**: fix(install): list only enabled symlinks in linked CLAUDE.md *(held: champion merge-risk hold)*
-- **#1538**: fix(guard): deny SQL DDL that echo or printf pipes to a client *(held: champion merge-risk hold)*
 - **#1563**: chore(loom): resync installed Loom to v0.20.175 *(held: champion merge-risk hold)*
 
 ## Very Important
@@ -70,25 +66,26 @@ Issues currently being built (`loom:building`).
 - **#1458**: Preserve local files beside a stale Codex skill during resync
 - **#1460**: Detect and repair missing execute permissions during copy-mode resync
 - **#1464**: Refresh the tracked Loom surfaces to the current Loom release
-- **#1465**: Name the sudo drop-in so sudo reads it, and fail the install when it does not
-- **#1507**: rm-scope guard does not see an rm inside a case body or behind a compound keyword
 - **#1512**: Copy installer preview says CLAUDE.md is skipped when commands are tracked and skills are ignored
+- **#1517**: rm-scope guard misses an rm operand behind >& or &>, an rm with a redirection before its flags, and an rm behind a quoted env assignment
 - **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink
 - **#1532**: Apply checkout-write policy consistently to the three reported fixture families
+- **#1533**: Reconcile the reported recursive-delete and SQL decisions with canonical guard policy
 - **#1554**: feat(install): add --global symlink/linked install for Antigravity (~/.gemini/config) and Claude
-- **#1567**: Dangling links: five references to .loom/AGENTS.md, which this repo does not track (check-links exits 6 on main)
+- **#1572**: check-promotion-landed.sh re-adds loom:issue when the label was written just before the APPROVED comment
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
+- **#1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
+- **#1573**: test(guard): pin function-body rm denial for an unset path root
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#1154**: feat(agy): add .agents/hooks.json bridge, AGENTS.md block, and handoff — closes #1143 *(held: champion merge-risk hold)*
 - **#1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab — closes #1303 *(held: champion merge-risk hold)*
 - **#1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts — closes #1339 *(held: champion merge-risk hold)*
 - **#1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore — closes #1377 *(held: champion merge-risk hold)*
@@ -99,11 +96,8 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#1446**: fix(install): replace a symlinked destination instead of writing through it — closes #1436 *(held: champion merge-risk hold)*
 - **#1474**: fix(resync): report and repair a copied hook that lost its execute bit — closes #1460 *(held: champion merge-risk hold)*
 - **#1476**: fix(resync): keep a stale Codex skill dir that holds consumer files — closes #1458 *(held: champion merge-risk hold)*
-- **#1508**: fix: name /repo:sudo's drop-in so sudo reads it and verify the grant — closes #1465 *(held: champion merge-risk hold)*
-- **#1510**: fix(guard): resolve the rm command word behind compound keywords — closes #1507 *(held: champion merge-risk hold)*
 - **#1514**: fix: match the copy installer pointer preview to apply — closes #1512 *(held: champion merge-risk hold)*
 - **#1522**: fix(install): list only enabled symlinks in linked CLAUDE.md — closes #1521 *(held: champion merge-risk hold)*
-- **#1538**: fix(guard): deny SQL DDL that echo or printf pipes to a client *(held: champion merge-risk hold)*
 - **#1563**: chore(loom): resync installed Loom to v0.20.175 — closes #1464 *(held: champion merge-risk hold)*
 
 ## Proposed
@@ -143,7 +137,7 @@ Issues carrying `loom:curated`.
 - **#1115**: Fix heredoc body boundaries after multiline quoted openers in the Bash guard *(curated)* *(held)*
 - **#1122**: guard: a quoted <<'EOF' in a non-data-sink argument is read as a heredoc opener, so a later EOF line masks the real writes between (grep -n "<<'EOF'" f; cp … <primary>/evil.sh; EOF allows) (worktree confinement) *(curated)* *(held)*
 - **#1129**: guard: a heredoc opener right after `((` has its body masked although bash executes those lines, hiding the write (found reviewing PR #1083) *(curated)* *(held)*
-- **#1134**: guard: the catastrophic anchor misses the subshell and process-substitution openers, so `(gh repo delete …)` and `<(gh repo delete …)` are allowed *(curated)* *(held)*
+- **#1134**: guard: the catastrophic anchor misses the subshell and process-substitution openers, so `(gh repo delete …)` and `<(gh repo delete …)` are allowed *(curated)*
 - **#1139**: guard: the write-target tokenizer walks a quoted ${ … } default flat — following arguments merge into one target, a space inside the default cuts the destination, and an echo redirect's tail is masked *(curated)* *(held)*
 - **#1164**: guard: a separator inside a braced parameter expansion ends the cp/mv segment, so the destination after it is never judged (worktree confinement) *(curated)* *(held)*
 - **#1166**: guard: a second heredoc opened on the same line is never masked, so its inert body false-denies (cat <<'A' ; cat <<'B' denies on second_target) (worktree confinement) *(curated)* *(held)*
@@ -159,15 +153,14 @@ Issues carrying `loom:curated`.
 - **#1377**: Resync overwrites .repo/resync-ignore pins with a v0.27.8 source helper *(curated)*
 - **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference *(curated)*
 - **#1393**: Guard handling of whitespace in recursive storage commands *(curated)*
-- **#1465**: Name the sudo drop-in so sudo reads it, and fail the install when it does not *(curated)*
-- **#1507**: rm-scope guard does not see an rm inside a case body or behind a compound keyword *(curated)*
 - **#1512**: Copy installer preview says CLAUDE.md is skipped when commands are tracked and skills are ignored *(curated)*
+- **#1517**: rm-scope guard misses an rm operand behind >& or &>, an rm with a redirection before its flags, and an rm behind a quoted env assignment *(curated)*
 - **#1521**: install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink *(curated)*
 - **#1532**: Apply checkout-write policy consistently to the three reported fixture families *(curated)*
-- **#1533**: Reconcile the reported recursive-delete and SQL decisions with canonical guard policy *(curated)* *(held)*
-- **#1548**: Refuse a login /repo:sudo cannot write as exactly one account in the sudoers user field *(curated)* *(held)*
+- **#1533**: Reconcile the reported recursive-delete and SQL decisions with canonical guard policy *(curated)*
+- **#1548**: Refuse a login /repo:sudo cannot write as exactly one account in the sudoers user field *(curated)*
 - **#1554**: feat(install): add --global symlink/linked install for Antigravity (~/.gemini/config) and Claude *(curated)*
-- **#1567**: Dangling links: five references to .loom/AGENTS.md, which this repo does not track (check-links exits 6 on main) *(curated)*
+- **#1572**: check-promotion-landed.sh re-adds loom:issue when the label was written just before the APPROVED comment *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -181,15 +174,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 17 |
+| Operator merge-risk holds | 13 |
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 21 |
-| Held, no other bucket | 30 |
-| PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 17 |
-| Curated | 58 |
+| Held, no other bucket | 29 |
+| PRs awaiting review | 3 |
+| Approved PRs awaiting merge | 13 |
+| Curated | 57 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
