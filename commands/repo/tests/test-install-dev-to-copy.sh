@@ -161,10 +161,10 @@ assert_eq "the dev install exits 0" "0" "$INSTALL_RC"
 run_install "$SRC" "$PEER" --dev
 assert_eq "a second consumer dev-installs from the same source" "0" "$INSTALL_RC"
 
-# 1 SKILL.md + 2 hooks + 4 helper scripts, plus every command and reference guide.
+# 1 SKILL.md + 3 hooks + 4 helper scripts, plus every command and reference guide.
 N_COMMANDS="$(ls "$SRC"/commands/repo/*.md | wc -l | tr -d ' ')"
 N_REFS="$(ls "$SRC"/skills/repo/references/*.md | wc -l | tr -d ' ')"
-N_PAYLOAD=$((N_COMMANDS + N_REFS + 7))
+N_PAYLOAD=$((N_COMMANDS + N_REFS + 8))
 DEV_LINKS="$(symlinks_under "$TGT/.claude")"
 assert_eq "every payload file of the dev install is a symlink" \
     "$N_PAYLOAD" "$(printf '%s\n' "$DEV_LINKS" | grep -c .)"

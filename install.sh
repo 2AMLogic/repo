@@ -2439,7 +2439,7 @@ success_installed ".claude/skills/repo/hooks/session-start-handoff.sh"
 merge_settings_sessionstart_hook
 
 install_file "$SOURCE_ROOT/hooks/repo/guard-agy-bridge.sh" \
-  "$TARGET/$AGY_BRIDGE_INSTALL_REL" "hooks/repo/guard-agy-bridge.sh"
+  "$TARGET/$AGY_BRIDGE_INSTALL_REL" "hooks/repo/guard-agy-bridge.sh" =rwx
 chmod +x "$TARGET/$AGY_BRIDGE_INSTALL_REL" 2>/dev/null || true
 success_installed "$AGY_BRIDGE_INSTALL_REL"
 
