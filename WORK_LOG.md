@@ -13,6 +13,20 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-24
 
+- **PR #1563**: chore(loom): resync installed Loom to v0.20.175
+- **PR #1314**: fix: deny catastrophic gh repo verbs separated by a blank run or tab
+- **PR #1340**: fix: clear CDPATH in script-dir lookups across hooks and scripts
+- **PR #1514**: fix: match the copy installer pointer preview to apply
+- **PR #1378**: fix: refuse a resync whose pin helper cannot read .repo/resync-ignore
+- **PR #1476**: fix(resync): keep a stale Codex skill dir that holds consumer files
+- **PR #1474**: fix(resync): report and repair a copied hook that lost its execute bit
+- **Issue #1464** (closed): Refresh the tracked Loom surfaces to the current Loom release
+- **Issue #1303** (closed): guard: the command-position anchors need exactly one blank between words, so `gh  repo delete o/r` (two blanks, or a tab, between the words) is allowed
+- **Issue #1339** (closed): CDPATH-sensitive script-path lookups remain in loom.sh, two hooks, the guard and check-changelog-version.sh (outside #1302's suite scope)
+- **Issue #1512** (closed): Copy installer preview says CLAUDE.md is skipped when commands are tracked and skills are ignored
+- **Issue #1377** (closed): Resync overwrites .repo/resync-ignore pins with a v0.27.8 source helper
+- **Issue #1458** (closed): Preserve local files beside a stale Codex skill during resync
+- **Issue #1460** (closed): Detect and repair missing execute permissions during copy-mode resync
 - **PR #1575**: fix: accept a label written before its APPROVED comment in check-promotion-landed.sh
 - **Issue #1572** (closed): check-promotion-landed.sh re-adds loom:issue when the label was written just before the APPROVED comment
 - **Issue #1296** (closed): Confirm Antigravity accepts {} as a no-opinion PreToolUse response from guard-agy-bridge.sh
