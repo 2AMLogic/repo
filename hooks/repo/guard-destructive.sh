@@ -14046,9 +14046,11 @@ extract_write_targets() {
                 fn[d] = name
                 head[d] = def_start
                 # Array assignments and arithmetic parentheses are not shell
-                # scopes. Balance them without marking their delimiters.
+                # scopes. Balance them without marking their delimiters. The
+                # last reserved word needs no blank before "(": `then(` opens
+                # the same subshell as `then (` (repo#1539).
                 if (name == "" && c == "(" &&
-                    (prefix !~ /^((!|if|then|elif|else|while|until|do|time|coproc)[ \t]+)*$/ ||
+                    (prefix !~ /^((!|if|then|elif|else|while|until|do|time|coproc)[ \t]+)*(!|if|then|elif|else|while|until|do|time|coproc)?$/ ||
                      substr(s, at + 1, 1) == "(" || closer[d - 1] == "opaque")) closer[d] = "opaque"
                 first = at + 1
             } else if (d > 0 && ((c == ")" && (closer[d] == ")" || closer[d] == "opaque")) ||
@@ -16034,7 +16036,7 @@ if worktree_isolation_guard_enabled && \
      [[ "$COMMAND_ASK_SCAN" == *"sed"* ]] || [[ "$COMMAND_ASK_SCAN" == *"cp "* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"mv "* ]] || [[ "$COMMAND_ASK_SCAN" == *"<<"* ]] || \
      [[ "$COMMAND_ASK_SCAN" == *"mkdir"* ]] || [[ "$COMMAND_ASK_SCAN" == *"touch"* ]] || \
-     [[ "$COMMAND_ASK_SCAN" == *"ln "* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]]; }; then
+     [[ "$COMMAND_ASK_SCAN" == *ln[[:blank:]]* ]] || [[ "$COMMAND_ASK_SCAN" == *"install"* ]]; }; then
     _WT_WRITE_BASE=""
     _WT_WRITE_BASE_DONE=""
 
@@ -19771,7 +19773,8 @@ primary_checkout_document_only() {
 # grep ahead of this resolver and pcm_cand) admit those spellings; they
 # only grant a look at the original text. What is not read that way -- a
 # word that still needs a runtime expansion, ANSI-C quoting, a prefix word
-# in a quoted spelling -- keeps the verdict it always had: limit 8 below.
+# in a quoted spelling, a command continued over two physical lines -- keeps
+# the verdict it always had: limit 8 below.
 #
 # COMMAND SUBSTITUTIONS (#15505, #15523). `$( ...)`, backquotes and the
 # process substitutions `<( ...)` / `>( ...)` run their body as a command, in
@@ -19871,7 +19874,8 @@ primary_checkout_document_only() {
 #      keep their scope across lines (#15523); before it a `cd` inside any of
 #      them, in a pipeline element, or in the body of a heredoc moved the cwd
 #      of everything scanned after it (false allow from the primary with a
-#      worktree named, false deny the other way round).
+#      worktree named, false deny the other way round). A line continuation
+#      in ordinary command text is not this limit: see limit 8.
 #   6. Unchanged, out of scope here: (#14973) git/gh inside a child script or
 #      an interpreter argument (`bash -c '...'`); a heredoc body still has its
 #      lines scanned as commands (#15487), so prose in it that begins with
@@ -19888,12 +19892,32 @@ primary_checkout_document_only() {
 #      runs: denied from the primary checkout, allowed from a worktree.
 #   8. FAIL-OPEN, out of scope of repo#1409 (deliberate; each keeps the
 #      verdict it always had). A command word that still needs a runtime
-#      expansion once its quotes and backslashes are removed (`g$Xit commit
-#      -m x`), one in ANSI-C quoting pcm_word() does not read (`$'git' commit
-#      -m x`, `git $'commit' -m x`), and a prefix word in a quoted spelling
-#      (`"time"`, `\nohup`, `\command`) are not recognised, and hide the
-#      mutation behind them the way limit 6 hides it behind any other command
-#      word. Aliases and functions are not modelled either.
+#      expansion once its quotes and backslashes are removed is not
+#      recognised. Neither are three families of spelling that need no
+#      expansion and that bash runs as the bare command (repo#1415):
+#      - ANSI-C quoting, which pcm_word() does not read.
+#      - A prefix word in a quoted spelling. A quoted keyword is no keyword,
+#        so pcm_cmdidx() matches the prefix words as they are spelled, and
+#        hides the mutation behind any other spelling the way limit 6 hides
+#        it behind any other command word.
+#      - A line continuation in ORDINARY command text that leaves the
+#        executable word and its subcommand on two physical lines. The
+#        candidate grep and this resolver's awk read one physical line at a
+#        time (qsplit() elides the pair only when both bytes reach it in one
+#        buffer), so the command is never a candidate.
+#        This is the per-line model again, but not limit 5. There a
+#        substitution body that spans lines loses its QUOTE STATE, so a
+#        `cd` or a command can be bound to the wrong scope, in both
+#        directions. Ordinary command text keeps its cwd and its `( ... )`
+#        scope across lines and reads whatever one line holds: what it loses
+#        is the command that the continuation splits. The same reading fails
+#        CLOSED on a line that is the rest of an argument and begins with the
+#        command, as a heredoc body line does in limit 6. Inside single
+#        quotes a backslash and newline are no continuation, and displaying
+#        them stays allowed in either checkout.
+#      Impact: the guard allows such a command from the primary checkout, so
+#      it can change that checkout's HEAD or history unchecked. Aliases and
+#      functions are not modelled either.
 # #15003: gh GLOBAL flags may precede `pr` (`gh --repo owner/repo pr checkout
 # 7`, `gh -Rowner/repo pr checkout 7`, `gh --repo=… pr checkout 7`) — the gh
 # arm below walks them before matching `pr checkout`. Args are emitted with

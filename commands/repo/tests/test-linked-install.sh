@@ -57,7 +57,9 @@ if ! command -v jq >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
 fi
 
 SCRATCH="$(alloc_scratch)" || exit 1
-trap 'rm -rf "$SCRATCH"' EXIT
+trap 'find "$SCRATCH" -type d ! -perm -0200 -exec chmod u+w {} +; rm -rf "$SCRATCH"' EXIT
+# Use the same group-writable umask for every install of the shared fixture.
+umask 0002
 FAKE_HOME="$SCRATCH/home"
 mkdir -p "$FAKE_HOME"
 VER="$(tr -d '[:space:]' <"$REPO_ROOT/VERSION")"
@@ -125,6 +127,10 @@ tree_fingerprint() {  # <dir> — path, checksum and link target of everything b
 
 committed_payload_modes() { (cd "$1" && git add -A >/dev/null 2>&1 && git ls-files -s); }
 
+first_writable_entry() {
+    find "$1" \( -perm -0200 -o -perm -0020 -o -perm -0002 \) -print | sed -n '1p'
+}
+
 # wired_cmd <consumer> <hook-key> <matcher> — the dispatcher command --link wired
 wired_cmd() {
     jq -r --arg k "$2" --arg m "$3" \
@@ -161,6 +167,19 @@ assert_eq "install.sh --host --root <tmp> exits 0" "0" "$HOST_RC"
 TREE="$ROOT/repo/versions/$VER"
 assert_eq "the version tree lands at <root>/repo/versions/<VERSION>" "$VER" "$(cat "$TREE/VERSION" 2>/dev/null)"
 assert_eq "the tree carries layout_version at its top" "1" "$(tr -d '[:space:]' <"$TREE/layout_version" 2>/dev/null)"
+assert_eq "no entry in the new version tree has a write bit under umask 0002" "" \
+    "$(first_writable_entry "$TREE")"
+assert_eq "directories retain all traversal bits under umask 0002" "" "$(find "$TREE" -type d ! -perm -0111)"
+if [[ "$(id -u)" -eq 0 ]]; then
+    skip "opening a hosted file for writing and creating a new file are refused" "running as root"
+else
+    if (: >>"$TREE/hooks/dispatch.sh") 2>/dev/null; then no "opening the dispatcher for writing is refused"
+    else ok "opening the dispatcher for writing is refused"; fi
+    if touch "$TREE/extra" 2>/dev/null; then
+        no "creating a file in the version tree is refused"
+        rm "$TREE/extra"
+    else ok "creating a file in the version tree is refused"; fi
+fi
 assert_contains "install.sh --host enumerates no consumer (no 'Would write' per-file listing)" "$HOST_OUT" "Wrote version tree"
 for f in commands/repo/help.md skills/repo/SKILL.md skills/repo/hooks/guard-destructive.sh \
          skills/repo/hooks/session-start-handoff.sh skills/repo/scripts/resync-installed.sh \
@@ -211,10 +230,12 @@ assert_eq "nothing under the link root is newer than the marker after a no-op --
 assert_eq "exactly one version tree exists after two runs" "1" "$(ls "$ROOT/repo/versions" | wc -l | tr -d ' ')"
 
 # A dangling entry and a change to only one stored execute bit are both drift.
+chmod u+w "$TREE/commands/repo"
 ln -s missing "$TREE/commands/repo/extra"
 host_install "$ROOT"
 assert_eq "an extra dangling link makes an immutable tree differ" "1" "$HOST_RC"
 rm "$TREE/commands/repo/extra"
+chmod u-w "$TREE/commands/repo"
 if python3 -c 'import os, sys; sys.exit(not (os.stat(sys.argv[1]).st_mode & 0o010))' "$TREE/hooks/dispatch.sh"; then
     changed_bit=g-x; original_bit=g+x
 else
@@ -227,6 +248,7 @@ chmod "$original_bit" "$TREE/hooks/dispatch.sh"
 
 # A tree that no longer matches this source is refused, not rewritten.
 BEFORE_MUTATE="$(tree_fingerprint "$TREE")"
+chmod u+w "$TREE/VERSION"
 printf 'mutated\n' >>"$TREE/VERSION"
 AFTER_MUTATE="$(tree_fingerprint "$TREE")"
 host_install "$ROOT"
@@ -234,9 +256,21 @@ assert_eq "a diverged version tree is refused (exit 1)" "1" "$HOST_RC"
 assert_contains "the refusal names the version tree as immutable" "$HOST_OUT" "immutable"
 assert_contains "the refusal says the tree differs from this source" "$HOST_OUT" "differs"
 assert_eq "the refused tree is left exactly as it was (not rewritten, not reverted)" "$AFTER_MUTATE" "$(tree_fingerprint "$TREE")"
-assert_eq "no staging directory is left behind under the root" "versions" "$(ls "$ROOT/repo" | tr '\n' ' ' | sed 's/ $//')"
 printf '%s\n' "$VER" >"$TREE/VERSION"
+host_install "$ROOT"
+assert_eq "reinstalling over a matching tree with legacy write permissions succeeds" "0" "$HOST_RC"
+assert_eq "reinstall preserves the existing write permission" "$TREE/VERSION" "$(first_writable_entry "$TREE")"
+chmod u-w "$TREE/VERSION"
 assert_eq "fixture restored: the tree is byte-identical to this source again" "$BEFORE_MUTATE" "$(tree_fingerprint "$TREE")"
+
+# A file at the publish destination forces a failure after staging finishes.
+COLLISION_ROOT="$SCRATCH/collision-root"
+mkdir -p "$COLLISION_ROOT/repo/versions"
+touch "$COLLISION_ROOT/repo/versions/$VER"
+host_install "$COLLISION_ROOT"
+assert_eq "a conflicting destination refuses publication" "1" "$HOST_RC"
+assert_contains "the failure occurs when publishing the staged tree" "$HOST_OUT" "could not move the staged tree into place"
+assert_eq "failed publication removes the staging tree" "" "$(find "$COLLISION_ROOT" -name '.staging-*')"
 
 # --dry-run prints the tree and the pointer it would move, changing nothing.
 DRY_ROOT="$SCRATCH/dryroot"; new_root "$DRY_ROOT"
@@ -340,10 +374,12 @@ host_install "$ROOT" --prune --dry-run
 assert_eq "--host --prune --dry-run exits 0" "0" "$HOST_RC"
 assert_contains "the dry run names the unreferenced tree it would remove" "$HOST_OUT" "Would remove version tree 9.9.9"
 if [[ -d "$ROOT/repo/versions/9.9.9" ]]; then ok "--prune --dry-run removes nothing"; else no "--prune --dry-run removes nothing"; fi
+assert_eq "dry-run pruning leaves the unreferenced tree read-only" "" "$(first_writable_entry "$ROOT/repo/versions/9.9.9")"
 host_install "$ROOT" --prune
 assert_eq "--host --prune exits 0" "0" "$HOST_RC"
 if [[ ! -e "$ROOT/repo/versions/9.9.9" ]]; then ok "--prune removes the unreferenced version tree"; else no "--prune removes the unreferenced version tree"; fi
 if [[ -d "$ROOT/repo/versions/$VER" ]]; then ok "--prune keeps the tree a channel points at"; else no "--prune keeps the tree a channel points at"; fi
+assert_eq "pruning leaves the active version read-only" "" "$(first_writable_entry "$TREE")"
 if [[ -L "$ROOT/repo/stable" ]]; then ok "--prune leaves the channel symlink alone"; else no "--prune leaves the channel symlink alone"; fi
 HOME="$FAKE_HOME" bash "$SRC2/install.sh" --host --root "$ROOT" >/dev/null 2>&1 </dev/null
 host_install "$ROOT" --activate 9.9.9 --channel canary
@@ -668,7 +704,7 @@ PH_ROOT="$SCRATCH/ph-root"; new_root "$PH_ROOT"
 HOME="$FAKE_HOME" bash "$SRC_PH/install.sh" --host --root "$PH_ROOT" >/dev/null 2>&1 </dev/null
 assert_eq "a source carrying a template placeholder is refused for --host (L4)" "1" "$?"
 assert_eq "that refusal leaves no version tree behind" "" "$(ls "$PH_ROOT/repo/versions" 2>/dev/null)"
-assert_eq "and no staging directory either" "" "$(find "$PH_ROOT/repo" -mindepth 1 -maxdepth 1 ! -name versions 2>/dev/null)"
+assert_eq "and no staging directory either" "" "$(find "$PH_ROOT" -name '.staging-*')"
 [[ "$FAIL" -eq "$L4_FAIL" ]] && L4=yes
 
 # ---------------------------------------------------------------------------
@@ -738,6 +774,7 @@ assert_eq "the linked receipt records the pipe-named link root literally" "$PIPE
     "$(jq -r .link_root "$PIPE_CONSUMER/.repo/install-metadata.json")"
 assert_eq "the active version is read through a link root whose name carries a pipe" \
     "| repo-skills | $VER | — | $status_cell |" "$(linked_report "$PIPE_CONSUMER")"
+chmod u+w "$PIPE_ROOT/repo/canary/"
 mv "$PIPE_ROOT/repo/canary/VERSION" "$SCRATCH/pipe-VERSION.off"
 assert_eq "a missing channel VERSION under a pipe-named root prints one row with the path escaped" \
     "| repo-skills | unavailable ($SCRATCH/host\\|canary/repo/canary/VERSION) | — | $status_cell |" \
@@ -745,6 +782,7 @@ assert_eq "a missing channel VERSION under a pipe-named root prints one row with
 assert_eq "the installed command stays readable with only the channel VERSION missing" "0" \
     "$([[ -r "$PIPE_CONSUMER/.claude/commands/repo/update-tools.md" ]] && echo 0 || echo 1)"
 mv "$SCRATCH/pipe-VERSION.off" "$PIPE_ROOT/repo/canary/VERSION"
+chmod u-w "$PIPE_ROOT/repo/canary/"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -1421,6 +1459,7 @@ host_install "$LR" --channel stable
 LC1="$SCRATCH/consumer-layout"; new_target "$LC1"
 link_install "$LC1" --link --root "$LR" -y
 assert_eq "linking at the matching layout succeeds" "0" "$LINK_RC"
+chmod u+w "$LR/repo/stable/" "$LR/repo/stable/layout_version"
 printf '2\n' >"$LR/repo/stable/layout_version"
 RS_OUT="$(cd "$LC1" && bash "$LC1/.claude/skills/repo/scripts/resync-installed.sh" --source "$REPO_ROOT" 2>&1)"; RS_RC=$?
 assert_eq "resync against a newer channel layout exits 2" "2" "$RS_RC"
