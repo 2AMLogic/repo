@@ -13,6 +13,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-24
 
+- **PR #1536**: fix: publish read-only host version trees
+- **Issue #1530** (closed): install --host: the shared payload is writable by the user sessions run as, though the contract calls it read-only
 - **PR #1546**: fix(guard): accept a tab after ln in the worktree-confinement prefilter
 - **PR #1543**: fix(guard): track a subshell written directly after a shell keyword
 - **PR #1518**: docs(guard): record the line-continuation limit of the primary-checkout resolver
