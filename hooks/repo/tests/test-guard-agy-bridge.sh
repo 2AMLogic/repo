@@ -25,7 +25,8 @@ git_fixture_scrub_env
 
 SCRATCH="$(mktemp -d)" && [[ -n "$SCRATCH" ]] || exit 1
 SCRATCH="$(cd -- "$SCRATCH" && pwd -P)" || exit 1
-trap 'rm -rf -- "$SCRATCH"' EXIT
+# Hosted version trees are read-only; restore owner write before removing them.
+trap 'find "$SCRATCH" -type d ! -perm -0200 -exec chmod u+w {} +; rm -rf -- "$SCRATCH"' EXIT
 FAKE_HOME="$SCRATCH/home"
 mkdir -p "$FAKE_HOME"
 HOOK_ENV=(env -u LOOM_FORCE_SCOPE -u LOOM_GUARD_DECISION_LOG)
@@ -671,6 +672,7 @@ assert_file "host tree carries the Codex reference" "$CHAN6/codex-skills/referen
 # Model that payload without fetching release history in shallow CI checkouts.
 OLD_CHAN="$LINK_ROOT6/repo/versions/0.29.12"
 cp -R "$CHAN6" "$OLD_CHAN"
+chmod -R u+w "$OLD_CHAN"
 printf '0.29.12\n' > "$OLD_CHAN/VERSION"
 rm "$OLD_CHAN/skills/repo/hooks/guard-agy-bridge.sh"
 cat > "$OLD_CHAN/hooks/dispatch.sh" <<'EOF'
