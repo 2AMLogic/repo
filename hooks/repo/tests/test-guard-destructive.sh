@@ -6828,6 +6828,18 @@ _wtc1297_row "#1297: a redirect after a multi-line quoted word on a later line o
 _wtc1297_row "#1297: a redirect after a two-line python3 -c script on a later line of a substitution denies" \
     "x=\$(true${_NL1209}python3 -c 'a=1${_NL1209}b=2' > $WTC_MAIN/z1297.sh)" "$WTC_MAIN/z1297.sh"
 
+_wtc1297_row "#1297: a redirect after a multi-line quoted word on the first line of a substitution denies" \
+    "x=\$(echo 'a${_NL1209}b' > $WTC_MAIN/z1297.sh)" "$WTC_MAIN/z1297.sh"
+# One True Awk (macOS) also splits on a newline when split() gets a
+# one-character string separator, so the rows above fail only there. Pin the
+# spelling so every platform catches it.
+TOTAL=$((TOTAL + 1))
+if ! grep -qE 'split\(.*, heads, HSEP\)' "$GUARD"; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: #1297: substitution heads are split with a regex separator"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: #1297: substitution heads are split with a regex separator"
+fi
+
 # Legitimate shapes: the operand list is preserved and worktree writes allow.
 assert_allow "#1297: a later multiline assignment leaves an earlier function write allowed" \
     'report() { tee "$*"; }; report draft notes; IFS=:; msg="a'"${_NL1209}"'b"' "$WTC_WT"

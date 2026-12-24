@@ -10077,7 +10077,7 @@ cmd_has_unproven_cwd_change() {
     END {
         HSEP = sprintf("%c", 30)
         bad = scan_segments(mask_ws(qsplit(buf)))
-        nh = split(subst_heads(buf, HSEP), heads, HSEP)
+        nh = split(subst_heads(buf, HSEP), heads, /\036/)
         for (h = 2; h <= nh && !bad; h++) bad = scan_segments(mask_ws(heads[h]))
         print (bad ? "FOUND" : "NONE")
     }') || verdict="FOUND"
@@ -14439,7 +14439,7 @@ extract_write_targets() {
     function body_allows_arg_subst(body,   heads, nh, k, sdep, sq, inner, isegs, ni) {
         if (!cmds_safe(body)) return 0
         if (index(body, "$(") > 0 || index(body, BQ) > 0) {
-            nh = split(subst_heads(body, HSEP), heads, HSEP)
+            nh = split(subst_heads(body, HSEP), heads, /\036/)
             for (k = 2; k <= nh; k++) {
                 if (!cmds_safe(heads[k])) return 0
             }
@@ -15050,7 +15050,10 @@ extract_write_targets() {
         wbuf = mask_ws(qbuf)
         gbuf = mask_gt(wbuf)
         lbuf = mask_lt(wbuf)
-        nh = split(hbuf, heads, HSEP)
+        # A head keeps its line breaks. One True Awk (macOS) also splits on a
+        # newline when the separator is a one-character string, which cuts a
+        # quoted word in half; a regex literal splits on HSEP alone (#1297).
+        nh = split(hbuf, heads, /\036/)
         first_head = 0
         if (nh > 1) first_head = split(qbuf, raw_segs, "\n") + 1
         for (k = 2; k <= nh; k++) {
