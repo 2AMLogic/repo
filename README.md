@@ -60,9 +60,9 @@ During a Loom agent step, the guard also protects the primary checkout from comm
 
 Every category is configurable per repo (`REPO_GUARD_*`/`REPO_*` env vars or `guards.*` config keys, with legacy `LOOM_*` names honored). See [`skills/repo/SKILL.md`](skills/repo/SKILL.md#destructive-command-guard-pretooluse-hook) for the toggle table and resolution order. The owner review that classified the guard's confinement behavior against an external evidence set is recorded in [`docs/guard-confinement-review.md`](docs/guard-confinement-review.md). If the target already has a compatible guard wired (e.g. a pre-consolidation Loom install), the installer defers to it rather than adding a duplicate.
 
-**Deferral by other tooling is conditional, and it now holds.** Loom wires its own `.loom/hooks/guard-destructive.sh`, which is a dispatcher: it execs this canonical guard only when that copy passes **both** a version probe and a capability probe for **Bash-tool write confinement** (grepping for the `worktree-write-confinement` marker). This guard implements that category and emits the marker, so in a Loom-managed repo the dispatcher runs *this* guard rather than Loom's vendored `guard-destructive-generic.sh`.
+**Deferral by other tooling is conditional.** Loom wires its own `.loom/hooks/guard-destructive.sh`, which is a dispatcher: it execs this canonical guard only when the installed copy is readable and passes all four probes — the version probe (`repo#29`), **Bash-tool write confinement** (`worktree-write-confinement`), masking of `gh --search` and `jq --arg`/`--argjson` values (`--comment|--search` and `--arg|--argjson`), and the `--body @path` literal-string deny for comment bodies (`gh-comment-body-literal-at`). An absent, unreadable, or ineligible copy sends the dispatcher to Loom's vendored `guard-destructive-generic.sh` when that copy is readable and not empty. When neither guard can run, Loom v0.20.175 denies the command, unless `LOOM_GUARD_WIRING_FAILOPEN=1` is set in the environment that starts the session. A repository that sets `guards.genericGuard` to `"vendored"` keeps a usable vendored guard even when the installed copy is eligible. Which guard runs therefore depends on the Repo Skills and Loom versions installed together.
 
-That was not true before 0.9.0, and the difference mattered: the capability probe is a single marker that switches which guard runs **entirely**, so satisfying it while behind on other categories would have silently downgraded protection. Emitting it was therefore gated on reaching behavioral parity with the vendored copy, verified by comparing both guards' deny/allow decisions over the full pattern surface rather than by counting features. The reconciliation closed a `git stash` gap (`pop`/`drop`/`clear` had **no** coverage here at all) and four checks that scanned the raw command instead of the literal-redacted working copy — which made this guard deny ordinary prose that merely mentioned a destructive statement. Bare AWS IAM deletes now ask in both copies (#914). This guard still denies `az … delete` and `gcloud … delete` by default. Setting `guards.cloudCli` to `false` opts out of those two denies.
+Before 0.9.0 this guard lacked Bash-tool write confinement and failed that probe, so the dispatcher ran Loom's vendored copy. Passing the probes switches which guard runs **entirely**, so passing them while behind on other categories would have silently downgraded protection. Emitting the `worktree-write-confinement` marker was therefore gated on reaching behavioral parity with the vendored copy, verified by comparing both guards' deny/allow decisions over the full pattern surface rather than by counting features. The reconciliation closed a `git stash` gap (`pop`/`drop`/`clear` had **no** coverage here at all) and four checks that scanned the raw command instead of the literal-redacted working copy — which made this guard deny ordinary prose that merely mentioned a destructive statement. Bare AWS IAM deletes now ask in both copies (#914). This guard still denies `az … delete` and `gcloud … delete` by default. Setting `guards.cloudCli` to `false` opts out of those two denies.
 
 ## Handoff notes at session start
 
@@ -171,6 +171,12 @@ The installer copies the skill files into a target repository's `.claude/` (Clau
 ```
 
 To remove: `./uninstall.sh /path/to/target-repo`.
+
+A plain `./install.sh <target>` over a `--dev` install switches that target back
+to copies: each symlink is replaced by a regular rendered file, and the source
+clone is only read. The `.gitignore` rules the dev install added (`.claude/` and
+the `.agents/skills/` entries) stay, so the copies remain ignored until you
+remove those rules.
 
 ### Opting out of the guard
 
@@ -365,11 +371,15 @@ commands/repo/tests/test-*.sh  Command-contract suites — branches loss check,
                              verify-after-write, early sync-and-switch, tidy
                              KEEP tiers, C7 resync, C10 repo-owned pins, installer contract,
                              linked install (contract L1-L8), global install,
+                             dev-to-copy install switch,
                              fork-network sweep,
                              scrub/all/prune contract, links precision, guard equivalence
                              (its case table lives in guard-equivalence-cases.txt),
                              README layout block vs disk, SKILL.md Commands
                              table vs disk, sudo.md guard note vs the guard,
+                             sudo.md paths, ownership and policy verification
+                             against captured sudo output (its fixtures live in
+                             fixtures/sudo/ and are recaptured by capture.sh),
                              WORK_LOG.md docs-PR self-loop contract,
                              followups pre-filing scrub step, /repo:all orphan-stage
                              ownership, CHANGELOG merged-work and version-citation

@@ -30,6 +30,7 @@ MIGRATED_SUITES=(
     commands/repo/tests/test-git-fixture-hermeticity.sh
     commands/repo/tests/test-gitignore-anchoring.sh
     commands/repo/tests/test-guard-entry-forms.sh
+    commands/repo/tests/test-install-dev-to-copy.sh
     commands/repo/tests/test-installer-contract.sh
     commands/repo/tests/test-linked-install.sh
     commands/repo/tests/test-loom-quarantine-destination.sh

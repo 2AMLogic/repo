@@ -539,6 +539,11 @@ add_suite "test-guard-engine.sh" \
     "bash" 21 "guard engine switch" \
     "-- guard engine switch (delegated suite) --"
 
+add_suite "test-guard-agy-bridge.sh" \
+    "$TESTS_DIR/test-guard-agy-bridge.sh" \
+    "bash" 10 "Antigravity CLI (agy) bridge & wiring" \
+    "-- Antigravity CLI (agy) bridge & wiring (delegated suite) --"
+
 add_suite "test-branches-loss-check.sh" \
     "$REPO_TOP/commands/repo/tests/test-branches-loss-check.sh" \
     "bash" 11 "branches.md loss check" \
@@ -619,6 +624,11 @@ add_suite "test-global-install.sh" \
     "bash" 30 "global install: install.sh --global / uninstall.sh --global" \
     "-- global install (install.sh --global, uninstall.sh --global) (delegated suite) --"
 
+add_suite "test-install-dev-to-copy.sh" \
+    "$REPO_TOP/commands/repo/tests/test-install-dev-to-copy.sh" \
+    "bash" 20 "dev to copy install switch" \
+    "-- install.sh dev -> copy switch (delegated suite) --"
+
 add_suite "test-installer-cdpath.sh" \
     "$REPO_TOP/commands/repo/tests/test-installer-cdpath.sh" \
     "bash" 2 "installer-side CDPATH immunity" \
@@ -663,6 +673,11 @@ add_suite "test-sudo-rm-guard-contract.sh" \
     "$REPO_TOP/commands/repo/tests/test-sudo-rm-guard-contract.sh" \
     "bash" 9 "sudo.md guard note vs guard" \
     "-- sudo.md guard note doc+behaviour contract (delegated suite) --"
+
+add_suite "test-sudo-policy-verification.sh" \
+    "$REPO_TOP/commands/repo/tests/test-sudo-policy-verification.sh" \
+    "bash" 245 "sudo.md paths, ownership and policy verification" \
+    "-- sudo.md path/ownership/policy verification against captured sudo output (delegated suite) --"
 
 add_suite "test-release-preflight-branch.sh" \
     "$REPO_TOP/commands/repo/tests/test-release-preflight-branch.sh" \

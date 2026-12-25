@@ -8,6 +8,71 @@ linked_link_specs() {
   printf '%s\tcodex-skills\n' "$CODEX_SKILL_REL"
 }
 
+# Antigravity's default scan stops at the linked parent. Its manifest scans the
+# children of that parent, so new skills become discoverable on channel updates.
+LINKED_AGENTS_MANIFEST_REL=.agents/skills.json
+
+# A matching path may predate installation. Only the tracked receipt and the
+# link it registered together authorize removing that entry.
+linked_agents_manifest_owned() {
+  local metadata="$1/.repo/install-metadata.json"
+  [[ -f "$metadata" && ! -L "$metadata" ]] &&
+    linked_surface_channel "$1" "$CODEX_SKILL_REL" >/dev/null &&
+    jq -se 'length == 1 and (.[0] | .mode == "linked" and .ownsSkillRegistration == true)' \
+      "$metadata" >/dev/null 2>&1
+}
+
+linked_agents_manifest() {  # <consumer-root> <enable:true|false> [dry-run]
+  local target="$1" enable="$2" dry_run="${3:-false}"
+  local manifest="$target/$LINKED_AGENTS_MANIFEST_REL" current='{}' updated tmp
+  if [[ "$enable" == false ]] && ! linked_agents_manifest_owned "$target"; then
+    return 0
+  fi
+  if [[ -e "$manifest" || -L "$manifest" ]]; then
+    if ! current="$(agents_json_read_object "$manifest")"; then
+      warning "Skipping $LINKED_AGENTS_MANIFEST_REL: expected a regular file containing one JSON object"
+      return 1
+    fi
+  elif [[ "$enable" == false ]]; then
+    return 0
+  fi
+  if ! updated="$(jq -ce --arg path "$CODEX_SKILL_REL" --argjson enable "$enable" '
+    select((has("entries") | not) or (.entries | type == "array")) |
+    {path: $path} as $entry | ((.entries // []) | index($entry)) as $i |
+    if $enable then
+      if $i == null then .entries += [$entry] else . end
+    elif $i != null then
+      del(.entries[$i]) | if .entries == [] then del(.entries) else . end
+    else . end
+  ' <<<"$current")"; then
+    warning "Skipping $LINKED_AGENTS_MANIFEST_REL: entries must be an array"
+    return 1
+  fi
+  [[ "$updated" != "$current" ]] || return 0
+  if [[ "$dry_run" == true ]]; then
+    if [[ "$enable" == true ]]; then
+      echo "  $manifest (register linked Repo Skills for Antigravity discovery)"
+    else
+      echo "  $manifest (remove linked Repo Skills discovery entry)"
+    fi
+    return 0
+  fi
+  if [[ "$updated" == '{}' ]]; then
+    rm -f -- "$manifest" || return 1
+  elif ! tmp="$(mktemp "$target/.agents/.skills.XXXXXX")"; then
+    warning "Could not stage an update to $manifest"
+    return 1
+  elif ! jq . <<<"$updated" >"$tmp" || ! agents_json_replace "$tmp" "$manifest"; then
+    rm -f -- "$tmp"
+    warning "Failed to update $manifest — left unchanged"
+    return 1
+  fi
+  # linked_apply persists this only after a successful insertion. Finding an
+  # existing entry (or previewing an insertion) returns before this point.
+  # shellcheck disable=SC2034 # Read by linked_apply in install.sh.
+  if [[ "$enable" == true ]]; then LINKED_MANIFEST_OWNED=true; fi
+}
+
 # When a linked uninstall leaves real directories at copy-install paths, keep
 # its removal policy after the links and install metadata are gone. Otherwise
 # the next invocation cannot distinguish those directories from a copy install.

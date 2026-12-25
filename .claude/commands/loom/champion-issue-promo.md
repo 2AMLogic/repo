@@ -302,7 +302,7 @@ issue it does exactly one of:
 | `DECISION` | What happened |
 |---|---|
 | `OK` | No APPROVED comment (a search false-positive, or `loom:issue` already present — a concurrent pass may have just reconciled it) — nothing done |
-| `OK` (timeline-confirmed) | `loom:issue` is currently absent, but the label timeline shows it WAS applied after the newest APPROVED comment and the issue has since legitimately progressed further (e.g. `loom:issue` -> `loom:building`, or -> `loom:blocked`) — the promotion landed; this is not #6862's failure mode, and re-adding `loom:issue` here would corrupt the issue's current, further-along state (#6933) |
+| `OK` (timeline-confirmed) | `loom:issue` is currently absent, but the label timeline shows the promotion landed and the issue has since legitimately moved on: a `labeled loom:issue` event after the newest APPROVED comment, or within 600 s (10 minutes) before it — Step 3b writes the label first and comments second, so a healthy promotion's label event usually predates its comment (#1572) — or a `labeled loom:triage` event after that comment, meaning the issue was routed away once approved and that later route stands (#1572). E.g. `loom:issue` -> `loom:building`, -> `loom:blocked` or -> `loom:triage`. This is not #6862's failure mode, and re-adding `loom:issue` here would override that later state (#6933) |
 | `NOT_OPEN` | Issue is closed — nothing left to reconcile |
 | `COMPLETED` | Applied `loom:issue` and **confirmed the addition via its own read-back** — the issue is now a normal, Builder-visible `loom:issue` |
 | `ESCALATED` | Could not safely complete (the completing edit or its own read-back failed) — nothing is reported as done; a later pass retries |

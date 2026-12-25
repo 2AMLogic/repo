@@ -242,15 +242,20 @@ assert_not_contains "Claude-specific 'type' is not passed through"           "$C
 assert_not_contains "Claude-specific 'user-invocable' is not passed through" "$CODEX_FM" "user-invocable:"
 assert_contains     "domain is carried forward under the spec's metadata map" "$CODEX_FM" "metadata:"
 assert_contains     "domain value survives"                                   "$CODEX_FM" "domain: \"repo\""
+assert_contains     "umbrella SKILL.md sets disable-slash-command: true"      "$CODEX_FM" "disable-slash-command: true"
 assert_contains     "the ownership marker is written"  "$(cat "$CODEX_MD")" "$MARKER"
 
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- one canonical procedure body, packaged twice (not duplicated) --"
 
-assert_eq "the Codex body is the canonical SKILL.md body" \
-          "$(body_of "$T1/.claude/skills/repo/SKILL.md")" \
+assert_eq "the Codex body is the canonical SKILL.md body (modulo /repo:<verb> -> /repo-<verb>)" \
+          "$(body_of "$T1/.claude/skills/repo/SKILL.md" | sed -E 's#/repo:([a-z][a-z0-9]*(-[a-z0-9]+)*)#/repo-\1#g')" \
           "$(body_of "$CODEX_MD" | sed '/^## Command skills$/,$d' | sed -e :a -e '/^$/{$d;N;ba' -e '}')"
+assert_contains "umbrella SKILL.md rewrites /repo:<verb> to /repo-<verb>" \
+                "$(cat "$CODEX_MD")" "/repo-scrub"
+assert_not_contains "umbrella SKILL.md leaves no /repo:<verb> in rewritten body" \
+                    "$(cat "$CODEX_MD" | sed '/^## Command skills$/,$d')" "/repo:scrub"
 
 
 # The reference files hold the procedures; SKILL.md points at them. If a verb's
@@ -314,7 +319,7 @@ OUT4="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run "$T4" 2>&1)"; RC4=$?
 assert_eq       "--dry-run exits 0" "0" "$RC4"
 assert_contains "--dry-run names the SKILL.md destination"  "$OUT4" "$T4/$CODEX_REL/SKILL.md"
 assert_contains "--dry-run names the metadata destination"  "$OUT4" "$T4/$CODEX_REL/install-metadata.json"
-assert_contains "--dry-run names a per-command destination"  "$OUT4" "$T4/.agents/skills/repo-<verb>/SKILL.md"
+assert_contains "--dry-run names a per-command destination"  "$OUT4" "$T4/.agents/skills/repo-tidy/SKILL.md"
 assert_eq       "--dry-run leaves the target byte-identical" "$FP4" "$(fingerprint "$T4")"
 assert_absent   "--dry-run creates no .agents directory"     "$T4/.agents"
 
@@ -575,8 +580,13 @@ for d in "$T12"/.agents/skills/*/; do
 done
 assert_eq "every skill: name==dir, valid slug, description, marker, no Claude-only keys" "" "$BAD"
 assert_eq "skill names are unique" "" "$(printf '%s' "$SEEN_NAMES" | sort | uniq -d)"
-assert_contains "cross-references are rewritten to \$repo-<verb>" \
+assert_contains "cross-references are rewritten to /repo-<verb> (and \$repo-<verb> in header)" \
+                "$(cat "$T12/.agents/skills/repo-help/SKILL.md")" '/repo-help'
+assert_contains "per-command header names Codex \$repo-<verb> too" \
                 "$(cat "$T12/.agents/skills/repo-help/SKILL.md")" '$repo-help'
+assert_not_contains "per-command skill does not set disable-slash-command" \
+                    "$(awk 'NR > 1 && /^---$/ { exit } NR > 1 { print }' "$T12/.agents/skills/repo-help/SKILL.md")" \
+                    "disable-slash-command:"
 assert_not_contains "no /repo:<verb> cross-references remain in the body" \
                     "$(sed -n '/^# /,$p' "$T12/.agents/skills/repo-help/SKILL.md")" '/repo:help'
 
@@ -599,6 +609,14 @@ T15="$(new_target percmd-foreign)"
 mkdir -p "$T15/.agents/skills/repo-decide" "$T15/.agents/skills/foo"
 printf '%s\n' 'mine' > "$T15/.agents/skills/repo-decide/SKILL.md"
 printf '%s\n' 'foo' > "$T15/.agents/skills/foo/SKILL.md"
+# The preview names that skip rather than promising the write (repo#1305).
+T15_DRY="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run "$T15" 2>&1)"
+assert_contains "dry-run reports the unmarked repo-decide/ as skipped" "$T15_DRY" \
+    "(skipped — .agents/skills/repo-decide/SKILL.md exists and is not managed by Repo Skills)"
+assert_not_contains "dry-run does not promise to write the unmarked repo-decide/" \
+    "$T15_DRY" "$T15/.agents/skills/repo-decide/SKILL.md"
+assert_contains "dry-run still names a managed per-command destination" \
+    "$T15_DRY" "$T15/.agents/skills/repo-tidy/SKILL.md"
 install_into "$T15" >/dev/null
 assert_eq "install does not overwrite an unmarked repo-decide/" "mine" "$(cat "$T15/.agents/skills/repo-decide/SKILL.md")"
 bash "$T15/.claude/skills/repo/scripts/resync-installed.sh" --target "$T15" >/dev/null 2>&1

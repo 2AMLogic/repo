@@ -1,0 +1,1 @@
+Sorry, user bob may not run sudo on testhost.
