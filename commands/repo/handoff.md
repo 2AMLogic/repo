@@ -8,7 +8,7 @@ user-invocable: true
 
 # /repo:handoff — Roll the Session Safely
 
-Rolling a Claude Code session — quitting the CLI and starting fresh — is the
+Rolling a CLI session — quitting the CLI and starting fresh — is the
 moment a session's most valuable output is most likely to be lost, because what
 is worth carrying forward is exactly what exists *only* in the session's
 context: in-flight state, settled decisions, and empirically-discovered traps.
@@ -18,6 +18,9 @@ It **composes** the existing commands rather than reimplementing them —
 [[followups]] to capture deferred work, [[reset]] to reach a clean git baseline
 — and adds only what does not exist yet: the CLI version check, the handoff
 note, and exact restart instructions.
+
+**Runtime:** `ANTIGRAVITY_AGENT=1` means Antigravity CLI (`agy`); otherwise
+`CODEX_CI` or `CODEX_HOME` means Codex CLI; otherwise Claude Code.
 
 **Relationship to `/compact`:** compaction handles the *soft* boundary —
 context pressure within a continuous session. `/repo:handoff` handles the
@@ -42,13 +45,26 @@ ones having actually happened.
 ### 0. Preflight — confirm something will actually read the note
 
 Run before followups and reset, and stop on a blocking failure. Everything
-below produces a note; this step proves the note has a reader first. That
-reader is a `session-start-handoff.sh` **SessionStart hook** in two halves — a
-script, and its wiring in `.claude/settings.json` — which `install.sh` writes
-to paths with different git dispositions, so neither check substitutes for the
-other. A **linked** consumer reaches that same script through its channel's
-fail-closed `hooks/dispatch.sh`, wired per event; check 1b tells the two
-wirings apart, because they share no repair.
+below produces a note; this step proves the note has a reader first. Branch by
+the detected runtime:
+
+- **Antigravity CLI (`ANTIGRAVITY_AGENT=1`):** the reader is the
+  `"repo-skills-handoff"` entry in `.agents/hooks.json`.
+  **Read before running this step:** `.claude/skills/repo/references/handoff-runtimes.md`
+  (or `.agents/skills/repo/references/handoff-runtimes.md`). Run its
+  preflight block; a non-zero exit is a blocking failure, and the guide gives
+  the repair.
+
+- **Codex CLI:** no `SessionStart` hook runs. Only run check 4 below, and say in
+  step 5 that the operator must read the note by hand.
+
+- **Claude Code (default):** the reader is a `session-start-handoff.sh`
+  **SessionStart hook** in two halves — a script, and its wiring in
+  `.claude/settings.json` — which `install.sh` writes to paths with different
+  git dispositions, so neither check substitutes for the other. A **linked**
+  consumer reaches that same script through its channel's fail-closed
+  `hooks/dispatch.sh`, wired per event; check 1b tells the two wirings apart,
+  because they share no repair.
 
 Why each rule is shaped the way it is lives in the header of
 `commands/repo/tests/test-handoff-preflight.sh` — **read it before changing
@@ -294,6 +310,9 @@ claude --version                 # what this session is running
 npm view @anthropic-ai/claude-code version 2>/dev/null   # latest, if npm is available
 ```
 
+On another runtime use `agy --version` (upgrade: `agy update`) or
+`codex --version` instead, per the step-0 runtime guide.
+
 Report one of: **update available** (restart is worth it — note both versions),
 **current** (a restart gains nothing; if the motive was context pressure,
 suggest `/compact` instead), or **unknown** (say so plainly — do not guess).
@@ -308,8 +327,8 @@ reset actually did — any earlier and it is speculative.
 1. `.claude/handoff.md` in this repo — repo-scoped and discoverable. Ensure
    it is gitignored (step 0 already checked this; add a `.claude/handoff.md`
    entry if not already covered) — the note is session state, never a commit.
-2. A pointer in the agent's auto-memory index (`MEMORY.md` in the memory
-   directory, when one exists): a single line —
+2. **Claude Code only:** a pointer in the agent's auto-memory index
+   (`MEMORY.md` in the memory directory, when one exists): a single line —
    `- Handoff note at .claude/handoff.md — READ FIRST, then delete note + this line.`
    The memory index is read automatically at session start, but it arrives as
    passive background context, not an instruction — so the pointer is a
@@ -349,8 +368,8 @@ scan is read-only, single-level, and capped at 64 directories.
 - **The precise next action** — one concrete step, not a roadmap.
 
 Deliberately **exclude** anything readable from git history, the issue
-tracker, or `CLAUDE.md` — the exclusion discipline is what keeps the note
-short enough to be read.
+tracker, `CLAUDE.md`, or `AGENTS.md` — the exclusion discipline is what keeps the
+note short enough to be read.
 
 **Honesty constraint:** every item carries a verification status —
 `[verified]` (done and checked), `[believed-done]` (done, not re-checked), or
@@ -367,7 +386,8 @@ Under `--dry-run`, print the note to the conversation instead of writing it.
 ### 5. Emit the restart block — and stop
 
 The agent cannot quit, upgrade, or relaunch its own process. Do not pretend
-to. End by printing an exact, copy-pasteable block for the human, e.g.:
+to. End by printing an exact, copy-pasteable block for the human, e.g.
+(Claude Code):
 
 ```
 # In this terminal:
@@ -380,7 +400,11 @@ cd <repo-root> && claude
 # (the memory-index pointer is a best-effort backup).
 ```
 
-Under `--force` past a failed step-0 preflight, replace those last two
+On Antigravity (`agy update`) or Codex, use that runtime's row in
+`.claude/skills/repo/references/handoff-runtimes.md` (or
+`.agents/skills/repo/references/handoff-runtimes.md`).
+
+Under `--force` past a failed step-0 preflight, replace the announcement
 comment lines with the truth — the note will not be announced, and the
 operator has to open it by hand:
 

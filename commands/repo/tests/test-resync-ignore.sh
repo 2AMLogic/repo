@@ -538,6 +538,177 @@ assert_contains "uninstall says a pin does not survive a deliberate uninstall" "
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "11c. A pin helper that cannot read .repo/resync-ignore REFUSES (repo#1377)"
+# ---------------------------------------------------------------------------
+# Section 11 covers a source clone with NO lib/resync-ignore.sh. A clone that
+# ships the lib but predates the second pin-list location (v0.27.8 and earlier)
+# passes that guard and fails worse: its resync_ignore_load() reads the legacy
+# list only, so a path pinned solely in .repo/resync-ignore was reported
+# `would sync` in a preview and overwritten in apply, with the pin declaration
+# left in place. resync_ignore_pin_lists() arrived in the same commit as the
+# loader's support for that list, so its absence is the capability boundary, and
+# the refusal has to come before the first consumer write, as in #1203.
+#
+# The fixture below is the current lib with that capability removed, so the
+# regression runs in a checkout without historical tags; the real v0.27.8 tree
+# is exercised at the end of this section when its tag is available.
+
+# <dir> — a source clone whose pin helper implements the v0.27.8 API: a working
+# resync_ignore_load() over the legacy list, and nothing that knows the second
+# location.
+new_legacy_pin_source() {
+    local dir="$1"
+    new_source "$dir"
+    sed -e '/^resync_ignore_pin_lists()/,/^}/d' \
+        -e '/^resync_ignore_pin_lists_txt()/,/^}/d' \
+        -e '/^RESYNC_IGNORE_REPO_REL=/d' \
+        -e 's/^  for rel in "\$RESYNC_IGNORE_REL" "\$RESYNC_IGNORE_REPO_REL"; do$/  for rel in "$RESYNC_IGNORE_REL"; do/' \
+        "$dir/lib/resync-ignore.sh" >"$SCRATCH/legacy-pin-lib.sh"
+    mv "$SCRATCH/legacy-pin-lib.sh" "$dir/lib/resync-ignore.sh"
+}
+
+SRC_LEGACY="$SCRATCH/source-legacy-pin"; new_legacy_pin_source "$SRC_LEGACY"
+assert_eq "fixture: the legacy-only helper still has a loader" "1" \
+    "$(grep -c '^resync_ignore_load()' "$SRC_LEGACY/lib/resync-ignore.sh")"
+assert_eq "fixture: the legacy-only helper has no two-list API" "0" \
+    "$(grep -c '^resync_ignore_pin_lists' "$SRC_LEGACY/lib/resync-ignore.sh")"
+T11D_CAP="$SCRATCH/t11d-capability"; new_target "$T11D_CAP"
+pin "$T11D_CAP" "$TIDY_DST"
+mkdir -p "$T11D_CAP/.repo"; printf '%s\n' "$SCRUB_DST" >"$T11D_CAP/$REPO_IGNORE_REL"
+LEGACY_LOADED="$( source "$SRC_LEGACY/lib/resync-ignore.sh"; resync_ignore_load "$T11D_CAP"
+                 printf '%s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"} )"
+assert_eq "fixture: the legacy-only loader reads the legacy list and drops the .repo one" \
+    "$TIDY_DST" "$LEGACY_LOADED"
+
+# <target> [updater args...] — the updater the target INSTALLED, run the way a
+# consumer runs it (cwd = target); output in RS_OUT, status in RS_RC.
+run_installed_resync() {
+    local tgt="$1"; shift
+    RS_OUT="$( cd "$tgt" && HOME="$FAKE_HOME" bash "$tgt/.claude/skills/repo/scripts/resync-installed.sh" "$@" 2>&1 )"
+    RS_RC=$?
+}
+
+# <label> <target> [updater args...] — fingerprint the consumer, run the
+# installed updater, and assert the refusal left it untouched.
+assert_pin_helper_refusal() {
+    local label="$1" tgt="$2" before; shift 2
+    before="$(tree_fingerprint "$tgt")"
+    run_installed_resync "$tgt" "$@"
+    assert_eq "$label: exits 1" "1" "$RS_RC"
+    assert_contains "$label: names the pin list it cannot read" "$RS_OUT" "$REPO_IGNORE_REL"
+    assert_contains "$label: says to update the source clone and retry" "$RS_OUT" "Update the source clone"
+    assert_contains "$label: says nothing was written" "$RS_OUT" "Nothing was written"
+    assert_eq "$label: the consumer tree is byte-for-byte intact" "$before" "$(tree_fingerprint "$tgt")"
+    if has_local_mark "$tgt/$SCRUB_DST"; then ok "$label: the pinned customization survives"; else no "$label: the pinned customization survives"; fi
+}
+
+# The regression, through both ways a consumer selects a source and in both
+# modes. A fresh consumer per case, fingerprinted again before the invocation.
+for route in explicit sidecar; do
+    for mode in preview apply; do
+        T11D="$SCRATCH/t11d-$route-$mode"; new_target "$T11D"
+        do_install "$SRC" "$T11D" --no-codex
+        customize "$T11D/$SCRUB_DST"
+        mkdir -p "$T11D/.repo"; printf '%s\n' "$SCRUB_DST" >"$T11D/$REPO_IGNORE_REL"
+        args=()
+        if [[ "$route" == sidecar ]]; then
+            # Installed from a current clone whose sidecar has since been
+            # pointed at an older one.
+            printf '{\n  "source": "%s",\n  "installed_at": "2026-01-01T00:00:00Z"\n}\n' "$SRC_LEGACY" \
+                >"$T11D/.claude/skills/repo/.install-local.json"
+        else
+            args=(--source "$SRC_LEGACY")
+        fi
+        [[ "$mode" == preview ]] && args+=(--dry-run)
+        assert_pin_helper_refusal "$route source, $mode: a legacy-only pin helper" "$T11D" ${args[@]+"${args[@]}"}
+    done
+done
+
+# ...and the refusal is scoped to the one list the helper cannot read. With no
+# .repo/resync-ignore, or an empty one, the same clone still honors the legacy
+# list and still refreshes what is unpinned.
+for list_state in absent empty; do
+    T11E="$SCRATCH/t11e-$list_state"; new_target "$T11E"
+    do_install "$SRC" "$T11E" --no-codex
+    customize "$T11E/$SCRUB_DST"; customize "$T11E/$TIDY_DST"
+    pin "$T11E" "$SCRUB_DST"
+    if [[ "$list_state" == empty ]]; then mkdir -p "$T11E/.repo"; : >"$T11E/$REPO_IGNORE_REL"; fi
+    T11E_BYTES="$(cksum <"$T11E/$SCRUB_DST")"
+    T11E_BEFORE="$(tree_fingerprint "$T11E")"
+    run_installed_resync "$T11E" --source "$SRC_LEGACY" --dry-run
+    assert_eq "a legacy-only helper, $list_state .repo list: preview is not refused, and still sees the unpinned drift" "2" "$RS_RC"
+    assert_contains "a legacy-only helper, $list_state .repo list: preview would sync the unpinned sibling" "$RS_OUT" "would sync $TIDY_DST"
+    assert_not_contains "a legacy-only helper, $list_state .repo list: preview does not treat the legacy pin as drift" "$RS_OUT" "would sync $SCRUB_DST"
+    assert_eq "a legacy-only helper, $list_state .repo list: preview writes nothing" "$T11E_BEFORE" "$(tree_fingerprint "$T11E")"
+    assert_contains "a legacy-only helper, $list_state .repo list: the legacy pin is still reported" "$RS_OUT" "repo-owned via $IGNORE_REL"
+    assert_not_contains "a legacy-only helper, $list_state .repo list: the .repo list is not named" "$RS_OUT" "$REPO_IGNORE_REL"
+    run_installed_resync "$T11E" --source "$SRC_LEGACY"
+    assert_eq "a legacy-only helper, $list_state .repo list: apply exits 0" "0" "$RS_RC"
+    assert_eq "a legacy-only helper, $list_state .repo list: the legacy pin still holds" "$T11E_BYTES" "$(cksum <"$T11E/$SCRUB_DST")"
+    if has_local_mark "$T11E/$TIDY_DST"; then
+        no "a legacy-only helper, $list_state .repo list: an unpinned sibling is still refreshed" \
+           "tidy.md kept its local edit — the legacy pin list stopped working"
+    else
+        ok "a legacy-only helper, $list_state .repo list: an unpinned sibling is still refreshed"
+    fi
+done
+
+# The control on the other side of the boundary: a helper that reads both lists
+# — the current one, and one that predates only the shared formatter (#1289) —
+# reports the pin through .repo/resync-ignore and preserves its bytes in both
+# modes. The capability check must not reach for the formatter.
+for helper in current formatter-less; do
+    if [[ "$helper" == current ]]; then two_list_src="$SRC"; else two_list_src="$SRC_OLDFMT"; fi
+    T11F="$SCRATCH/t11f-$helper"; new_target "$T11F"
+    do_install "$SRC" "$T11F" --no-codex
+    customize "$T11F/$SCRUB_DST"
+    mkdir -p "$T11F/.repo"; printf '%s\n' "$SCRUB_DST" >"$T11F/$REPO_IGNORE_REL"
+    T11F_BYTES="$(cksum <"$T11F/$SCRUB_DST")"
+    run_installed_resync "$T11F" --source "$two_list_src" --dry-run
+    assert_eq "a $helper helper, preview: exits 0" "0" "$RS_RC"
+    assert_contains "a $helper helper, preview: the pin is reported via .repo/resync-ignore" "$RS_OUT" \
+        "repo-owned via $REPO_IGNORE_REL"
+    assert_not_contains "a $helper helper, preview: the pinned file is not drift" "$RS_OUT" "would sync $SCRUB_DST"
+    run_installed_resync "$T11F" --source "$two_list_src"
+    assert_eq "a $helper helper, apply: exits 0" "0" "$RS_RC"
+    assert_contains "a $helper helper, apply: the pin is reported via .repo/resync-ignore" "$RS_OUT" \
+        "repo-owned via $REPO_IGNORE_REL"
+    assert_eq "a $helper helper, apply: the pinned bytes are preserved" "$T11F_BYTES" "$(cksum <"$T11F/$SCRUB_DST")"
+done
+
+# The real historical tree, when this checkout has the tag: the same refusal
+# against the helper v0.27.8 actually shipped. A shallow CI clone has no tags
+# and takes the skip; the fixture above is what covers it there.
+if git -C "$REPO_ROOT" cat-file -e 'v0.27.8^{commit}' 2>/dev/null; then
+    SRC_V0278="$SCRATCH/source-v0.27.8"
+    mkdir -p "$SRC_V0278"
+    git -C "$REPO_ROOT" archive v0.27.8 install.sh VERSION lib skills commands/repo hooks/repo scripts/repo |
+        tar -x -C "$SRC_V0278" || exit 1
+    assert_eq "v0.27.8: its helper has a loader" "1" \
+        "$(grep -c '^resync_ignore_load()' "$SRC_V0278/lib/resync-ignore.sh")"
+    assert_eq "v0.27.8: its helper has no two-list API" "0" \
+        "$(grep -c '^resync_ignore_pin_lists' "$SRC_V0278/lib/resync-ignore.sh")"
+    for mode in preview apply; do
+        T11G="$SCRATCH/t11g-v0.27.8-$mode"; new_target "$T11G"
+        do_install "$SRC" "$T11G" --no-codex
+        customize "$T11G/$SCRUB_DST"
+        mkdir -p "$T11G/.repo"; printf '%s\n' "$SCRUB_DST" >"$T11G/$REPO_IGNORE_REL"
+        args=(--source "$SRC_V0278"); [[ "$mode" == preview ]] && args+=(--dry-run)
+        assert_pin_helper_refusal "v0.27.8 source, $mode" "$T11G" "${args[@]}"
+    done
+else
+    skip "v0.27.8: its helper has a loader" "checkout lacks the v0.27.8 tag"
+    skip "v0.27.8: its helper has no two-list API" "checkout lacks the v0.27.8 tag"
+    for mode in preview apply; do
+        for a in "exits 1" "names the pin list it cannot read" "says to update the source clone and retry" \
+                 "says nothing was written" "the consumer tree is byte-for-byte intact" "the pinned customization survives"; do
+            skip "v0.27.8 source, $mode: $a" "checkout lacks the v0.27.8 tag"
+        done
+    done
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "12. One implementation, two writers"
 # ---------------------------------------------------------------------------
 # The regression that would reopen repo#511 without touching either writer's

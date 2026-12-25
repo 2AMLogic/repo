@@ -424,11 +424,13 @@ echo "-- case 14: the usage header documents the new behavior --"
 # The header comment is the only usage text a reader of the script sees; a
 # behavior this surprising has to be written down next to the flag that drives
 # it (#536).
-HEADER="$(sed -n '1,40p' "$SOURCE_SCRIPT")"
+HEADER="$(sed -n '1,70p' "$SOURCE_SCRIPT")"
 assert_contains "usage documents --no-commit for bump" "$HEADER" "bump <level> [--tag] [--no-commit]"
 assert_contains "usage documents --no-commit for set" "$HEADER" "set <version> [--tag] [--no-commit]"
 assert_contains "usage documents the auto-detected skip" "$HEADER" "merge, rebase or cherry-pick is in progress"
 assert_contains "usage documents the --tag refusal" "$HEADER" "REJECTED"
+assert_contains "usage documents the auto level" "$HEADER" "auto"
+assert_contains "usage documents where a pull request leaves its changelog entry" "$HEADER" "changelog.d/"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -462,6 +464,200 @@ for sub in bump set; do
     assert_eq "$sub preserves the staged notes" "$staged_blob" "$(git -C "$REPO" rev-parse :notes.txt)"
     assert_eq "$sub preserves the unstaged notes" "$worktree_blob" "$(git -C "$REPO" hash-object notes.txt)"
 done
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 16: bump folds the pending changelog files under the heading it cuts (#1427) --"
+# ---------------------------------------------------------------------------
+# A pull request leaves its entry in changelog.d/<name>.md instead of editing
+# CHANGELOG.md, and main cuts the release (#1427). The fold is where the two
+# meet: the entries land under the new heading in file-name order, without
+# their leading and trailing blank lines, and the files leave the tree in the
+# same commit as the bump.
+build_repo "case16-fold" "1.2.3"
+printf '# Changelog\n\n## Unreleased\n\n## 1.2.3 (2026-01-01)\n\n- old\n' > "$REPO/CHANGELOG.md"
+mkdir -p "$REPO/changelog.d"
+printf -- '- first (#10)\n' > "$REPO/changelog.d/10-first.md"
+printf '\n\n- second (#9)\n\n\n' > "$REPO/changelog.d/9-second.md"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "add changelog and pending entries"
+BEFORE_COUNT="$(commit_count "$REPO")"
+run_vs "$REPO" bump patch
+assert_eq "fold: bump exits 0" "0" "$RUN_RC"
+assert_eq "fold: CHANGELOG is the cut with both entries under the new heading" \
+    $'# Changelog\n\n## Unreleased\n\n## 1.2.4 (DATE)\n\n- first (#10)\n- second (#9)\n\n## 1.2.3 (2026-01-01)\n\n- old' \
+    "$(sed -E 's/^(## 1\.2\.4 \()[0-9]{4}-[0-9]{2}-[0-9]{2}\)/\1DATE)/' "$REPO/CHANGELOG.md")"
+assert_eq "fold: adds exactly one commit" "$((BEFORE_COUNT + 1))" "$(commit_count "$REPO")"
+assert_eq "fold: the bump commit carries the version files, the changelog and the folded files" \
+    $'CHANGELOG.md\nVERSION\nchangelog.d/10-first.md\nchangelog.d/9-second.md\npackage.json' \
+    "$(git -C "$REPO" show --format= --name-only HEAD)"
+assert_eq "fold: the folded files are gone from the working tree" "" "$(ls "$REPO/changelog.d" 2>/dev/null)"
+assert_eq "fold: nothing is left staged" "" "$(staged_files "$REPO")"
+
+# build_pending <name> <fragment-names...>: a repo whose CHANGELOG.md has an
+# empty Unreleased heading and one pending changelog file per name, committed.
+build_pending() {
+    local f
+    build_repo "$1" "1.2.3"
+    shift
+    printf '# Changelog\n\n## Unreleased\n\n## 1.2.3 (2026-01-01)\n' > "$REPO/CHANGELOG.md"
+    mkdir -p "$REPO/changelog.d"
+    for f in "$@"; do printf -- '- entry (%s)\n' "$f" > "$REPO/changelog.d/$f.md"; done
+    git -C "$REPO" add -A
+    git -C "$REPO" commit -q -m "add changelog and pending entries"
+}
+
+build_pending "case16-auto-minor" "1-a" "2-b.minor"
+run_vs "$REPO" bump auto
+assert_eq "auto: a .minor.md file makes the release minor" "1.3.0" "$RUN_OUT"
+assert_contains "auto: the minor release folds every pending file" "$(cat "$REPO/CHANGELOG.md")" $'- entry (1-a)\n- entry (2-b.minor)'
+
+build_pending "case16-auto-major" "2-b.minor" "3-c.major"
+run_vs "$REPO" bump auto
+assert_eq "auto: a .major.md file outranks a .minor.md one" "2.0.0" "$RUN_OUT"
+
+build_pending "case16-auto-patch" "1-a"
+run_vs "$REPO" bump auto
+assert_eq "auto: an ordinary changelog file asks for a patch" "1.2.4" "$RUN_OUT"
+
+build_repo "case16-auto-none" "1.2.3"
+printf '# Changelog\n\n## Unreleased\n\n## 1.2.3 (2026-01-01)\n' > "$REPO/CHANGELOG.md"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "add changelog"
+run_vs "$REPO" bump auto
+assert_eq "auto: with no changelog.d/ at all the release is a patch" "1.2.4" "$RUN_OUT"
+
+build_pending "case16-explicit-level" "3-c.major"
+run_vs "$REPO" bump patch
+assert_eq "an explicit level is not raised by a pending file" "1.2.4" "$RUN_OUT"
+assert_contains "an explicit level still folds the pending files" "$(cat "$REPO/CHANGELOG.md")" "- entry (3-c.major)"
+
+build_repo "case16-refused" "1.2.3"
+printf '# Changelog\n\n## Unreleased\n\n## 1.2.3 (2026-01-01)\n' > "$REPO/CHANGELOG.md"
+mkdir -p "$REPO/changelog.d"
+printf -- '- entry\n' > "$REPO/changelog.d/1-a.md"
+printf 'notes\n' > "$REPO/changelog.d/notes.txt"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "add changelog and pending entries"
+BEFORE_COUNT="$(commit_count "$REPO")"
+run_vs "$REPO" bump patch
+assert_eq "a file in changelog.d/ that is not a changelog file exits 2" "2" "$RUN_RC"
+assert_contains "the refusal names the file" "$RUN_ERR" "changelog.d/notes.txt"
+assert_eq "the refusal leaves VERSION unchanged" "1.2.3" "$(cat "$REPO/VERSION")"
+assert_eq "the refusal leaves the pending files in place" $'1-a.md\nnotes.txt' "$(ls "$REPO/changelog.d")"
+assert_eq "the refusal stages nothing" "" "$(staged_files "$REPO")"
+assert_eq "the refusal creates no commit" "$BEFORE_COUNT" "$(commit_count "$REPO")"
+
+build_pending "case16-no-heading" "1-a"
+printf '# Changelog\n\n## 1.2.3 (2026-01-01)\n' > "$REPO/CHANGELOG.md"
+git -C "$REPO" commit -q -am "drop the Unreleased heading"
+run_vs "$REPO" bump patch
+assert_eq "no Unreleased heading: bump still exits 0" "0" "$RUN_RC"
+assert_eq "no Unreleased heading: the pending file is kept for the next cut" "1-a.md" "$(ls "$REPO/changelog.d")"
+assert_contains "no Unreleased heading: says the entry was not folded" "$RUN_ERR" "not folded"
+assert_not_contains "no Unreleased heading: the kept entry is not in the changelog" "$(cat "$REPO/CHANGELOG.md")" "- entry"
+
+build_repo "case16-heading-exists" "1.2.3"
+printf '# Changelog\n\n## Unreleased\n\n## 1.3.0 (2026-01-01)\n\n- hand cut\n' > "$REPO/CHANGELOG.md"
+mkdir -p "$REPO/changelog.d"
+printf -- '- entry\n' > "$REPO/changelog.d/1-a.md"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "hand-cut heading and a pending entry"
+run_vs "$REPO" set 1.3.0
+assert_eq "heading already cut: set still exits 0" "0" "$RUN_RC"
+assert_eq "heading already cut: the pending file is kept for the next cut" "1-a.md" "$(ls "$REPO/changelog.d")"
+assert_contains "heading already cut: says the entry was not folded" "$RUN_ERR" "not folded"
+assert_not_contains "heading already cut: the kept entry is not in the changelog" "$(cat "$REPO/CHANGELOG.md")" "- entry"
+
+build_pending "case16-no-commit" "1-a"
+BEFORE_COUNT="$(commit_count "$REPO")"
+run_vs "$REPO" bump patch --no-commit
+assert_eq "fold with --no-commit exits 0" "0" "$RUN_RC"
+assert_eq "fold with --no-commit stages the folded file's deletion" $'D\tchangelog.d/1-a.md' \
+    "$(git -C "$REPO" diff --cached --name-status -- changelog.d)"
+assert_contains "fold with --no-commit stages the changelog" "$(staged_files "$REPO")" "CHANGELOG.md"
+assert_eq "fold with --no-commit creates no commit" "$BEFORE_COUNT" "$(commit_count "$REPO")"
+
+build_repo "case16-auto-bad" "1.2.3"
+run_vs "$REPO" bump auto --bogus
+assert_eq "bump auto rejects an unknown flag" "2" "$RUN_RC"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 17: an entry the fold cannot use refuses the bump before anything is written (#1427) --"
+# ---------------------------------------------------------------------------
+# assert_entry_refused <label> <entry>: bump and set both refuse, name <entry>
+# and leave the committed fixture exactly as it was.
+assert_entry_refused() {
+    local before sub
+    git -C "$REPO" add -A
+    git -C "$REPO" commit -q -m "add the entry under test"
+    before="$(commit_count "$REPO")"
+    for sub in "bump auto" "set 5.0.0"; do
+        # shellcheck disable=SC2086  # the subcommand and its argument
+        run_vs "$REPO" $sub
+        assert_eq "$1: $sub exits 2" "2" "$RUN_RC"
+        assert_contains "$1: $sub names the entry" "$RUN_ERR" "$2"
+        assert_eq "$1: $sub leaves the tree clean" "" "$(git -C "$REPO" status --porcelain)"
+        assert_eq "$1: $sub creates no commit" "$before" "$(commit_count "$REPO")"
+    done
+}
+
+build_pending "case17-directory" "1-a"
+mkdir -p "$REPO/changelog.d/entry.md"
+echo "- nested" > "$REPO/changelog.d/entry.md/a.md"
+assert_entry_refused "a directory named like an entry" "changelog.d/entry.md"
+
+build_pending "case17-hidden" "1-a"
+: > "$REPO/changelog.d/.gitkeep"
+assert_entry_refused "a hidden file" "changelog.d/.gitkeep"
+
+build_pending "case17-hidden-md" "1-a"
+echo "- hidden" > "$REPO/changelog.d/.2-b.md"
+assert_entry_refused "a hidden .md file" "changelog.d/.2-b.md"
+
+build_pending "case17-symlink" "1-a"
+ln -s ../VERSION "$REPO/changelog.d/2-b.md"
+assert_entry_refused "a symbolic link" "changelog.d/2-b.md"
+
+build_pending "case17-dangling" "1-a"
+ln -s nowhere "$REPO/changelog.d/2-b.md"
+assert_entry_refused "a dangling symbolic link" "changelog.d/2-b.md"
+
+build_pending "case17-line-break" "1-a"
+echo "- entry" > "$REPO/changelog.d/"$'2\nb.md'
+assert_entry_refused "a name with a line break" "line break"
+
+build_pending "case17-not-a-directory"
+rm -rf "$REPO/changelog.d"
+echo "- entry" > "$REPO/changelog.d"
+assert_entry_refused "changelog.d is a file" "changelog.d is not a directory"
+
+build_pending "case17-linked-directory" "1-a"
+git -C "$REPO" mv changelog.d entries
+ln -s entries "$REPO/changelog.d"
+assert_entry_refused "changelog.d is a symbolic link" "changelog.d is not a directory"
+
+# Root reads whatever the mode says, so these two need an ordinary user.
+if [[ "$(id -u)" -ne 0 ]]; then
+    build_pending "case17-unreadable" "1-a" "2-b"
+    git -C "$REPO" config core.fileMode false
+    chmod 000 "$REPO/changelog.d/2-b.md"
+    run_vs "$REPO" bump auto
+    chmod 644 "$REPO/changelog.d/2-b.md"
+    assert_eq "an unreadable entry: bump exits 2" "2" "$RUN_RC"
+    assert_contains "an unreadable entry is named" "$RUN_ERR" "changelog.d/2-b.md"
+    assert_eq "an unreadable entry leaves the tree clean" "" "$(git -C "$REPO" status --porcelain)"
+
+    build_pending "case17-unreadable-directory" "1-a"
+    chmod 000 "$REPO/changelog.d"
+    run_vs "$REPO" bump auto
+    chmod 755 "$REPO/changelog.d"
+    assert_eq "an unreadable changelog.d: bump exits 2" "2" "$RUN_RC"
+    assert_eq "an unreadable changelog.d leaves the tree clean" "" "$(git -C "$REPO" status --porcelain)"
+else
+    skip "unreadable entries (running as root)"
+fi
 
 # ---------------------------------------------------------------------------
 echo ""

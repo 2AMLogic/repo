@@ -267,6 +267,18 @@ labeled_event() {
     printf '{"event":"labeled","created_at":"%s","label":{"name":"loom:issue"}}' "$1"
 }
 
+# labeled_label_event <created_at> <label> -- a `labeled <label>` timeline
+# event for any label (#1572: the `loom:triage` route and its look-alikes).
+labeled_label_event() {
+    printf '{"event":"labeled","created_at":"%s","label":{"name":"%s"}}' "$1" "$2"
+}
+
+# unlabeled_event <created_at> <label> -- an `unlabeled <label>` timeline
+# event; never a `labeled` one, whatever a future match loosens to.
+unlabeled_event() {
+    printf '{"event":"unlabeled","created_at":"%s","label":{"name":"%s"}}' "$1" "$2"
+}
+
 # stage_timeline <N> <events-json-array> -- what `gh api .../timeline` returns.
 stage_timeline() {
     printf '%s' "$2" > "$STUB_DIR/timeline-$1.json"
@@ -762,6 +774,153 @@ assert_contains "$ERR" "ERROR: mktemp failed" "(w5) stderr names the mktemp fail
 assert_eq "" "$OUT" "(w5) no DECISION is emitted"
 
 echo
+echo "--- #1572: a label written just before its APPROVED comment, or a later loom:triage route, is not a lost write ---"
+
+# (x1) Step 3b writes the label FIRST and comments second (#6862), so in a
+#      healthy promotion the `labeled loom:issue` event predates its APPROVED
+#      comment -- by 24 s and by 2 s in the two promotions visible on #1533
+#      (2026-12-23T06:09:45Z/06:10:09Z and 2026-12-24T07:40:33Z/07:40:35Z).
+#      Once anything legitimately removed loom:issue again (no
+#      loom:building/loom:blocked, no hold), the strict "label event AFTER the
+#      comment" test called that a lost write and Pass 0c's --apply re-added
+#      loom:issue over the issue's current state. A label event inside the
+#      same-approval window before the comment is a landed promotion: OK, and
+#      no write with or without --apply.
+for pair in "24 2026-12-23T06:09:45Z 2026-12-23T06:10:09Z" "2 2026-12-24T07:40:33Z 2026-12-24T07:40:35Z"; do
+  read -r gap label_at approved_at <<<"$pair"
+  reset_state
+  issue_json "OPEN" "$(labels_json "loom:curated")" \
+    "[$(approved_comment "$approved_at" "**Goal Alignment**: advances the current milestone")]" \
+    > "$STUB_DIR/issue-1533.json"
+  stage_timeline 1533 "[$(labeled_event "$label_at")]"
+  run_sut --issue 1533
+  assert_eq "0" "$RC" "(x1/${gap}s) loom:issue labeled ${gap}s before the APPROVED comment -> exit 0"
+  assert_eq "OK" "$(get_field "$OUT" DECISION)" "(x1/${gap}s) DECISION=OK (same approval)"
+  assert_contains "$(get_field "$OUT" REASON)" "same approval" "(x1/${gap}s) REASON names the label-before-comment rule"
+  assert_eq "" "$EDITS" "(x1/${gap}s) no label edit issued"
+  assert_eq "" "$COMMENTS_POSTED" "(x1/${gap}s) no comment posted"
+  run_sut --issue 1533 --apply
+  assert_eq "0" "$RC" "(x1/${gap}s) same result under --apply"
+  assert_eq "OK" "$(get_field "$OUT" DECISION)" "(x1/${gap}s) DECISION=OK under --apply too"
+  assert_eq "" "$EDITS" "(x1/${gap}s) --apply issues no label edit"
+  assert_eq "" "$COMMENTS_POSTED" "(x1/${gap}s) --apply posts no comment"
+done
+
+# (x2) The window's edge. "No earlier than 600 s before the comment" takes
+#      exactly 600 s and refuses 601 s: one second past the margin the label
+#      event belongs to an earlier approval, so the newest approval's missing
+#      label is the #6862 lost write again.
+for pair in "600 2026-12-24T07:30:35Z OK 0" "601 2026-12-24T07:30:34Z MISMATCH 11"; do
+  read -r gap label_at decision rc <<<"$pair"
+  reset_state
+  issue_json "OPEN" "$(labels_json "loom:curated")" \
+    "[$(approved_comment "2026-12-24T07:40:35Z" "**Goal Alignment**: advances the current milestone")]" \
+    > "$STUB_DIR/issue-1534.json"
+  stage_timeline 1534 "[$(labeled_event "$label_at")]"
+  run_sut --issue 1534
+  assert_eq "$rc" "$RC" "(x2/${gap}s) loom:issue labeled ${gap}s before the APPROVED comment -> exit $rc"
+  assert_eq "$decision" "$(get_field "$OUT" DECISION)" "(x2/${gap}s) DECISION=$decision"
+  assert_eq "" "$EDITS" "(x2/${gap}s) no label edit issued (report-only)"
+done
+
+# (x3) The incident itself, replayed from #1533's timeline as the 07:43:03Z
+#      pass saw it: an earlier promotion (2026-12-23) whose issue went on to
+#      loom:building and back, a second promotion at 07:40:33Z/07:40:35Z, then
+#      the landed route to loom:triage at 07:41:46Z (#1538 had merged), which
+#      removed loom:issue one second later. loom:triage was itself removed
+#      again at 07:44:42Z (Curator kept the landed-routed issue), so the
+#      current label set carries no trace of the route. Pre-#1572 this
+#      reported COMPLETED and re-added loom:issue over the route, reverted by
+#      hand in the same pass. Must be OK, with no write, under --apply.
+reset_state
+issue_json "OPEN" "$(labels_json "loom:curated")" \
+  "[$(approved_comment "2026-12-23T06:10:09Z" "**Goal Alignment**: first pass"), $(approved_comment "2026-12-24T07:40:35Z" "**Goal Alignment**: advances the current milestone"), $(self_generated_comment "2026-12-24T07:43:05Z" "completed")]" \
+  > "$STUB_DIR/issue-1533.json"
+stage_timeline 1533 "[$(labeled_event "2026-12-23T06:09:45Z"), $(labeled_label_event "2026-12-23T06:11:41Z" "loom:building"), $(unlabeled_event "2026-12-23T06:11:41Z" "loom:issue"), $(unlabeled_event "2026-12-23T06:46:55Z" "loom:building"), $(labeled_event "2026-12-24T07:40:33Z"), $(labeled_label_event "2026-12-24T07:41:46Z" "loom:triage"), $(unlabeled_event "2026-12-24T07:41:47Z" "loom:issue"), $(unlabeled_event "2026-12-24T07:44:42Z" "loom:triage")]"
+run_sut --issue 1533 --apply
+assert_eq "0" "$RC" "(x3) #1533: label 2 s before the comment, then routed to loom:triage -> exit 0"
+assert_eq "OK" "$(get_field "$OUT" DECISION)" "(x3) DECISION=OK -- the loom:triage route is not overridden"
+assert_eq "" "$EDITS" "(x3) --apply must not re-add loom:issue over the loom:triage route"
+assert_eq "" "$COMMENTS_POSTED" "(x3) --apply posts no reconciliation comment"
+
+# (x4) Routed after approval with NO `labeled loom:issue` event at all (the
+#      write was lost, or the timeline read never returned it): the later
+#      `labeled loom:triage` event still supersedes that promotion. The rule
+#      must read the timeline EVENT, not the current label set -- Curator
+#      removes loom:triage when it keeps a landed-routed issue, so a
+#      current-label check would let the next pass re-add loom:issue.
+reset_state
+issue_json "OPEN" "$(labels_json "loom:curated")" \
+  "[$(approved_comment "2026-12-24T07:40:35Z" "**Goal Alignment**: advances the current milestone")]" \
+  > "$STUB_DIR/issue-1535.json"
+stage_timeline 1535 "[$(labeled_label_event "2026-12-24T07:41:46Z" "loom:triage"), $(unlabeled_event "2026-12-24T07:44:42Z" "loom:triage")]"
+run_sut --issue 1535 --apply
+assert_eq "0" "$RC" "(x4) loom:triage labeled after the APPROVED comment, label since removed -> exit 0"
+assert_eq "OK" "$(get_field "$OUT" DECISION)" "(x4) DECISION=OK (routed after approval)"
+assert_contains "$(get_field "$OUT" REASON)" "loom:triage" "(x4) REASON names the loom:triage route"
+assert_eq "" "$EDITS" "(x4) --apply issues no label edit"
+assert_eq "" "$COMMENTS_POSTED" "(x4) --apply posts no comment"
+
+# (x5) Direction matters for the triage event too: one that only PREDATES the
+#      APPROVED comment (sent back to Curator first, promoted later, label
+#      write lost) is not a later route. Still the #6862 MISMATCH.
+reset_state
+issue_json "OPEN" "$(labels_json "loom:curated")" \
+  "[$(approved_comment "2026-12-24T07:40:35Z" "**Goal Alignment**: advances the current milestone")]" \
+  > "$STUB_DIR/issue-1536.json"
+stage_timeline 1536 "[$(labeled_label_event "2026-12-23T06:00:02Z" "loom:triage"), $(unlabeled_event "2026-12-23T06:04:57Z" "loom:triage")]"
+run_sut --issue 1536
+assert_eq "11" "$RC" "(x5) loom:triage labeled only BEFORE the APPROVED comment -> exit 11"
+assert_eq "MISMATCH" "$(get_field "$OUT" DECISION)" "(x5) DECISION=MISMATCH (an earlier loom:triage event is not a later route)"
+assert_eq "" "$EDITS" "(x5) no label edit issued (report-only)"
+
+# (x6) loom:triage was applied before the approval AND again after it (back
+#      to Curator once, re-promoted, then routed away): the NEWEST triage
+#      event decides. OK.
+reset_state
+issue_json "OPEN" "$(labels_json "loom:curated")" \
+  "[$(approved_comment "2026-12-24T07:40:35Z" "**Goal Alignment**: advances the current milestone")]" \
+  > "$STUB_DIR/issue-1537.json"
+stage_timeline 1537 "[$(labeled_label_event "2026-12-23T06:00:02Z" "loom:triage"), $(unlabeled_event "2026-12-23T06:04:57Z" "loom:triage"), $(labeled_label_event "2026-12-24T07:41:46Z" "loom:triage")]"
+run_sut --issue 1537 --apply
+assert_eq "0" "$RC" "(x6) newest loom:triage event postdates the APPROVED comment -> exit 0"
+assert_eq "OK" "$(get_field "$OUT" DECISION)" "(x6) DECISION=OK (the newest triage event is used)"
+assert_eq "" "$EDITS" "(x6) --apply issues no label edit"
+assert_eq "" "$COMMENTS_POSTED" "(x6) --apply posts no comment"
+
+# (x7) Only loom:triage is a route away from a promotion: `labeled` events
+#      for other labels after the APPROVED comment, with no `labeled
+#      loom:issue` event, leave this the #6862 lost write. MISMATCH.
+reset_state
+issue_json "OPEN" "$(labels_json "loom:curated")" \
+  "[$(approved_comment "2026-12-24T07:40:35Z" "**Goal Alignment**: advances the current milestone")]" \
+  > "$STUB_DIR/issue-1538.json"
+stage_timeline 1538 "[$(labeled_label_event "2026-12-24T07:41:46Z" "loom:curated"), $(labeled_label_event "2026-12-24T07:41:47Z" "points:2")]"
+run_sut --issue 1538
+assert_eq "11" "$RC" "(x7) only other labels were labeled after the APPROVED comment -> exit 11"
+assert_eq "MISMATCH" "$(get_field "$OUT" DECISION)" "(x7) DECISION=MISMATCH (not a loom:triage route)"
+assert_eq "" "$EDITS" "(x7) no label edit issued (report-only)"
+
+# (x8) The same-approval window needs epoch arithmetic, so a `labeled
+#      loom:issue` event whose created_at is not a timestamp is a failed
+#      read, never a verdict (#15253): exit 1 with an ERROR diagnostic, no
+#      DECISION, and under --apply no label edit and no comment -- not a
+#      fall-through to MISMATCH and a label write on evidence nobody could
+#      read. The value sorts BELOW the comment's timestamp, so the plain
+#      string comparison that runs first does not dispose of it.
+reset_state
+issue_json "OPEN" "$(labels_json "loom:curated")" \
+  "[$(approved_comment "2026-12-24T07:40:35Z" "**Goal Alignment**: advances the current milestone")]" \
+  > "$STUB_DIR/issue-1539.json"
+stage_timeline 1539 "[$(labeled_event "2026-12-24")]"
+run_sut --issue 1539 --apply
+assert_eq "1" "$RC" "(x8) unparseable label-event timestamp -> exit 1"
+assert_eq "" "$(get_field "$OUT" DECISION)" "(x8) no DECISION is emitted (never a false MISMATCH)"
+assert_contains "$ERR" "ERROR" "(x8) stderr carries the environment diagnostic"
+assert_eq "" "$EDITS" "(x8) --apply issues no label edit on a failed read"
+assert_eq "" "$COMMENTS_POSTED" "(x8) --apply posts no comment on a failed read"
+
+echo
 echo "--- Doc pins: champion-issue-promo.md ships the reordered write-then-verify Step 3b and the Pass 0c reconciliation loop (#6862) ---"
 
 assert_doc_contains "$CHAMPION_MD" \
@@ -799,6 +958,14 @@ assert_doc_contains "$CHAMPION_MD" \
 assert_doc_contains "$CHAMPION_MD" \
     "#6862" \
     "champion-issue-promo.md documents the #6862 promotion-write-reliability fix"
+
+assert_doc_contains "$CHAMPION_MD" \
+    'within 600 s (10 minutes) before it' \
+    "Pass 0c's OK (timeline-confirmed) row states the same-approval window before the APPROVED comment (#1572)"
+
+assert_doc_contains "$CHAMPION_MD" \
+    '`labeled loom:triage` event after that comment' \
+    "Pass 0c's OK (timeline-confirmed) row states the loom:triage route after approval (#1572)"
 
 echo
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed, $TESTS_FAILED failed"

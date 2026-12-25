@@ -45,7 +45,7 @@ REPO_SKILLS_LAYOUT_VERSION=2
 # `.agents/skills/repo` are directory symlinks into the channel.
 REPO_SKILLS_LINKED_LAYOUT_VERSION=1
 
-# metadata_linked_json <link_root> <channel> <min_version> [guard_hook_policy]
+# metadata_linked_json <link_root> <channel> <min_version> [guard_hook_policy] [owns_skill_registration]
 #
 # The TRACKED file of a LINKED consumer, written to the repo-owned
 # `.repo/install-metadata.json` (L5) because every directory a copy install
@@ -56,7 +56,8 @@ REPO_SKILLS_LINKED_LAYOUT_VERSION=1
 #   layout_version REPO_SKILLS_LINKED_LAYOUT_VERSION
 #   min_version    the oldest tool version this repo is known to work with
 # and `"guardHook": "disabled"` only when the operator opted out (--no-guard),
-# same policy-vs-outcome rule as metadata_tracked_json.
+# same policy-vs-outcome rule as metadata_tracked_json. ownsSkillRegistration
+# is present only for a discovery entry the linked installer added.
 #
 # It deliberately records NEITHER `version` NOR `commit`: the version in force
 # is whatever the channel points at on this machine, read at runtime from
@@ -68,9 +69,10 @@ REPO_SKILLS_LINKED_LAYOUT_VERSION=1
 metadata_linked_json() {
   local link_root="$1" channel="$2" min_version="$3" guard_hook_policy="${4:-}"
   jq -n --arg root "$link_root" --arg channel "$channel" --arg min "$min_version" \
-    --argjson layout "$REPO_SKILLS_LINKED_LAYOUT_VERSION" --arg policy "$guard_hook_policy" '
+    --argjson owns "${5:-false}" --argjson layout "$REPO_SKILLS_LINKED_LAYOUT_VERSION" --arg policy "$guard_hook_policy" '
     {mode:"linked", link_root:$root, channel:$channel, layout_version:$layout}
     + (if $policy == "disabled" then {guardHook:$policy} else {} end)
+    + (if $owns then {ownsSkillRegistration:true} else {} end)
     + {min_version:$min}'
 }
 

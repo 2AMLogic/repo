@@ -60,9 +60,9 @@ During a Loom agent step, the guard also protects the primary checkout from comm
 
 Every category is configurable per repo (`REPO_GUARD_*`/`REPO_*` env vars or `guards.*` config keys, with legacy `LOOM_*` names honored). See [`skills/repo/SKILL.md`](skills/repo/SKILL.md#destructive-command-guard-pretooluse-hook) for the toggle table and resolution order. The owner review that classified the guard's confinement behavior against an external evidence set is recorded in [`docs/guard-confinement-review.md`](docs/guard-confinement-review.md). If the target already has a compatible guard wired (e.g. a pre-consolidation Loom install), the installer defers to it rather than adding a duplicate.
 
-**Deferral by other tooling is conditional, and it now holds.** Loom wires its own `.loom/hooks/guard-destructive.sh`, which is a dispatcher: it execs this canonical guard only when that copy passes **both** a version probe and a capability probe for **Bash-tool write confinement** (grepping for the `worktree-write-confinement` marker). This guard implements that category and emits the marker, so in a Loom-managed repo the dispatcher runs *this* guard rather than Loom's vendored `guard-destructive-generic.sh`.
+**Deferral by other tooling is conditional.** Loom wires its own `.loom/hooks/guard-destructive.sh`, which is a dispatcher: it execs this canonical guard only when the installed copy is readable and passes all four probes — the version probe (`repo#29`), **Bash-tool write confinement** (`worktree-write-confinement`), masking of `gh --search` and `jq --arg`/`--argjson` values (`--comment|--search` and `--arg|--argjson`), and the `--body @path` literal-string deny for comment bodies (`gh-comment-body-literal-at`). An absent, unreadable, or ineligible copy sends the dispatcher to Loom's vendored `guard-destructive-generic.sh` when that copy is readable and not empty. When neither guard can run, Loom v0.20.175 denies the command, unless `LOOM_GUARD_WIRING_FAILOPEN=1` is set in the environment that starts the session. A repository that sets `guards.genericGuard` to `"vendored"` keeps a usable vendored guard even when the installed copy is eligible. Which guard runs therefore depends on the Repo Skills and Loom versions installed together.
 
-That was not true before 0.9.0, and the difference mattered: the capability probe is a single marker that switches which guard runs **entirely**, so satisfying it while behind on other categories would have silently downgraded protection. Emitting it was therefore gated on reaching behavioral parity with the vendored copy, verified by comparing both guards' deny/allow decisions over the full pattern surface rather than by counting features. The reconciliation closed a `git stash` gap (`pop`/`drop`/`clear` had **no** coverage here at all) and four checks that scanned the raw command instead of the literal-redacted working copy — which made this guard deny ordinary prose that merely mentioned a destructive statement. Bare AWS IAM deletes now ask in both copies (#914). This guard still denies `az … delete` and `gcloud … delete` by default. Setting `guards.cloudCli` to `false` opts out of those two denies.
+Before 0.9.0 this guard lacked Bash-tool write confinement and failed that probe, so the dispatcher ran Loom's vendored copy. Passing the probes switches which guard runs **entirely**, so passing them while behind on other categories would have silently downgraded protection. Emitting the `worktree-write-confinement` marker was therefore gated on reaching behavioral parity with the vendored copy, verified by comparing both guards' deny/allow decisions over the full pattern surface rather than by counting features. The reconciliation closed a `git stash` gap (`pop`/`drop`/`clear` had **no** coverage here at all) and four checks that scanned the raw command instead of the literal-redacted working copy — which made this guard deny ordinary prose that merely mentioned a destructive statement. Bare AWS IAM deletes now ask in both copies (#914). This guard still denies `az … delete` and `gcloud … delete` by default. Setting `guards.cloudCli` to `false` opts out of those two denies.
 
 ## Handoff notes at session start
 
@@ -76,7 +76,7 @@ A note is repo-scoped, which makes "no note in this repo" and "no note anywhere"
 
 The `SessionStart` hook above gets the note into **Claude's** context. It shows the **human** nothing before the session starts — you quit, relaunch, and there's no visible signal that the previous session left instructions. Pass `--shell-wrapper` to `install.sh` to also opt into a shell `claude` wrapper that prints a compact banner (note path, age, a `##`-header outline, and a STALE warning past seven days) *before* Claude starts.
 
-This is the **one thing the installer writes outside the target repo** — it edits your shell rc (`~/.zshrc` or `~/.bashrc`, detected from `$SHELL`/`$ZSH_VERSION`/`$BASH_VERSION`; fish isn't supported yet and is skipped with a clear message rather than half-supported) — so it is treated with more care than everything else installed:
+This is the **one thing a copy install writes outside the target repo** — it edits your shell rc (`~/.zshrc` or `~/.bashrc`, detected from `$SHELL`/`$ZSH_VERSION`/`$BASH_VERSION`; fish isn't supported yet and is skipped with a clear message rather than half-supported) — so it is treated with more care than everything else installed:
 
 - **Off by default.** `--yes`/non-interactive installs are a **strict no-op** for this feature unless `--shell-wrapper` is also passed — the rc file is neither read nor written. An interactive install without the flag still *offers* it via a confirm (default **N**), always showing the exact pending diff first.
 - **Marker-bounded and idempotent**, same convention as the `CLAUDE.md` block (`# BEGIN REPO-SKILLS CLAUDE WRAPPER` / `# END …`) — re-running `--shell-wrapper` replaces the block in place rather than duplicating it.
@@ -171,6 +171,12 @@ The installer copies the skill files into a target repository's `.claude/` (Clau
 ```
 
 To remove: `./uninstall.sh /path/to/target-repo`.
+
+A plain `./install.sh <target>` over a `--dev` install switches that target back
+to copies: each symlink is replaced by a regular rendered file, and the source
+clone is only read. The `.gitignore` rules the dev install added (`.claude/` and
+the `.agents/skills/` entries) stay, so the copies remain ignored until you
+remove those rules.
 
 ### Opting out of the guard
 
@@ -298,7 +304,41 @@ The installer is designed to coexist with whatever already lives in the consumer
 
 Nothing else in the target repository is read or modified.
 
-Opt-in only, and outside the target repository: with `--shell-wrapper`, your shell rc (`~/.zshrc` or `~/.bashrc`) gains two marker-bounded blocks (`# BEGIN REPO-SKILLS CLAUDE WRAPPER` / `# END …` and `# BEGIN REPO-SKILLS CODEX WRAPPER` / `# END …`), backed up first — see "Optional: surface the note to the human too" and "Optional: Codex operator wrapper" above.
+Opt-in only, and outside the target repository: with `--shell-wrapper`, your shell rc (`~/.zshrc` or `~/.bashrc`) gains two marker-bounded blocks (`# BEGIN REPO-SKILLS CLAUDE WRAPPER` / `# END …` and `# BEGIN REPO-SKILLS CODEX WRAPPER` / `# END …`), backed up first — see "Optional: surface the note to the human too" and "Optional: Codex operator wrapper" above. `install.sh --global` is the other opt-in write outside any repository; it has no target at all — see "Global install" below.
+
+### Global install (`--global`)
+
+Copy mode installs into one repository. `--global` instead links **your home directory** to a channel of this machine's link root, so `/repo:<command>` (Claude Code), `/repo-<command>` (Antigravity CLI) and `$repo-<command>` (Codex CLI) are on offer in every workspace: new repositories, scratch checkouts, and repositories that never ran the installer. It is the user-level counterpart of the linked mode in [`INSTALLER-CONTRACT.md`](INSTALLER-CONTRACT.md), where `install.sh --host` installs a release once per machine and `install.sh --link` points one repository at it.
+
+```bash
+install.sh --host --root /opt/2amlogic --channel stable   # once per machine
+install.sh --global                                        # once per user
+install.sh --global --link=canary --root /opt/2amlogic     # another channel or link root
+install.sh --global --dry-run                              # list what a run would write
+uninstall.sh --global                                      # take it out again
+```
+
+The channel must already be hosted; a missing one fails before anything is written and prints the `install.sh --host` command to run. Every link goes through the channel, so moving it — `install.sh --host --root <link-root> --channel <name>` — upgrades every workspace on the machine with nothing to re-run. `--global` takes no target repository, writes nothing into any repository, and asks before it writes (`-y` to skip the question).
+
+What it writes under `$HOME`:
+
+| Path | Holds | Left out by |
+|---|---|---|
+| `~/.claude/commands/repo` | link to `<link-root>/repo/<channel>/commands/repo` — every `/repo:<command>` | `--no-claude` |
+| `~/.claude/skills/repo` | link to `<link-root>/repo/<channel>/skills/repo` | `--no-claude` |
+| `~/.gemini/config/skills/repo` | link to `<link-root>/repo/<channel>/codex-skills` — Antigravity CLI's user-level skills directory | — |
+| `~/.gemini/config/skills.json` | one `entries` item, `{"path": "<link-root>/repo/<channel>/codex-skills", "exclude": ["references"]}`, which is how Antigravity CLI is told to scan the `repo` and `repo-<command>` skills inside that directory | — |
+| `~/.codex/skills/repo` | link to the same `codex-skills` directory — Codex CLI's user-level skills | `--no-codex`; also when `~/.codex/skills` does not exist (pass `--codex` to create it) |
+| `~/.agents/skills/repo` | link to the same directory — the shared user-level skills location | `--no-codex`; also when `~/.agents/skills` does not exist |
+| `~/.config/repo-skills/global-install.json` | the ownership receipt: every link, the `skills.json` entry, and the directories the installer created | — |
+
+**What is already there stays.** A file, directory or symlink that `--global` did not write is never replaced: the run names it and stops before writing anything. `skills.json` is merged, not replaced — other `entries`, other fields and the file mode are kept — and a file that is a symlink, or does not hold one JSON object, stops the run the same way. A later run with the same flags changes nothing; the flags describe the wanted state, so a later run with `--no-claude` or `--no-codex` removes that surface's links. `uninstall.sh --global` removes what the receipt records (a link is also removed when it has exactly the shape above, should the receipt be gone), prunes the directories the installer created only where they are empty, and leaves every other skill and entry alone.
+
+**Precedence in Claude Code is the reverse of copy mode.** A user-level skill overrides a project skill of the same name, and a skill overrides a `.claude/commands/` file of the same name, so `~/.claude/skills/repo` shadows a repository's own repo-pinned or `--dev` install in every workspace. Pass `--no-claude` on a machine where the repository's install must win. For Antigravity CLI the CLI's own guide ranks workspace discovery above the global configuration, so a repository's own `.agents/skills/repo` should win there; that order is taken from the guide and has not been verified in a live session, so do not rely on it either way.
+
+**Repo-relative paths.** The links make the command and skill files reachable from anywhere, but some commands then read further payload files by a path relative to the current repository — `.claude/skills/repo/scripts/…`, `.claude/skills/repo/references/…` or `.agents/skills/repo/references/…` — and in a workspace without a Repo Skills install those paths do not resolve, so those steps fail there. Run the installer in a repository that needs them. Affected commands: `/repo:all`, `/repo:branches`, `/repo:deps`, `/repo:followups`, `/repo:handoff`, `/repo:host-optimize`, `/repo:links`, `/repo:optimize-ci`, `/repo:org-policy`, `/repo:release`, `/repo:scrub`, `/repo:sudo`, `/repo:tidy`, `/repo:update-tools`.
+
+No hooks are wired: the destructive-command guard, the session-start handoff hook and `settings.json` stay per-repository, so an unconfigured workspace has none of them.
 
 ## Repository layout
 
@@ -330,18 +370,23 @@ hooks/repo/tests/test-*.sh   Hook suites — guard regression, handoff hook, CLA
 commands/repo/tests/test-*.sh  Command-contract suites — branches loss check,
                              verify-after-write, early sync-and-switch, tidy
                              KEEP tiers, C7 resync, C10 repo-owned pins, installer contract,
-                             linked install (contract L1-L8),
+                             linked install (contract L1-L8), global install,
+                             dev-to-copy install switch,
                              fork-network sweep,
                              scrub/all/prune contract, links precision, guard equivalence
                              (its case table lives in guard-equivalence-cases.txt),
                              README layout block vs disk, SKILL.md Commands
                              table vs disk, sudo.md guard note vs the guard,
+                             sudo.md paths, ownership and policy verification
+                             against captured sudo output (its fixtures live in
+                             fixtures/sudo/ and are recaptured by capture.sh),
                              WORK_LOG.md docs-PR self-loop contract,
                              followups pre-filing scrub step, /repo:all orphan-stage
                              ownership, CHANGELOG merged-work and version-citation
                              checks, label-description lint,
-                             version.sh, the installed-surface VERSION-bump gate, and
-                             per-command contracts (deps, followups, handoff, tidy,
+                             version.sh, the installed-surface VERSION gate, the
+                             release cut on main, and per-command contracts (deps,
+                             followups, handoff, tidy,
                              update-tools, release notes, gitignore, fixtures). The
                              full delegated list is in hooks/repo/tests/run.sh's header
 commands/repo/tests/test_*.py  Python suites for repo-optimize-ci.py, repo-org-policy.py and the
@@ -369,9 +414,14 @@ lib/resync-ignore.sh         C10 repo-owned pins: the one reader of .claude/skil
 lib/retired-files.sh         Install and resync verify ownership before removing retired files,
                              honor repo-owned pins and limit Codex cleanup to managed installs
 scripts/version.sh           Single source of truth for VERSION (`print|check|bump <level>|set <x.y.z>`, both accepting
-                             `--tag`/`--no-commit`; bump/set stage without committing mid merge/rebase/cherry-pick),
-                             used by /repo:release and CI
-scripts/check-installed-surface-version-bump.sh  CI gate: installed-surface changes need a VERSION bump or the no-surface-change marker
+                             `--tag`/`--no-commit`; bump/set stage without committing mid merge/rebase/cherry-pick;
+                             bump folds the pending changelog.d/ entries), used by /repo:release and the release cut
+scripts/check-installed-surface-version-bump.sh  Installed-surface VERSION gate: on main, is a change waiting for a release;
+                             on a PR (--forbid-bump), does it change a version value
+scripts/cut-release.sh       The release cut on main (tag-version.yml): judges each merge since the last release
+                             and bumps, folds the pending entries a PR left in changelog.d/<name>.md and verifies
+                             one release for what is due (the directory exists only while entries are pending);
+                             --publish tags and publishes what main has released, oldest first
 ```
 
 ## Adding a skill
