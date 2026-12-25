@@ -12618,6 +12618,87 @@ write_target_scan_failure_detail() {
     esac
 }
 
+# drop_shell_comments(cmd) -- cmd with the text of every `#` comment removed,
+# including comments inside `$( … )`, backticks and heredoc bodies (#1297).
+# strip_shell_comments() keeps those, and the quote trackers of the write scan
+# read a quote in one (`# it's`) as an opener that masks the lines below it.
+# The result only ever feeds an ADDITIONAL write scan, so a `#` misread here
+# cannot remove a target the scan of the unchanged text finds.
+drop_shell_comments() {
+    printf '%s\n' "$1" | LC_ALL=C awk '
+        { buf = buf $0 "\n" }
+        END {
+            sq = sprintf("%c", 39); bt = sprintf("%c", 96)
+            n = split(buf, C, "")
+            ws = 1
+            for (i = 1; i < n; i++) {
+                c = C[i]; e = C[i + 1]; f = F[d]   # f: the open context
+                if (hd && (i == 1 || C[i - 1] == "\n")) {   # delimiter line?
+                    line = ""
+                    for (j = i; j < n && C[j] != "\n"; j++) line = line C[j]
+                    bare = line
+                    sub(/^\t+/, "", bare)
+                    if (bare == W[hh]) {
+                        d = base; printf "%s\n", line; i = j; ws = 1
+                        if (++hh > hn) hd = hn = 0
+                        continue
+                    }
+                }
+                if (f == sq || f == "A") {          # single and ANSI-C quotes
+                    if (f == "A" && c == "\\") { printf "%s%s", c, e; i++; continue }
+                    if (c == sq) d--
+                    printf "%s", c
+                    continue
+                }
+                if (c == "\\") { printf "%s%s", c, e; i++; ws = 0; continue }
+                if (c == "$" && e == "(") {
+                    F[++d] = (C[i + 2] == "(") ? "a" : "("
+                    printf "$("; i++; ws = 1
+                    continue
+                }
+                if (c == "$" && (e == "{" || e == "$" || (e == sq && f != "\""))) {
+                    if (e == "{") F[++d] = "{"
+                    if (e == sq) F[++d] = "A"
+                    printf "%s%s", c, e; i++; ws = 0
+                    continue
+                }
+                if (c == bt) {
+                    if (f == bt) { d--; ws = 0 } else { F[++d] = bt; ws = 1 }
+                    printf "%s", c
+                    continue
+                }
+                if (c == "\"") {
+                    if (f == "\"") d--; else F[++d] = c
+                    printf "%s", c; ws = 0
+                    continue
+                }
+                if (f == "\"") { printf "%s", c; continue }
+                if (c == sq) { F[++d] = c; printf "%s", c; ws = 0; continue }
+                if (f == "{") { if (c == "}") d--; printf "%s", c; ws = 0; continue }
+                if (c == "(") F[++d] = (f == "a" || e == "(") ? "a" : "("
+                else if (c == ")" && (f == "(" || f == "a")) d--
+                if (f != "a") {
+                    if (c == "#" && ws) {       # a comment: drop it
+                        while (i + 1 < n && C[i + 1] != "\n" && !(f == bt && C[i + 1] == bt)) i++
+                        continue
+                    }
+                    if (c == "<" && e == "<" && C[i + 2] != "<" && C[i - 1] != "<") {
+                        j = i + 2
+                        if (C[j] == "-") j++
+                        while (C[j] == " " || C[j] == "\t") j++
+                        w = ""
+                        for (; j < n && C[j] !~ /^[ \t\n;&|<>()]$/; j++)
+                            if (C[j] != sq && C[j] != "\"" && C[j] != "\\") w = w C[j]
+                        if (w != "") W[++hn] = w
+                    }
+                    if (c == "\n" && hn && !hd) { hd = 1; hh = 1; base = d; F[++d] = "(" }
+                }
+                printf "%s", c
+                ws = (c ~ /^[ \t\n;&|()<>]$/)
+            }
+        }'
+}
+
 extract_write_targets() {
     # Reuses THIS file's own _ESCAPE_AWK/_QSPLIT_AWK (defined above, shared
     # with parse_force_ops()/extract_rm_targets()/command_has_shell_segment()
@@ -12630,6 +12711,15 @@ extract_write_targets() {
     local write_scan="$1" write_awk
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
+    fi
+    # `drop-comments` (#1297): scan the comment-free copy, or emit nothing when
+    # there is no comment to drop.
+    if [[ "${4:-}" == "drop-comments" ]]; then
+        [[ "$write_scan" == *"#"* ]] || return 0
+        local plain
+        plain=$(drop_shell_comments "$write_scan") || return 1
+        [[ "$plain" != "$write_scan" ]] || return 0
+        write_scan="$plain"
     fi
     # rejoin_redir_amp() -- repo#1241. qsplit() cuts the command at EVERY
     # unquoted `&`, including the one inside a redirection (`>&word`, `<&fd`,
@@ -16607,6 +16697,13 @@ if worktree_isolation_guard_enabled && \
 
     _wt_scan_rc=0
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _wt_scan_rc=$?
+    # A second scan without the comments ADDS the targets a quote inside one hid
+    # (#1297). The first scan stays, so none of its denials can be lost.
+    _wt_plain_targets=""
+    if [[ "$_wt_scan_rc" -eq 0 && "$COMMAND" == *"#"* ]]; then
+        _wt_plain_targets=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" "" drop-comments) || _wt_scan_rc=$?
+        [[ -z "$_wt_plain_targets" ]] || WRITE_TARGETS+=$'\n'"$_wt_plain_targets"
+    fi
     if [[ "$_wt_scan_rc" -ne 0 ]]; then
         if _wt_isolation_in_play || _wt_pin_valid; then
             _wt_scan_detail=$(write_target_scan_failure_detail "$_wt_scan_rc")

@@ -6840,6 +6840,51 @@ else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: #1297: substitution heads are split with a regex separator"
 fi
 
+# A quote inside a `#` comment is plain text to the shell, also inside a
+# substitution or a script a heredoc feeds to one. The rows run under the
+# platform awk (One True Awk on macOS) and again under mawk where installed.
+_wtc1297_comment_rows() {
+    local nl="$_NL1209" bad="$WTC_MAIN/c1297.sh" shape cmd
+    local -a shapes=(
+        "a redirect in \$( )" "x=\$(true # it's${nl}echo a > $bad${nl})"
+        "a redirect in backticks" "x=\`true # it's${nl}echo a > $bad${nl}\`"
+        "cp in \$( )" "x=\$(true # it's${nl}cp /tmp/s $bad${nl})"
+        "tee in \$( )" "x=\$(true # it's${nl}echo a | tee $bad${nl})"
+        "tee in backticks" "x=\`true # it's${nl}echo a | tee $bad${nl}\`"
+        "a double quote in the comment" "x=\$(true # say \"hi${nl}echo a > $bad${nl})"
+        "a quoted substitution" "echo \"\$(true # it's${nl}echo a > $bad${nl})\""
+        "a nested substitution" "x=\$(echo \$(true # it's${nl}echo a > $bad${nl}))"
+        "a script a heredoc feeds to bash" "bash <<'EOF'${nl}true # it's${nl}echo a > $bad${nl}EOF"
+        "a substitution inside such a script" "bash <<'EOF'${nl}x=\$(true # it's${nl}echo a > $bad${nl})${nl}EOF"
+        "a redirect after such a heredoc" "cat <<EOF${nl}It's${nl}EOF${nl}x=\$(true # it's${nl}echo a > $bad${nl})"
+    )
+    local i
+    for ((i = 0; i < ${#shapes[@]}; i += 2)); do
+        shape="${shapes[i]}"; cmd="${shapes[i + 1]}"
+        _wtc1297_row "#1297 comment quote$1: $shape denies" "$cmd" "$bad"
+    done
+    # The unchanged text already denies this one, under a destination that keeps
+    # the closing backtick, so only the rule is asserted.
+    assert_deny_tag "#1297 comment quote$1: cp in backticks denies" \
+        "x=\`true # it's${nl}cp /tmp/s $bad${nl}\`" "$WTC_WT" "worktree-write-confinement"
+    assert_allow "#1297 comment quote$1: a worktree write after the comment allows" \
+        "x=\$(true # it's${nl}echo a > $WTC_WT/ok1297.sh${nl})" "$WTC_WT"
+    assert_allow "#1297 comment quote$1: a write named only in a comment inside a substitution allows" \
+        "x=\$(true # it's done${nl})" "$WTC_WT"
+    assert_allow "#1297 comment quote$1: a # inside a quoted word starts no comment" \
+        "x=\$(echo 'a # b > $bad')" "$WTC_WT"
+}
+_wtc1297_comment_rows ""
+if command -v mawk >/dev/null 2>&1; then
+    _wtc1297_shim=$(mktemp -d)
+    ln -s "$(command -v mawk)" "$_wtc1297_shim/awk"
+    _wtc1297_path="$PATH"
+    PATH="$_wtc1297_shim:$PATH"
+    _wtc1297_comment_rows " (mawk)"
+    PATH="$_wtc1297_path"
+    rm -f "$_wtc1297_shim/awk"; rmdir "$_wtc1297_shim"
+fi
+
 # Legitimate shapes: the operand list is preserved and worktree writes allow.
 assert_allow "#1297: a later multiline assignment leaves an earlier function write allowed" \
     'report() { tee "$*"; }; report draft notes; IFS=:; msg="a'"${_NL1209}"'b"' "$WTC_WT"
