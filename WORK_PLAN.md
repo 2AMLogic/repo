@@ -3,12 +3,11 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T10:43:46Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T12:35:00Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#1396**: fix(guard): handle whitespace in recursive storage commands *(held: champion merge-risk hold)*
 - **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary *(held: champion merge-risk hold)*
 - **#1585**: chore(guard-engine): move the loom-guard pin from v0.1.1 to v0.2.0 (#1582) *(held: champion merge-risk hold)*
 
@@ -44,7 +43,6 @@ Issues currently being built (`loom:building`).
 - **#952**: Apply Repo Skills guard policies to commands behind leading sudo options
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions
 - **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209)
-- **#1393**: Guard handling of whitespace in recursive storage commands
 - **#1532**: Apply checkout-write policy consistently to the three reported fixture families
 - **#1582**: Move the opt-in Rust guard pin from loom-guard v0.1.1 to v0.2.0
 
@@ -58,7 +56,6 @@ PRs waiting on Judge (`loom:review-requested`).
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#1396**: fix(guard): handle whitespace in recursive storage commands — closes #1393 *(held: champion merge-risk hold)*
 - **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary — closes #1297 *(held: champion merge-risk hold)*
 - **#1585**: chore(guard-engine): move the loom-guard pin from v0.1.1 to v0.2.0 (#1582) — closes #1582 *(held: champion merge-risk hold)*
 
@@ -110,7 +107,6 @@ Issues carrying `loom:curated`.
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions *(curated)*
 - **#1293**: guard: a second redirection glued onto the first redirect's destination (`echo x >/tmp/z><primary>/evil.sh`) is never judged, so the write into the primary checkout is allowed (worktree confinement) *(curated)* *(held)*
 - **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209) *(curated)*
-- **#1393**: Guard handling of whitespace in recursive storage commands *(curated)*
 - **#1532**: Apply checkout-write policy consistently to the three reported fixture families *(curated)*
 - **#1577**: rm-scope guard misses a quoted rm flag, an env -S payload, a line continuation and a backslash inside the rm word *(curated)*
 - **#1582**: Move the opt-in Rust guard pin from loom-guard v0.1.1 to v0.2.0 *(curated)*
@@ -127,15 +123,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 3 |
+| Operator merge-risk holds | 2 |
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 6 |
-| Held, no other bucket | 26 |
+| In Progress (`loom:building`) | 5 |
+| Held, no other bucket | 25 |
 | PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 3 |
-| Curated | 48 |
+| Approved PRs awaiting merge | 2 |
+| Curated | 47 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

@@ -13,6 +13,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-25
 
+- **PR #1396**: fix(guard): handle whitespace in recursive storage commands
+- **Issue #1393** (closed): Guard handling of whitespace in recursive storage commands
 - **PR #1587**: fix: refuse a /repo:sudo install for a login sudoers reads as more than one account
 - **Issue #1548** (closed): Refuse a login /repo:sudo cannot write as exactly one account in the sudoers user field
 - **PR #1570**: feat: add install.sh --global to link a user's home to a channel
