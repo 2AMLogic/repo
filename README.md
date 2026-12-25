@@ -76,7 +76,7 @@ A note is repo-scoped, which makes "no note in this repo" and "no note anywhere"
 
 The `SessionStart` hook above gets the note into **Claude's** context. It shows the **human** nothing before the session starts — you quit, relaunch, and there's no visible signal that the previous session left instructions. Pass `--shell-wrapper` to `install.sh` to also opt into a shell `claude` wrapper that prints a compact banner (note path, age, a `##`-header outline, and a STALE warning past seven days) *before* Claude starts.
 
-This is the **one thing the installer writes outside the target repo** — it edits your shell rc (`~/.zshrc` or `~/.bashrc`, detected from `$SHELL`/`$ZSH_VERSION`/`$BASH_VERSION`; fish isn't supported yet and is skipped with a clear message rather than half-supported) — so it is treated with more care than everything else installed:
+This is the **one thing a copy install writes outside the target repo** — it edits your shell rc (`~/.zshrc` or `~/.bashrc`, detected from `$SHELL`/`$ZSH_VERSION`/`$BASH_VERSION`; fish isn't supported yet and is skipped with a clear message rather than half-supported) — so it is treated with more care than everything else installed:
 
 - **Off by default.** `--yes`/non-interactive installs are a **strict no-op** for this feature unless `--shell-wrapper` is also passed — the rc file is neither read nor written. An interactive install without the flag still *offers* it via a confirm (default **N**), always showing the exact pending diff first.
 - **Marker-bounded and idempotent**, same convention as the `CLAUDE.md` block (`# BEGIN REPO-SKILLS CLAUDE WRAPPER` / `# END …`) — re-running `--shell-wrapper` replaces the block in place rather than duplicating it.
@@ -304,7 +304,41 @@ The installer is designed to coexist with whatever already lives in the consumer
 
 Nothing else in the target repository is read or modified.
 
-Opt-in only, and outside the target repository: with `--shell-wrapper`, your shell rc (`~/.zshrc` or `~/.bashrc`) gains two marker-bounded blocks (`# BEGIN REPO-SKILLS CLAUDE WRAPPER` / `# END …` and `# BEGIN REPO-SKILLS CODEX WRAPPER` / `# END …`), backed up first — see "Optional: surface the note to the human too" and "Optional: Codex operator wrapper" above.
+Opt-in only, and outside the target repository: with `--shell-wrapper`, your shell rc (`~/.zshrc` or `~/.bashrc`) gains two marker-bounded blocks (`# BEGIN REPO-SKILLS CLAUDE WRAPPER` / `# END …` and `# BEGIN REPO-SKILLS CODEX WRAPPER` / `# END …`), backed up first — see "Optional: surface the note to the human too" and "Optional: Codex operator wrapper" above. `install.sh --global` is the other opt-in write outside any repository; it has no target at all — see "Global install" below.
+
+### Global install (`--global`)
+
+Copy mode installs into one repository. `--global` instead links **your home directory** to a channel of this machine's link root, so `/repo:<command>` (Claude Code), `/repo-<command>` (Antigravity CLI) and `$repo-<command>` (Codex CLI) are on offer in every workspace: new repositories, scratch checkouts, and repositories that never ran the installer. It is the user-level counterpart of the linked mode in [`INSTALLER-CONTRACT.md`](INSTALLER-CONTRACT.md), where `install.sh --host` installs a release once per machine and `install.sh --link` points one repository at it.
+
+```bash
+install.sh --host --root /opt/2amlogic --channel stable   # once per machine
+install.sh --global                                        # once per user
+install.sh --global --link=canary --root /opt/2amlogic     # another channel or link root
+install.sh --global --dry-run                              # list what a run would write
+uninstall.sh --global                                      # take it out again
+```
+
+The channel must already be hosted; a missing one fails before anything is written and prints the `install.sh --host` command to run. Every link goes through the channel, so moving it — `install.sh --host --root <link-root> --channel <name>` — upgrades every workspace on the machine with nothing to re-run. `--global` takes no target repository, writes nothing into any repository, and asks before it writes (`-y` to skip the question).
+
+What it writes under `$HOME`:
+
+| Path | Holds | Left out by |
+|---|---|---|
+| `~/.claude/commands/repo` | link to `<link-root>/repo/<channel>/commands/repo` — every `/repo:<command>` | `--no-claude` |
+| `~/.claude/skills/repo` | link to `<link-root>/repo/<channel>/skills/repo` | `--no-claude` |
+| `~/.gemini/config/skills/repo` | link to `<link-root>/repo/<channel>/codex-skills` — Antigravity CLI's user-level skills directory | — |
+| `~/.gemini/config/skills.json` | one `entries` item, `{"path": "<link-root>/repo/<channel>/codex-skills", "exclude": ["references"]}`, which is how Antigravity CLI is told to scan the `repo` and `repo-<command>` skills inside that directory | — |
+| `~/.codex/skills/repo` | link to the same `codex-skills` directory — Codex CLI's user-level skills | `--no-codex`; also when `~/.codex/skills` does not exist (pass `--codex` to create it) |
+| `~/.agents/skills/repo` | link to the same directory — the shared user-level skills location | `--no-codex`; also when `~/.agents/skills` does not exist |
+| `~/.config/repo-skills/global-install.json` | the ownership receipt: every link, the `skills.json` entry, and the directories the installer created | — |
+
+**What is already there stays.** A file, directory or symlink that `--global` did not write is never replaced: the run names it and stops before writing anything. `skills.json` is merged, not replaced — other `entries`, other fields and the file mode are kept — and a file that is a symlink, or does not hold one JSON object, stops the run the same way. A later run with the same flags changes nothing; the flags describe the wanted state, so a later run with `--no-claude` or `--no-codex` removes that surface's links. `uninstall.sh --global` removes what the receipt records (a link is also removed when it has exactly the shape above, should the receipt be gone), prunes the directories the installer created only where they are empty, and leaves every other skill and entry alone.
+
+**Precedence in Claude Code is the reverse of copy mode.** A user-level skill overrides a project skill of the same name, and a skill overrides a `.claude/commands/` file of the same name, so `~/.claude/skills/repo` shadows a repository's own repo-pinned or `--dev` install in every workspace. Pass `--no-claude` on a machine where the repository's install must win. For Antigravity CLI the CLI's own guide ranks workspace discovery above the global configuration, so a repository's own `.agents/skills/repo` should win there; that order is taken from the guide and has not been verified in a live session, so do not rely on it either way.
+
+**Repo-relative paths.** The links make the command and skill files reachable from anywhere, but some commands then read further payload files by a path relative to the current repository — `.claude/skills/repo/scripts/…`, `.claude/skills/repo/references/…` or `.agents/skills/repo/references/…` — and in a workspace without a Repo Skills install those paths do not resolve, so those steps fail there. Run the installer in a repository that needs them. Affected commands: `/repo:all`, `/repo:branches`, `/repo:deps`, `/repo:followups`, `/repo:handoff`, `/repo:host-optimize`, `/repo:links`, `/repo:optimize-ci`, `/repo:org-policy`, `/repo:release`, `/repo:scrub`, `/repo:sudo`, `/repo:tidy`, `/repo:update-tools`.
+
+No hooks are wired: the destructive-command guard, the session-start handoff hook and `settings.json` stay per-repository, so an unconfigured workspace has none of them.
 
 ## Repository layout
 
@@ -336,7 +370,7 @@ hooks/repo/tests/test-*.sh   Hook suites — guard regression, handoff hook, CLA
 commands/repo/tests/test-*.sh  Command-contract suites — branches loss check,
                              verify-after-write, early sync-and-switch, tidy
                              KEEP tiers, C7 resync, C10 repo-owned pins, installer contract,
-                             linked install (contract L1-L8),
+                             linked install (contract L1-L8), global install,
                              dev-to-copy install switch,
                              fork-network sweep,
                              scrub/all/prune contract, links precision, guard equivalence

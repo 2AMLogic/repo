@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Repo Skills uninstaller — remove installed skills from a target repository.
 #
-# Usage: ./uninstall.sh [-y] [/path/to/target-repo]
+# Usage: ./uninstall.sh [-y] [--global] [/path/to/target-repo]
+#
+# --global removes the user-level install that `install.sh --global` made
+# under $HOME (the ~/.claude, ~/.gemini/config, ~/.codex and ~/.agents links,
+# its skills.json entry and its receipt) and takes no target. It removes only
+# what that installer wrote — see lib/linked-install.sh, GLOBAL INSTALL.
 
 set -euo pipefail
 
@@ -137,14 +142,25 @@ remove_settings_hook_entry() {  # <settings-path> <hook-key> <command> <label>
 
 TARGET=""
 YES=false
+GLOBAL=false
 for arg in "$@"; do
   case "$arg" in
     -y|--yes) YES=true ;;
+    --global) GLOBAL=true ;;
     -h|--help) sed -n '2,4p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) error "Unknown option: $arg" ;;
     *)  TARGET="$arg" ;;
   esac
 done
+
+# --global (repo#1554): the user-level install under $HOME, no target. Ahead
+# of the target handling below, which defaults one to `.`.
+if [[ "$GLOBAL" == true ]]; then
+  if [[ -n "$TARGET" ]]; then
+    error "--global takes no target directory (got '$TARGET'): it removes the user-level install from \$HOME. To uninstall one repository, run: uninstall.sh '$TARGET'"
+  fi
+  global_uninstall
+fi
 
 [[ -n "$TARGET" ]] || TARGET="."
 TARGET="$(cd "$TARGET" 2>/dev/null && pwd)" || error "Target directory does not exist"

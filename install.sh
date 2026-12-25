@@ -7,7 +7,15 @@
 # Options:
 #   --skills=a,b,c    Install only these commands (default: all)
 #   --no-codex        Skip the Codex-side skill surface (.agents/skills/repo/ + repo-<verb>/)
-#                     and install only the Claude Code surface. Default: both
+#                     and install only the Claude Code surface. Default: both.
+#                     With --global: skip the Codex CLI user-level links
+#                     (~/.codex/skills/repo, ~/.agents/skills/repo).
+#   --no-claude       With --global: skip the Claude Code user-level links
+#                     (~/.claude/commands/repo, ~/.claude/skills/repo).
+#   --codex           With --global: also link ~/.codex/skills/repo where
+#                     ~/.codex/skills does not exist yet (it is created).
+#                     Default: the Codex CLI links are written only where
+#                     ~/.codex/skills or ~/.agents/skills already exists.
 #   --no-guard        Do not copy or wire the Repo Skills destructive-command
 #                     guard (hooks/guard-destructive.sh + its PreToolUse entry
 #                     in .claude/settings.json). The opt-out is PERSISTED as
@@ -40,7 +48,9 @@
 #                     point. Default: off. Even without this flag, an
 #                     interactive install still offers it via a confirm (default
 #                     N, diff shown first); under --yes it is always a strict
-#                     no-op unless this flag is also passed.
+#                     no-op unless this flag is also passed. In copy mode this
+#                     is the one write outside the target repo; --host and
+#                     --global are the other modes, and have their own.
 #   -h, --help        Show this help
 #
 # Linked install mode (INSTALLER-CONTRACT.md L1-L8) — a second way to install,
@@ -62,6 +72,31 @@
 #                     directories. Accepts --root, --no-codex, --no-guard,
 #                     --dry-run, -y. Switches a copy install to linked (and a
 #                     plain copy install switches back), leaving no mix.
+#   --global          Link the CURRENT USER's home directory to a channel, so
+#                     the /repo commands are on offer in EVERY workspace,
+#                     configured or not:
+#                       ~/.claude/commands/repo, ~/.claude/skills/repo
+#                           (Claude Code; skipped with --no-claude)
+#                       ~/.gemini/config/skills/repo, plus one entry in
+#                       ~/.gemini/config/skills.json   (Antigravity CLI)
+#                       ~/.codex/skills/repo, ~/.agents/skills/repo
+#                           (Codex CLI; see --no-codex and --codex)
+#                     Each is a symlink into <link-root>/repo/<channel>, so
+#                     moving the channel upgrades every workspace at once.
+#                     Takes no consumer and writes nothing into any repository;
+#                     wires no hooks and no settings.json. A file, directory
+#                     or symlink it did not write is never replaced: the run
+#                     names it and stops before writing anything. What it wrote
+#                     is recorded in ~/.config/repo-skills/global-install.json
+#                     and removed by: uninstall.sh --global
+#       --link[=<channel>]  The channel to link to (default: stable)
+#       --root <dir>      Link root. Default /opt/2amlogic
+#       --no-claude, --no-codex, --codex, --dry-run, -y
+#                     As above. The channel must already be hosted
+#                     (--host); a missing one fails before any write.
+#                     In Claude Code a user-level skill overrides a project
+#                     skill of the same name, so ~/.claude/skills/repo outranks
+#                     a repository's own repo-pinned or --dev install.
 #
 # Examples:
 #   ./install.sh ~/projects/my-app
@@ -72,6 +107,8 @@
 #   ./install.sh -y --shell-wrapper ~/projects/my-app   # opt into the shell wrapper non-interactively
 #   ./install.sh --host --root /opt/2amlogic --channel stable   # once per machine
 #   ./install.sh --link ~/projects/my-app   # once per repo: three committed symlinks
+#   ./install.sh --global                  # once per user: every workspace gets /repo:*
+#   ./install.sh --global --link=canary --root /opt/2amlogic --dry-run   # preview
 
 set -euo pipefail
 
@@ -374,7 +411,8 @@ linked_resolve_root() {
   if [[ -z "$LINK_ROOT" ]]; then
     LINK_ROOT="$DEFAULT_LINK_ROOT"
   fi
-  if [[ "$LINK" == true && ( ! -d "$LINK_ROOT" || ! -x "$LINK_ROOT" ) ]]; then
+  # --link and --global only read the root; --host writes it.
+  if [[ ( "$LINK" == true || "$GLOBAL" == true ) && ( ! -d "$LINK_ROOT" || ! -x "$LINK_ROOT" ) ]]; then
     error "cannot access link root $LINK_ROOT; mount the hosted payload and grant traversal access"
   fi
   if [[ ! -d "$LINK_ROOT" ]]; then
@@ -383,7 +421,7 @@ linked_resolve_root() {
   then re-run this command."
   fi
   LINK_ROOT="$(cd "$LINK_ROOT" && pwd -P)" || error "cannot enter link root $LINK_ROOT"
-  if [[ "$LINK" != true && ! -w "$LINK_ROOT" ]]; then
+  if [[ "$LINK" != true && "$GLOBAL" != true && ! -w "$LINK_ROOT" ]]; then
     error "link root $LINK_ROOT is not writable by $(id -un) (this installer never calls sudo). Hand it to the installing user — a one-time step for whoever administers the machine:
     sudo chown -R \"$(id -u):$(id -g)\" $(printf %q "$LINK_ROOT")
   then re-run this command."
@@ -1253,6 +1291,9 @@ YES=false
 DEV=false
 SHELL_WRAPPER=false
 CODEX=true
+# --global's surface switches (ignored, and refused, in every other mode).
+CLAUDE=true
+CODEX_OPT_IN=false
 # --no-guard given on THIS invocation (repo#557). The effective policy, which
 # also honors a saved opt-out, is resolved into GUARD_POLICY further down.
 NO_GUARD=false
@@ -1268,6 +1309,7 @@ CODEX_INSTALLED=false
 # neither is implied by any other flag; copy mode stays the default.
 HOST=false            # --host: write the payload into the link root
 LINK=false            # --link[=<channel>]: link a consumer to a channel
+GLOBAL=false          # --global: link the current user's home to a channel
 LINK_ROOT=""          # --root <dir>; default DEFAULT_LINK_ROOT once parsed
 LINK_CHANNEL=""       # --channel <name> / --link=<name>
 ACTIVATE=""           # --activate <version>: move a channel pointer, nothing else
@@ -1293,6 +1335,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --skills=*)      SKILLS_FILTER="${1#--skills=}" ;;
     --no-codex)      CODEX=false ;;
+    --no-claude)     CLAUDE=false ;;
+    --codex)         CODEX_OPT_IN=true ;;
     --no-guard)      NO_GUARD=true ;;
     --guard-engine=rust) GUARD_ENGINE_BIN=true ;;
     --guard-engine=*) error "Unknown --guard-engine value '${1#--guard-engine=}' (only 'rust' installs a binary)" ;;
@@ -1302,6 +1346,7 @@ while [[ $# -gt 0 ]]; do
     -y|--yes)        YES=true ;;
     --shell-wrapper) SHELL_WRAPPER=true ;;
     --host)          HOST=true ;;
+    --global)        GLOBAL=true ;;
     --link)          LINK=true ;;
     --link=*)        LINK=true; LINK_CHANNEL="${1#--link=}" ;;
     --root)          need_value "$1" "${2:-}" dir; shift; LINK_ROOT="$1" ;;
@@ -1334,9 +1379,13 @@ fi
 if [[ "$HOST" != true ]]; then
   [[ "$HOST_PRUNE" != true ]] || error "--prune is a --host action (install.sh --host --prune); without --host it would fall through to a copy-mode install, so nothing was done"
   [[ -z "$ACTIVATE" ]] || error "--activate is a --host action (install.sh --host --activate <version> --channel <name>); without --host it would fall through to a copy-mode install, so nothing was done"
-  if [[ "$LINK" != true ]]; then
-    [[ -z "$LINK_CHANNEL" ]] || error "--channel needs --host or --link; without either it would fall through to a copy-mode install, so nothing was done"
-    [[ -z "$LINK_ROOT" ]] || error "--root needs --host or --link; without either it would fall through to a copy-mode install, so nothing was done"
+  if [[ "$LINK" != true && "$GLOBAL" != true ]]; then
+    [[ -z "$LINK_CHANNEL" ]] || error "--channel needs --host, --link or --global; without any of them it would fall through to a copy-mode install, so nothing was done"
+    [[ -z "$LINK_ROOT" ]] || error "--root needs --host, --link or --global; without any of them it would fall through to a copy-mode install, so nothing was done"
+  fi
+  if [[ "$GLOBAL" != true ]]; then
+    [[ "$CLAUDE" == true ]] || error "--no-claude is a --global option; without --global it would be ignored, so nothing was done"
+    [[ "$CODEX_OPT_IN" != true ]] || error "--codex is a --global option; without --global it would be ignored, so nothing was done"
   fi
 else
   _host_actions=0
@@ -1344,6 +1393,12 @@ else
   [[ "$LIST_REQUESTED" == true ]] && _host_actions=$((_host_actions + 1))
   [[ -n "$ACTIVATE" ]] && _host_actions=$((_host_actions + 1))
   [[ "$_host_actions" -le 1 ]] || error "--list, --prune and --activate are separate --host actions; give one per command (nothing was changed)"
+fi
+
+# --global (repo#1554) is dispatched ahead of every consumer-facing step below:
+# it takes no target, so nothing may default one to `.` or read a repository.
+if [[ "$GLOBAL" == true ]]; then
+  global_mode
 fi
 
 if [[ "$HOST" == true ]]; then
