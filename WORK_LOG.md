@@ -11,6 +11,19 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #1570**: feat: add install.sh --global to link a user's home to a channel
+- **PR #1578**: fix(guard): deny rm behind redirections, distant flags, quoted env
+- **PR #1385**: docs: fix Loom guard selection wording in README and guard reference
+- **PR #1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview
+- **PR #1446**: fix(install): replace a symlinked destination instead of writing through it
+- **Issue #1554** (closed): feat(install): add --global symlink/linked install for Antigravity (~/.gemini/config) and Claude
+- **Issue #1517** (closed): rm-scope guard misses an rm operand behind >& or &>, an rm with a redirection before its flags, and an rm behind a quoted env assignment
+- **Issue #1383** (closed): Update the two-probe guard selection descriptions in the README and configuration reference
+- **Issue #1305** (closed): Test that install + resync deliver skills/repo/references/ and that --dry-run previews what install writes
+- **Issue #1436** (closed): Keep a copy install from writing through dev-mode symlinks into the source clone
+
 ### 2026-12-24
 
 - **Issue #1521** (closed): install.sh --link --no-codex: CLAUDE.md block still says .agents/skills/repo is a committed symlink
