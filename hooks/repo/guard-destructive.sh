@@ -12652,8 +12652,9 @@ drop_shell_comments() {
                 }
                 if (c == "\\") { printf "%s%s", c, e; i++; ws = 0; continue }
                 if (c == "$" && e == "(") {
-                    F[++d] = (C[i + 2] == "(") ? "a" : "("
+                    F[++d] = "$("
                     printf "$("; i++; ws = 1
+                    if (C[i + 1] == "(") { F[++d] = "a"; printf "("; i++ }
                     continue
                 }
                 if (c == "$" && (e == "{" || e == "$" || (e == sq && f != "\""))) {
@@ -12675,6 +12676,9 @@ drop_shell_comments() {
                 if (f == "\"") { printf "%s", c; continue }
                 if (c == sq) { F[++d] = c; printf "%s", c; ws = 0; continue }
                 if (f == "{") { if (c == "}") d--; printf "%s", c; ws = 0; continue }
+                # The final ) of either expansion continues the enclosing word.
+                # A subshell or arithmetic command closes at a word boundary.
+                if (c == ")" && f == "$(") { d--; printf "%s", c; ws = 0; continue }
                 if (c == "(") F[++d] = (f == "a" || e == "(") ? "a" : "("
                 else if (c == ")" && (f == "(" || f == "a")) d--
                 if (f != "a") {

@@ -6873,6 +6873,10 @@ _wtc1297_comment_rows() {
         "x=\$(true # it's done${nl})" "$WTC_WT"
     assert_allow "#1297 comment quote$1: a # inside a quoted word starts no comment" \
         "x=\$(echo 'a # b > $bad')" "$WTC_WT"
+    assert_allow "#1297 literal hash$1: source filename continues after command substitution" \
+        "cp $WTC_MAIN/reportA $WTC_MAIN/report\$(uname)#notes $WTC_WT/" "$WTC_WT"
+    assert_allow "#1297 literal hash$1: source filename continues after arithmetic expansion" \
+        "cp $WTC_MAIN/reportA $WTC_MAIN/report\$((1+2))#notes $WTC_WT/" "$WTC_WT"
 }
 _wtc1297_comment_rows ""
 if command -v mawk >/dev/null 2>&1; then
