@@ -619,6 +619,11 @@ add_suite "test-linked-install.sh" \
     "bash" 168 "linked install L1-L8 conformance" \
     "-- linked install L1-L8 conformance (delegated suite) --"
 
+add_suite "test-install-dev-to-copy.sh" \
+    "$REPO_TOP/commands/repo/tests/test-install-dev-to-copy.sh" \
+    "bash" 20 "dev to copy install switch" \
+    "-- install.sh dev -> copy switch (delegated suite) --"
+
 add_suite "test-installer-cdpath.sh" \
     "$REPO_TOP/commands/repo/tests/test-installer-cdpath.sh" \
     "bash" 2 "installer-side CDPATH immunity" \

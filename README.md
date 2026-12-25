@@ -172,6 +172,12 @@ The installer copies the skill files into a target repository's `.claude/` (Clau
 
 To remove: `./uninstall.sh /path/to/target-repo`.
 
+A plain `./install.sh <target>` over a `--dev` install switches that target back
+to copies: each symlink is replaced by a regular rendered file, and the source
+clone is only read. The `.gitignore` rules the dev install added (`.claude/` and
+the `.agents/skills/` entries) stay, so the copies remain ignored until you
+remove those rules.
+
 ### Opting out of the guard
 
 `./install.sh --no-guard <target>` installs everything except the Repo Skills
@@ -331,6 +337,7 @@ commands/repo/tests/test-*.sh  Command-contract suites — branches loss check,
                              verify-after-write, early sync-and-switch, tidy
                              KEEP tiers, C7 resync, C10 repo-owned pins, installer contract,
                              linked install (contract L1-L8),
+                             dev-to-copy install switch,
                              fork-network sweep,
                              scrub/all/prune contract, links precision, guard equivalence
                              (its case table lives in guard-equivalence-cases.txt),
