@@ -188,7 +188,7 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
   # Defense in depth: snapshot before touching the file, so even a botched
   # rewrite is recoverable without git (CLAUDE.md may be gitignored, or the
   # repo may have no commit yet).
-  if ! backup="$(mktemp "${TMPDIR:-/tmp}/CLAUDE.md.backup.XXXXXX")"; then
+  if ! backup="$(mktemp "${TMPDIR:-/tmp}/$(basename "$file").backup.XXXXXX")"; then
     CLAUDE_MD_BLOCK_ERROR="could not create a backup snapshot"
     return 1
   fi

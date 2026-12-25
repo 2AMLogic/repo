@@ -183,7 +183,7 @@ head_commit()  { git -C "$REL" rev-parse HEAD; }
 porcelain()    { git -C "$REL" status --porcelain; }
 all_tags()     { git -C "$REL" tag --list; }
 # The files the commits after BASE touch, space-joined in sorted order.
-commit_files() { git -C "$REL" diff --name-only "$BASE" HEAD | sort | tr '\n' ' ' | sed 's/ $//'; }
+commit_files() { git -C "$REL" diff --name-only "$BASE" HEAD | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'; }
 
 # assert_no_release <label> [expected staged paths] -> the release stopped before commit and tag.
 assert_no_release() {

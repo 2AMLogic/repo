@@ -15,7 +15,7 @@
 # — the pull request a merge commit closed, the published releases, a release's
 # creation — and runs the script's own jq filters through the real jq.
 #
-# Cases 17 on run the workflow itself: the `run:` blocks lifted from
+# Cases 18 on run the workflow itself: the `run:` blocks lifted from
 # .github/workflows/tag-version.yml, in order, in a fresh clone of a bare
 # origin, so the order of publishing and cutting is under test and not only
 # the script.
@@ -209,6 +209,16 @@ version() { tr -d '[:space:]' < "$REPO/VERSION"; }
 run_cut() {
     RC=0
     OUT="$(cd "$REPO" && ./scripts/cut-release.sh "$@" 2>&1)" || RC=$?
+}
+
+assert_run() {
+    local assertion="$1" label="$2" failed_before="$FAIL"
+    shift 2
+    "$assertion" "$label" "$@"
+    if [[ "$FAIL" -gt "$failed_before" ]]; then
+        printf 'rc=%s\n' "$RC" | sed 's/^/        /'
+        printf '%s\n' "$OUT" | sed 's/^/          | /'
+    fi
 }
 
 # normalized_changelog: CHANGELOG.md with the date of the heading just cut
@@ -425,8 +435,9 @@ fragment "41-s.md" '- after (#41)'
 commit_edits "docs: changelog entry"
 land s
 run_cut
-assert_eq "the next surface merge releases after the carried bump" "1.0.2" "$(version)"
-assert_contains "the next release folds only the entry pending for it" "$(cat "$REPO/CHANGELOG.md")" "- after (#41)"
+assert_run assert_eq "the next surface merge after the carried bump exits 0" "0" "$RC"
+assert_run assert_eq "the next surface merge releases after the carried bump" "1.0.2" "$(version)"
+assert_run assert_contains "the next release folds only the entry pending for it" "$(cat "$REPO/CHANGELOG.md")" "- after (#41)"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -638,6 +649,72 @@ assert_eq "an unusable entry leaves main where it was" "$BEFORE" "$(head_sha)"
 assert_eq "an unusable entry leaves the tree clean" "" "$(git -C "$REPO" status --porcelain)"
 
 # ---------------------------------------------------------------------------
+echo ""
+echo "-- case 17: a gate that says more than a pipe holds does not fail the cut --"
+# ---------------------------------------------------------------------------
+# The report stops at the gate's second blank line. Printed through
+# `printf | awk`, awk could exit first and leave printf writing into a
+# closed pipe, which under pipefail ended the cut before the bump (#1594):
+# a race while the gate prints only its own report, and bound to happen
+# when more than a pipe holds follows the line awk stops at — one write
+# that cannot finish before awk is gone.
+#
+# loud_gate: replace the fixture's gate with one that answers what the real
+# gate answers and, when that says a release is due, goes on for 200000 bytes
+# on one line. Committed, so the cut still finds a clean tree.
+loud_gate() {
+    local gate="$REPO/scripts/check-installed-surface-version-bump.sh"
+    mv "$gate" "$REPO/scripts/quiet-gate.sh"
+    cat > "$gate" <<'EOF'
+#!/usr/bin/env bash
+out="$(dirname "$0")/quiet-gate.sh"
+out="$("$out" "$@" 2>&1)"; rc=$?
+printf '%s\n' "$out"
+[[ $rc -eq 1 ]] && printf '%s\n' "$(head -c 200000 /dev/zero | tr '\000' x)"
+exit "$rc"
+EOF
+    chmod +x "$gate"
+    git -C "$REPO" add -A
+    git -C "$REPO" commit -q -m "test: a gate that says more than a pipe holds"
+}
+
+# loud_main: make_main's fixture with that gate, then one surface merge.
+loud_main() {
+    make_main
+    loud_gate
+    pr_branch s
+    surface_change "commands/repo/foo.md"
+    land s
+}
+
+loud_main
+BEFORE="$(head_sha)"
+RC=0
+LOUD="$(cd "$REPO" && ./scripts/check-installed-surface-version-bump.sh --base "$BEFORE^" --head "$BEFORE" 2>&1)" || RC=$?
+assert_eq "the loud gate still says a release is due" "1" "$RC"
+assert_matches "its verdict runs past what a pipe holds" "${#LOUD}" '^[0-9]{6,}$'
+run_cut
+assert_eq "a long verdict exits 0" "0" "$RC"
+assert_eq "a long verdict cuts the release" "1.0.1" "$(version)"
+assert_eq "the release sits on the merged commit" "$BEFORE" "$(git -C "$REPO" rev-parse HEAD^)"
+assert_contains "the gate's verdict is still shown" "$OUT" "without a VERSION bump"
+assert_contains "the uncovered lines are still shown" "$OUT" \
+    "      $(git -C "$REPO" rev-parse --short "$BEFORE^2")  commands/repo/foo.md"
+assert_not_contains "the guidance after the second blank line is still left out" "$OUT" "commands/, skills/, hooks/"
+assert_not_contains "what the gate printed after that line is left out" "$OUT" "xxxxxxxxxxxx"
+
+# The same with SIGPIPE ignored, as a runner may hand it down: the writer is
+# then not killed (141) but fails with EPIPE (1).
+loud_main
+BEFORE="$(head_sha)"
+RC=0
+OUT="$(cd "$REPO" && trap '' PIPE && ./scripts/cut-release.sh 2>&1)" || RC=$?
+assert_eq "a long verdict exits 0 with SIGPIPE ignored" "0" "$RC"
+assert_eq "a long verdict cuts the release with SIGPIPE ignored" "1.0.1" "$(version)"
+assert_contains "the gate's verdict is still shown with SIGPIPE ignored" "$OUT" "without a VERSION bump"
+assert_not_contains "no write error with SIGPIPE ignored" "$OUT" "Broken pipe"
+
+# ---------------------------------------------------------------------------
 # The workflow, end to end.
 # ---------------------------------------------------------------------------
 
@@ -717,7 +794,7 @@ origin_tags() { git -C "$ORIGIN" tag -l | tr '\n' ' '; }
 published() { tr '\n' ' ' < "$RELEASES"; }
 
 echo ""
-echo "-- case 17: the workflow cuts, tags and publishes one release --"
+echo "-- case 18: the workflow cuts, tags and publishes one release --"
 assert_eq "the workflow has three run blocks to lift" "3" "$(grep -c '^        run: |' "$WORKFLOW")"
 make_origin v1.0.0
 land_on_origin a
@@ -744,7 +821,7 @@ assert_eq "workflow: a same-value rewrite exits 0" "0" "$RC"
 assert_eq "workflow: the tag names the commit that raised VERSION, not the rewrite" "$(origin_sha main^)" "$(origin_sha v1.0.0)"
 
 echo ""
-echo "-- case 18: a release that failed to publish is completed before a newer one is cut --"
+echo "-- case 19: a release that failed to publish is completed before a newer one is cut --"
 make_origin v1.0.0
 land_on_origin a
 echo 1 > "$CREATE_FAILS"
