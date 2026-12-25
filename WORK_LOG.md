@@ -13,6 +13,8 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-25
 
+- **PR #1587**: fix: refuse a /repo:sudo install for a login sudoers reads as more than one account
+- **Issue #1548** (closed): Refuse a login /repo:sudo cannot write as exactly one account in the sudoers user field
 - **PR #1570**: feat: add install.sh --global to link a user's home to a channel
 - **PR #1578**: fix(guard): deny rm behind redirections, distant flags, quoted env
 - **PR #1385**: docs: fix Loom guard selection wording in README and guard reference
