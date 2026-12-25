@@ -408,6 +408,11 @@ if [[ -f "$DISPATCHER_SH" ]]; then
     write_canonical ""
     mkdir -p "$SCRATCH/present/.loom"
     printf '{"guards":{"genericGuard":"vendored"}}\n' > "$SCRATCH/present/.loom/config.json"
+    # The pin counts only for a vendored copy carrying every probe (loom#17680),
+    # so an empty or truncated one cannot displace the canonical guard.
+    assert_eq "dispatcher ignores the pin when the vendored guard lacks the probes" "CANONICAL" \
+        "$(dispatches_to "$SCRATCH/present" "$SCRATCH/hooks/guard-destructive.sh")"
+    printf '# %s\n' "${DISPATCHER_PROBES[@]}" >> "$SCRATCH/hooks/guard-destructive-generic.sh"
     assert_eq "dispatcher keeps the vendored guard when the repository pins it" "VENDORED" \
         "$(dispatches_to "$SCRATCH/present" "$SCRATCH/hooks/guard-destructive.sh")"
 else
