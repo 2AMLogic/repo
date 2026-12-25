@@ -292,8 +292,12 @@ while IFS= read -r c; do
   if [[ "$VERDICT" == due ]]; then
     say "release due — $(git_at log -1 --format='%h %s' "$c")"
     # The gate's verdict and the lines naming what is uncovered; its guidance
-    # for a human reader starts after the second blank line.
-    printf '%s\n' "$GATE_OUT" | awk 'BEGIN { b = 0 } /^$/ { b++; if (b == 2) exit } { print }' | sed 's/^/    /' >&2
+    # for a human reader starts after the second blank line. awk reads from a
+    # here-string, not from a pipe: it stops at that line, and a writer still
+    # holding the rest would then meet a closed pipe, which under pipefail
+    # ended the cut before the bump — rarely at the gate's own size, certain
+    # once more than a pipe holds follows that line (#1594).
+    awk 'BEGIN { b = 0 } /^$/ { b++; if (b == 2) exit } { print }' <<<"$GATE_OUT" | sed 's/^/    /' >&2
     due+="$c"$'\n'
   fi
 done <<<"$range"
