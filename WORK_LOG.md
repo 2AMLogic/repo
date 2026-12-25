@@ -13,6 +13,7 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-25
 
+- **Issue #1008** (closed): test: confirm the #978 force-scope fixture fix on the affected Mac
 - **Issue #1447** (closed): Intermittent guard test failure when checking the hook-errors.log line count
 - **PR #1396**: fix(guard): handle whitespace in recursive storage commands
 - **Issue #1393** (closed): Guard handling of whitespace in recursive storage commands
