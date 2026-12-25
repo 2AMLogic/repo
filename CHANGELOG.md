@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.31.0 (2026-12-25)
+
+- **`install.sh --global` links the user's home directory to a channel (#1554).** `install.sh --global [--link[=<channel>]] [--root <dir>]` symlinks `~/.claude/commands/repo` and `~/.claude/skills/repo` (Claude Code), `~/.gemini/config/skills/repo` plus one `entries` item in `~/.gemini/config/skills.json` (Antigravity CLI), and — only where `~/.codex/skills` or `~/.agents/skills` already exists, or with `--codex` — the Codex CLI user-level links, so `/repo:<command>`, `/repo-<command>` and `$repo-<command>` are on offer in every workspace and follow the channel. It takes no target, writes nothing into any repository, wires no hooks, refuses before any write when a link path holds something it did not write or `skills.json` cannot be merged into, supports `--no-claude`, `--no-codex` and `--dry-run`, and records what it wrote in `~/.config/repo-skills/global-install.json`; `uninstall.sh --global` removes exactly that and leaves every other skill and entry alone. In Claude Code the user-level skill overrides a repository's own, so pass `--no-claude` where a repo-pinned install must win.
+
 ## 0.30.7 (2026-12-25)
 
 - **Copy-mode `install.sh --dry-run` names each per-command Codex skill (#1305).** The preview summarized them as a single `.agents/skills/repo-<verb>/SKILL.md` placeholder, so an operator reviewing a planned install could not see every path it would create. It now lists one concrete `repo-<verb>/SKILL.md` path per selected command, and names a `repo-<verb>` directory that is not managed by Repo Skills as skipped instead of promising the write. New tests require the preview of a fresh target to match what `install.sh -y` then creates, with no path listed twice apart from `.claude/settings.json`, and require resync to restore a deleted or edited reference guide on either surface.
