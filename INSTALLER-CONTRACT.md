@@ -402,6 +402,11 @@ accepts `--root <dir>` (default `/opt/2amlogic`) and `--channel <name>`
   version over an existing tree **MUST** either verify it is byte-identical and
   report so, or refuse. It **MUST NOT** rewrite files in place: a session may
   be executing them.
+- Before publishing a new tree, the installer **MUST** clear owner, group and
+  other write bits on every file and directory, preserving execute bits. This
+  prevents accidental edits. Earlier trees retain their installed modes.
+  The installing user needs write access to `versions/` to install and prune
+  releases and to its parent to move channels.
 - The tree **MUST** carry `VERSION` and `layout_version` at its top level, and
   **MUST NOT** contain anything rendered for one consumer (L4).
 - `--host` writes outside any consumer, so by C3 it is its own explicit flag
@@ -479,9 +484,11 @@ Nothing under a version tree may depend on which consumer reads it.
   the link root. Their own location is the right way to find *sibling payload
   files*, and the wrong way to find the repo.
 - The payload **MUST NOT** write beneath itself at runtime. Logs, caches and
-  state go to a consumer-owned path or a per-user state directory. The link
-  root is read-only to agent sessions, which is a feature: a guard that no
-  session and no pull request can edit.
+  state go to a consumer-owned path or a per-user state directory. A session
+  running as the installing owner can restore write permission, replace a
+  version tree or repoint a channel. Preventing a session from changing the
+  shared guard requires a payload owner that sessions do not run as and
+  permissions that also keep sessions from writing the parent directories.
 
 > Spot-check: install the same version into two scratch consumers with
 > different remotes; one version tree serves both, and after a session in each
@@ -702,7 +709,7 @@ installer (the spot-checks under each requirement), never by editing a cell.
 | L2 | `install.sh --host --activate <version> --channel <name>` (new symlink beside the old one, `os.replace`d — `ln -sfn` is not atomic and `mv -T` is GNU-only), `--host --list`, `--host --prune [--dry-run]` |
 | L3 | `install.sh --link[=<channel>] [--root <dir>] [--no-codex] [--no-guard] [--dry-run] [-y] [consumer]` writes the directory symlinks in the layout below and refuses pins (from either pin-list file) and directories holding files this tool did not ship, naming them |
 | L4 | The version tree is rendered once with no consumer identity and a template placeholder in any source file is refused outright; the hooks find the consumer from `CLAUDE_PROJECT_DIR` or the payload's cwd and write their logs to `<consumer>/.repo/logs/` (`.repo/config.json` is read first at every guard config site) |
-| L5 | `.repo/install-metadata.json`, emitted by `metadata_linked_json` in [`lib/metadata.sh`](lib/metadata.sh): `mode`, `link_root`, `channel`, `layout_version` (`REPO_SKILLS_LINKED_LAYOUT_VERSION=1`), `min_version`, and `guardHook: "disabled"` only on an opt-out. No `version`, no `commit`, no sidecar |
+| L5 | `.repo/install-metadata.json`, emitted by `metadata_linked_json` in [`lib/metadata.sh`](lib/metadata.sh): `mode`, `link_root`, `channel`, `layout_version` (`REPO_SKILLS_LINKED_LAYOUT_VERSION=1`), `min_version`, `guardHook: "disabled"` only on an opt-out, and `ownsSkillRegistration: true` when the installer added the discovery entry to `.agents/skills.json`. No `version`, no `commit`, no sidecar |
 | L6 | [`hooks/repo/dispatch.sh`](hooks/repo/dispatch.sh) (shipped at `<version>/hooks/dispatch.sh`) and the fail-closed commands `install.sh --link` wires for `PreToolUse`/`Bash` and `SessionStart`/`startup`,`resume`: the dispatcher path is tested with `[ -x ]`, else a message naming the root and the `--host` command and `exit 2`. At `SessionStart` the dispatcher compares the channel's `VERSION` with the consumer's `min_version` and exits 2 when the channel is older |
 | L7 | [`scripts/repo/resync-installed.sh`](scripts/repo/resync-installed.sh) exits before its copy-mode gate on `"mode": "linked"` (`0` / `2` / `1`, never writing) and skips a destination reached through a symlinked parent; [`uninstall.sh`](uninstall.sh) removes the links as links (`rm -f`), the linked metadata and the dispatcher entries, never the link root; a plain `install.sh` over a linked consumer, and `--link` over a copy install, each remove the other mode's payload and wiring first |
 | L8 | `settings.json` (dispatcher entries), `.gitignore` (untouched — the links are meant to be committed; a hidden link is warned about, C9) and a `CLAUDE.md` REPO-SKILLS block that states no version. Consumer config and runtime output live in `.repo/`: `config.json`, `logs/`, `install-metadata.json`, `resync-ignore` |

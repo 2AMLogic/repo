@@ -1,0 +1,2 @@
+/private/etc/sudoers: parsed OK
+/private/etc/sudoers.d/repo-sudo-616c696365: parsed OK
