@@ -3,13 +3,13 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T14:44:22Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T01:12:40Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#1385**: docs: fix Loom guard selection wording in README and guard reference *(held: Operator ruling requires PR #1386 to merge first)*
-- **#1396**: fix(guard): handle whitespace in recursive storage commands *(held: champion merge-risk hold)*
+- **#1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview *(held: champion merge-risk hold)*
 - **#1446**: fix(install): replace a symlinked destination instead of writing through it *(held: champion merge-risk hold)*
 - **#1578**: fix(guard): deny rm behind redirections, distant flags, quoted env *(held: champion merge-risk hold)*
 
@@ -50,6 +50,7 @@ Issues currently being built (`loom:building`).
 - **#1436**: Keep a copy install from writing through dev-mode symlinks into the source clone
 - **#1517**: rm-scope guard misses an rm operand behind >& or &>, an rm with a redirection before its flags, and an rm behind a quoted env assignment
 - **#1532**: Apply checkout-write policy consistently to the three reported fixture families
+- **#1548**: Refuse a login /repo:sudo cannot write as exactly one account in the sudoers user field
 - **#1554**: feat(install): add --global symlink/linked install for Antigravity (~/.gemini/config) and Claude
 
 ## PRs Awaiting Review
@@ -57,15 +58,13 @@ Issues currently being built (`loom:building`).
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
-- **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary
-- **#1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
 - **#1385**: docs: fix Loom guard selection wording in README and guard reference — closes #1383 *(held: Operator ruling requires PR #1386 to merge first)*
-- **#1396**: fix(guard): handle whitespace in recursive storage commands — closes #1393 *(held: champion merge-risk hold)*
+- **#1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview — closes #1305 *(held: champion merge-risk hold)*
 - **#1446**: fix(install): replace a symlinked destination instead of writing through it — closes #1436 *(held: champion merge-risk hold)*
 - **#1578**: fix(guard): deny rm behind redirections, distant flags, quoted env — closes #1517 *(held: champion merge-risk hold)*
 
@@ -124,6 +123,7 @@ Issues carrying `loom:curated`.
 - **#1548**: Refuse a login /repo:sudo cannot write as exactly one account in the sudoers user field *(curated)*
 - **#1554**: feat(install): add --global symlink/linked install for Antigravity (~/.gemini/config) and Claude *(curated)*
 - **#1577**: rm-scope guard misses a quoted rm flag, an env -S payload, a line continuation and a backslash inside the rm word *(curated)* *(held)*
+- **#1582**: Move the opt-in Rust guard pin from loom-guard v0.1.1 to v0.2.0 *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -141,11 +141,11 @@ _None._
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 10 |
+| In Progress (`loom:building`) | 11 |
 | Held, no other bucket | 27 |
-| PRs awaiting review | 3 |
+| PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 4 |
-| Curated | 51 |
+| Curated | 52 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
