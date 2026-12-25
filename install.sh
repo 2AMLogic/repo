@@ -1854,14 +1854,25 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "  (skipped — $CODEX_SKILL_REL/SKILL.md exists and is not managed by Repo Skills)"
   else
     echo "  $TARGET/$CODEX_SKILL_REL/SKILL.md (Codex skill: canonical body, Codex-native frontmatter)"
+    for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
+      [[ -f "$_ref" ]] || continue
+      echo "  $TARGET/$CODEX_REFERENCES_REL/${_ref##*/}"
+    done
     echo "  $TARGET/$CODEX_SKILL_REL/install-metadata.json"
-    echo "  $TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX<verb>/SKILL.md (one Codex skill per command)"
-    if [[ -d "$SOURCE_ROOT/skills/repo/references" ]]; then
-      for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
-        [[ -f "$_ref" ]] || continue
-        echo "  $TARGET/$CODEX_REFERENCES_REL/$(basename "$_ref")"
-      done
-    fi
+    # One concrete path per selected command (repo#1305): the `<verb>` placeholder
+    # this line used to carry could not be checked against what the real run
+    # creates. A repo-<verb> dir someone else authored is named as skipped, the
+    # same way the umbrella above is; a pinned SKILL.md is listed here like any
+    # other payload path and reported as NOT written with the pins further down.
+    while IFS= read -r _cmd; do
+      [[ -n "$_cmd" ]] || continue
+      _cmd_rel="$(codex_command_skill_rel "$_cmd")"
+      if [[ -f "$TARGET/$_cmd_rel/SKILL.md" ]] && ! codex_skill_is_managed "$TARGET/$_cmd_rel/SKILL.md" --include-pinned; then
+        echo "  (skipped — $_cmd_rel/SKILL.md exists and is not managed by Repo Skills)"
+      else
+        echo "  $TARGET/$_cmd_rel/SKILL.md"
+      fi
+    done <<<"$COMMANDS"
     # GUARD_HOOK_INSTALLED is assigned only after this dry-run block exits, so
     # re-derive it here with the same predicate (policy, then coexistence).
     _dry_guard=true
