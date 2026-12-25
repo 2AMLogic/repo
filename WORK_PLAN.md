@@ -3,15 +3,13 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T01:12:40Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T05:16:59Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#1385**: docs: fix Loom guard selection wording in README and guard reference *(held: Operator ruling requires PR #1386 to merge first)*
-- **#1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview *(held: champion merge-risk hold)*
-- **#1446**: fix(install): replace a symlinked destination instead of writing through it *(held: champion merge-risk hold)*
-- **#1578**: fix(guard): deny rm behind redirections, distant flags, quoted env *(held: champion merge-risk hold)*
+- **#1396**: fix(guard): handle whitespace in recursive storage commands *(held: champion merge-risk hold)*
+- **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -24,12 +22,13 @@ _None._
 `loom:important`; taken before unlabelled work.
 
 - **#1134**: guard: the catastrophic anchor misses the subshell and process-substitution openers, so `(gh repo delete …)` and `<(gh repo delete …)` are allowed
+- **#1582**: Move the opt-in Rust guard pin from loom-guard v0.1.1 to v0.2.0
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#1548**: Refuse a login /repo:sudo cannot write as exactly one account in the sudoers user field
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -42,31 +41,26 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#952**: Apply Repo Skills guard policies to commands behind leading sudo options
+- **#1208**: Verify structured heredoc worktree confinement in the Rust guard
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions
 - **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209)
-- **#1305**: Test that install + resync deliver skills/repo/references/ and that --dry-run previews what install writes
-- **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference
 - **#1393**: Guard handling of whitespace in recursive storage commands
-- **#1436**: Keep a copy install from writing through dev-mode symlinks into the source clone
-- **#1517**: rm-scope guard misses an rm operand behind >& or &>, an rm with a redirection before its flags, and an rm behind a quoted env assignment
 - **#1532**: Apply checkout-write policy consistently to the three reported fixture families
-- **#1548**: Refuse a login /repo:sudo cannot write as exactly one account in the sudoers user field
-- **#1554**: feat(install): add --global symlink/linked install for Antigravity (~/.gemini/config) and Claude
+- **#1582**: Move the opt-in Rust guard pin from loom-guard v0.1.1 to v0.2.0
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
+- **#1585**: chore(guard-engine): move the loom-guard pin from v0.1.1 to v0.2.0 (#1582)
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#1385**: docs: fix Loom guard selection wording in README and guard reference — closes #1383 *(held: Operator ruling requires PR #1386 to merge first)*
-- **#1412**: fix(install): list reference guides and per-command Codex skills in the --dry-run preview — closes #1305 *(held: champion merge-risk hold)*
-- **#1446**: fix(install): replace a symlinked destination instead of writing through it — closes #1436 *(held: champion merge-risk hold)*
-- **#1578**: fix(guard): deny rm behind redirections, distant flags, quoted env — closes #1517 *(held: champion merge-risk hold)*
+- **#1396**: fix(guard): handle whitespace in recursive storage commands — closes #1393 *(held: champion merge-risk hold)*
+- **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary — closes #1297 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -111,18 +105,15 @@ Issues carrying `loom:curated`.
 - **#1166**: guard: a second heredoc opened on the same line is never masked, so its inert body false-denies (cat <<'A' ; cat <<'B' denies on second_target) (worktree confinement) *(curated)* *(held)*
 - **#1177**: guard: a backslash-escaped separator before the destination operand of a write command cuts the destination off — `touch /tmp/a \; <primary>/f`, `mkdir -p /tmp/d \; <primary>/f`, `tee /tmp/o \; <primary>/f` allow (worktree confinement) *(curated)* *(held)*
 - **#1191**: guard: a cp/mv/dd destination holding a substitution with a spaced nested double-quoted string is allowed from a worktree cwd even when its root is the main checkout *(curated)* *(held)*
+- **#1208**: Verify structured heredoc worktree confinement in the Rust guard *(curated)*
 - **#1212**: guard: the catastrophic anchor misses a verb split by a backslash (\gh repo delete o/r) and a quoted verb one layer deeper behind a wrapper (bash -c '"gh" repo delete o/r') *(curated)* *(held)*
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions *(curated)*
 - **#1293**: guard: a second redirection glued onto the first redirect's destination (`echo x >/tmp/z><primary>/evil.sh`) is never judged, so the write into the primary checkout is allowed (worktree confinement) *(curated)* *(held)*
 - **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209) *(curated)*
-- **#1305**: Test that install + resync deliver skills/repo/references/ and that --dry-run previews what install writes *(curated)*
-- **#1383**: Update the two-probe guard selection descriptions in the README and configuration reference *(curated)*
 - **#1393**: Guard handling of whitespace in recursive storage commands *(curated)*
-- **#1517**: rm-scope guard misses an rm operand behind >& or &>, an rm with a redirection before its flags, and an rm behind a quoted env assignment *(curated)*
 - **#1532**: Apply checkout-write policy consistently to the three reported fixture families *(curated)*
 - **#1548**: Refuse a login /repo:sudo cannot write as exactly one account in the sudoers user field *(curated)*
-- **#1554**: feat(install): add --global symlink/linked install for Antigravity (~/.gemini/config) and Claude *(curated)*
-- **#1577**: rm-scope guard misses a quoted rm flag, an env -S payload, a line continuation and a backslash inside the rm word *(curated)* *(held)*
+- **#1577**: rm-scope guard misses a quoted rm flag, an env -S payload, a line continuation and a backslash inside the rm word *(curated)*
 - **#1582**: Move the opt-in Rust guard pin from loom-guard v0.1.1 to v0.2.0 *(curated)*
 
 ## Proposed (Architect / Hermit)
@@ -137,15 +128,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 4 |
+| Operator merge-risk holds | 2 |
 | Very important | 0 |
-| Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 11 |
-| Held, no other bucket | 27 |
-| PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 4 |
-| Curated | 52 |
+| Important | 2 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| In Progress (`loom:building`) | 7 |
+| Held, no other bucket | 26 |
+| PRs awaiting review | 2 |
+| Approved PRs awaiting merge | 2 |
+| Curated | 49 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
