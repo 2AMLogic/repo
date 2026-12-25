@@ -1539,6 +1539,8 @@ assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rb still denied" \
     "LOOM_GUARD_CLOUD=0" "aws s3 rb s3://prod-bucket --force" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: aws s3 rm --recursive still denied" \
     "LOOM_GUARD_CLOUD=0" "aws s3 rm s3://prod-bucket/data --recursive" "$CLOUD_OFF_REPO"
+assert_deny_env "Cloud toggle off does NOT weaken: doubled-blank aws s3 rm --recursive still denied (#1393)" \
+    "LOOM_GUARD_CLOUD=0" "aws  s3 rm s3://prod-bucket/data --recursive" "$CLOUD_OFF_REPO"
 assert_ask_env "Cloud toggle off: aws iam delete-user still asks" \
     "LOOM_GUARD_CLOUD=0" "aws iam delete-user --user-name bob" "$CLOUD_OFF_REPO"
 assert_deny_env "Cloud toggle off does NOT weaken: aws cloudformation delete-stack still denied" \
@@ -3727,6 +3729,39 @@ assert_deny "Regression: aws s3 rm --recursive still denied" \
     "aws s3 rm s3://prod-bucket/data --recursive"
 
 # A run of blanks or a tab between two words is the same command to the shell,
+# so the catastrophic `aws s3 rm … --recursive` anchor must not need exactly
+# one blank between `aws`, `s3` and `rm` (#1393).
+assert_deny "#1393: aws s3 rm --recursive with two blanks after aws" \
+    "aws  s3 rm s3://acme-bucket/data --recursive"
+assert_deny "#1393: aws s3 rm --recursive with two blanks after s3" \
+    "aws s3  rm s3://acme-bucket/data --recursive"
+assert_deny "#1393: aws s3 rm --recursive with a tab after aws" \
+    $'aws\ts3 rm s3://acme-bucket/data --recursive'
+assert_deny "#1393: aws s3 rm --recursive with a tab after s3" \
+    $'aws s3\trm s3://acme-bucket/data --recursive'
+assert_deny "#1393: aws s3 rm --recursive with a tab after every word" \
+    $'aws\ts3\trm s3://acme-bucket/data --recursive'
+assert_deny "#1393: aws s3 rm --recursive with three blanks between words" \
+    "aws   s3   rm s3://acme-bucket/data --recursive"
+assert_deny "#1393: aws s3 rm --recursive with two blanks and --recursive before the path" \
+    "aws  s3  rm --recursive s3://acme-bucket/data"
+assert_deny "#1393: doubled-blank aws s3 rm --recursive after && still denied" \
+    "cd /tmp && aws  s3 rm s3://acme-bucket/data --recursive"
+assert_deny "#1393: doubled-blank aws s3 rm --recursive behind sudo still denied" \
+    "sudo aws  s3 rm s3://acme-bucket/data --recursive"
+assert_allow "#1393: ordinary-spacing aws s3 rm --recursive as echo text stays data" \
+    'echo "run aws s3 rm s3://acme-bucket/data --recursive later"'
+assert_allow "#1393: doubled-blank aws s3 rm --recursive as echo text stays data" \
+    'echo "run aws  s3 rm s3://acme-bucket/data --recursive later"'
+assert_allow "#1393: tab-separated aws s3 rm --recursive as echo text stays data" \
+    $'echo "run aws\ts3\trm s3://acme-bucket/data --recursive later"'
+# A newline separates commands, not words: `aws s3` and `rm …` are two
+# commands and neither removes a bucket's objects, so the wider separator is
+# blank/tab only and must not join the two lines.
+assert_allow "#1393: aws s3 rm split across a line break is two commands, not one" \
+    $'aws s3\nrm s3://acme-bucket/data --recursive'
+
+# A run of blanks or a tab between two words is the same command to the shell,
 # so the catastrophic aws / docker anchors and the main/master force-push
 # anchors must not need exactly one blank (#1392).
 assert_deny "#1392: aws s3 rb with two blanks after aws" \
@@ -3791,13 +3826,15 @@ utf8_locale=$(locale -a | awk '!found && tolower($0) ~ /utf-?8$/ { print; found 
 if [[ -n "$utf8_locale" ]]; then
     assert_allow_env "#1392: stat on a filename containing em spaces" \
         "LC_ALL=$utf8_locale" $'stat -- docs/docker\xe2\x80\x83system\xe2\x80\x83prune.md'
+    assert_allow_env "#1393: stat on a recursive S3 deletion-like filename containing em spaces" \
+        "LC_ALL=$utf8_locale" $'stat -- docs/aws\xe2\x80\x83s3\xe2\x80\x83rm--recursive.md'
     assert_allow_env "#1303: stat on a gh repo delete filename containing em spaces" \
         "LC_ALL=$utf8_locale" $'stat -- gh\xe2\x80\x83repo\xe2\x80\x83delete.md'
     assert_allow_env "#1303: stat on a gh repo archive filename containing em spaces" \
         "LC_ALL=$utf8_locale" $'stat -- gh\xe2\x80\x83repo\xe2\x80\x83archive.md'
 else
-    SKIPPED=$((SKIPPED + 3))
-    echo "  SKIP: #1392 and #1303 em-space filenames (no UTF-8 locale installed)"
+    SKIPPED=$((SKIPPED + 4))
+    echo "  SKIP: #1392, #1303 and #1393 em-space filenames (no UTF-8 locale installed)"
 fi
 # A newline separates commands, not words: `aws s3` and `rb …` are two
 # commands and neither removes a bucket, so the wider separator is blank/tab
@@ -5050,13 +5087,25 @@ else
     dl_assert "fast-path silent-allow (git status) writes NO decision record" 1 "unexpected: $(cat "$DL_LOG")"
 fi
 
-# (e) The decision log is a SEPARATE file from hook-errors.log: a clean deny
-# writes to the decision log and does NOT append to the real hook-errors.log.
-_dl_hookerr="$REPO_ROOT/hooks/logs/hook-errors.log"
+# (e) A clean deny writes to the decision log without growing hook-errors.log.
+# The guard resolves hook-errors.log relative to its invocation path. Use a
+# private hook path so parallel suites cannot append to the log under test.
+mkdir "$DL_DIR/hooks"
+_dl_guard="$DL_DIR/hooks/guard-destructive.sh"
+ln -s "$GUARD" "$_dl_guard"
+_dl_hookerr="$DL_DIR/logs/hook-errors.log"
+# Positive control: exercise a real hook error to confirm the private log path.
+make_input "git commit -m x" "$DL_DIR/missing-cwd" | \
+    env -u CLAUDE_PROJECT_DIR LOOM_GUARD_DECISION_LOG=0 "$_dl_guard" >/dev/null 2>&1 || true
+if [[ -f "$_dl_hookerr" ]] && grep -Fq "cwd does not exist: $DL_DIR/missing-cwd" "$_dl_hookerr"; then
+    dl_assert "missing cwd writes to the private hook-errors.log" 0
+else
+    dl_assert "missing cwd writes to the private hook-errors.log" 1 "expected diagnostic in $_dl_hookerr"
+fi
 _dl_err_before="$( [[ -f "$_dl_hookerr" ]] && wc -l < "$_dl_hookerr" || echo 0 )"
 rm -f "$DL_LOG"
 make_input "rm -rf /" "$REPO_ROOT" | \
-    env LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$DL_LOG" "$GUARD" >/dev/null 2>&1 || true
+    env -u CLAUDE_PROJECT_DIR LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$DL_LOG" "$_dl_guard" >/dev/null 2>&1 || true
 _dl_err_after="$( [[ -f "$_dl_hookerr" ]] && wc -l < "$_dl_hookerr" || echo 0 )"
 if [[ -f "$DL_LOG" ]] && [[ "$DL_LOG" != "$_dl_hookerr" ]] && [[ "$_dl_err_before" -eq "$_dl_err_after" ]]; then
     dl_assert "decision log is separate from hook-errors.log (clean deny does not grow the error log)" 0
