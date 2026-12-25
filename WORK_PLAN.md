@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T17:10:46Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T19:26:12Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -11,6 +11,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary *(held: champion merge-risk hold)*
 - **#1537**: fix(guard): check checkout-write destinations in their shell context *(held: champion merge-risk hold)*
 - **#1585**: chore(guard-engine): move the loom-guard pin from v0.1.1 to v0.2.0 (#1582) *(held: champion merge-risk hold)*
+- **#1592**: chore(loom): resync installed Loom to v0.20.184 *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -52,7 +53,6 @@ Issues currently being built (`loom:building`).
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#1336**: test: verify pinned loom-guard confinement for case in procsubs *(held)*
-- **#1592**: chore(loom): resync installed Loom to v0.20.184
 
 ## Approved (Awaiting Merge)
 
@@ -61,6 +61,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary — closes #1297 *(held: champion merge-risk hold)*
 - **#1537**: fix(guard): check checkout-write destinations in their shell context — closes #1532 *(held: champion merge-risk hold)*
 - **#1585**: chore(guard-engine): move the loom-guard pin from v0.1.1 to v0.2.0 (#1582) — closes #1582 *(held: champion merge-risk hold)*
+- **#1592**: chore(loom): resync installed Loom to v0.20.184 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -113,6 +114,7 @@ Issues carrying `loom:curated`.
 - **#1532**: Apply checkout-write policy consistently to the three reported fixture families *(curated)*
 - **#1577**: rm-scope guard misses a quoted rm flag, an env -S payload, a line continuation and a backslash inside the rm word *(curated)*
 - **#1582**: Move the opt-in Rust guard pin from loom-guard v0.1.1 to v0.2.0 *(curated)*
+- **#1594**: cut-release.sh can die on a broken pipe before cutting a due release (flakes test-cut-release.sh case 11) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -126,15 +128,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 3 |
+| Operator merge-risk holds | 4 |
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
 | In Progress (`loom:building`) | 5 |
 | Held, no other bucket | 24 |
-| PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 3 |
-| Curated | 47 |
+| PRs awaiting review | 1 |
+| Approved PRs awaiting merge | 4 |
+| Curated | 48 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
