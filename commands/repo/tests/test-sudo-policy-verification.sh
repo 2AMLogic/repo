@@ -1915,6 +1915,89 @@ rm -rf "$SAVED"
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "16. A login sudoers would not read as one literal account is never installed"
+# ---------------------------------------------------------------------------
+# The grant writes the login unquoted (repo#1548). A user named ALL would grant
+# every account, and the listing check would still read "verified".
+hex_of() { printf %s "$1" | od -An -v -tx1 | tr -d '[:space:]'; }
+# apply_token <login> <scope>: the published transaction with the token a preview
+# of an empty tree would print, so the refusal does not depend on the preview
+apply_token() {
+    reset_env; ENV_SET+=("SHIM_ID_UN=$1" "SCOPE=$2"); listing "listing-$2"
+    run_bash "$F_TRANSACTION
+$F_HELPERS
+MODE=install CONFIRMED='install:$(hex_of "$1"):$2:absent:absent' repo_sudo_apply"
+}
+
+for login in alice first.last first_last mary-jane bob@example.com 'host$' all ALLISON; do
+    for scope in all scoped; do
+        reset_tree; apply_token "$login" "$scope"
+        assert_eq "'$login' installs $scope" "0" "$RC"
+        assert_contains "'$login' is written literally ($scope)" \
+            "$(content_of "$SD/repo-sudo-$(hex_of "$login")")" "$login ALL=(ALL) NOPASSWD:"
+    done
+    reset_env; ENV_SET+=("SHIM_ID_UN=$login"); listing listing-scoped
+    status
+    assert_not_contains "'$login' gets no login note" "$OUT" "one literal account"
+done
+
+# more than one account, a group, a netgroup, a uid, the keyword, or another name
+for login in ALL alice,bob %wheel %:domain +admins '#1000' '!alice' 'alice!' 'DOMAIN\user' \
+    'a=b' 'a(b' 'a)b' 'a:b' 'a#b' 'a"b' 'a%b' 'a+b' 'alice bob' ' alice' 'alice '; do
+    for scope in all scoped; do
+        reset_tree; apply_token "$login" "$scope"
+        assert_eq "'$login' ($scope): the transaction is refused" "1" "$RC"
+        assert_contains "'$login' ($scope): the refusal names the login and the outcome" "$OUT" \
+            "does not read the login '$login' as one literal account; no policy changed"
+        assert_eq "'$login' ($scope): no file, stage or lock exists" "0:0" \
+            "$(count_files '*'):$(count_files '.repo-sudo.*')"
+        if log_matches 'sudo transaction$|^(cp|mv|rm|chmod) |visudo -cf '; then
+            no "'$login' ($scope): refused before the root transaction and its lock" "$(cat "$LOG")"
+        else
+            ok "'$login' ($scope): refused before the root transaction and its lock"
+        fi
+    done
+    reset_env; ENV_SET+=("SHIM_ID_UN=$login"); listing listing-all
+    preview install
+    assert_eq "'$login': the install preview is refused" "1" "$RC"
+    assert_contains "'$login': …by name" "$OUT" "does not read the login '$login' as one literal account"
+    assert_not_contains "'$login': …and offers no token" "$OUT" "Confirmation token"
+done
+
+# A rule an earlier version installed for such a login stays visible and removable.
+for login in ALL alice,bob; do
+    hex="$(hex_of "$login")"
+    reset_tree; put "repo-sudo-$hex" "$(canonical_all "$login" "$hex")"
+    put "$login-nopasswd" "$(legacy_all "$login")"
+    reset_env; ENV_SET+=("SHIM_ID_UN=$login"); listing listing-all
+    preview install
+    assert_eq "'$login' already installed: the install preview is still refused" "1" "$RC"
+    assert_not_contains "…and is not reported as already configured" "$OUT" "already configured"
+    for name in F_STATE F_STATUS F_POSTURE; do
+        eval "text=\${$name}"
+        run_bash "$F_HELPERS
+$text"
+        assert_eq "'$login' $name still runs" "0" "$RC"
+        assert_contains "'$login' $name says the login is not one account" "$OUT" \
+            "note: sudoers does not read the login '$login' as one literal account"
+        assert_contains "'$login' $name still reports the installed file" "$OUT" "owned-all"
+    done
+    remove
+    assert_eq "'$login': removal succeeds" "0" "$RC"
+    assert_eq "'$login': both managed files are gone" "0" "$(count_files '*')"
+done
+
+# Finishing a staging cleanup writes no grant, so it is not refused either.
+reset_tree; mkdir "$SD/.repo-sudo.cleanup.abcdefgh"
+reset_env; ENV_SET+=("SHIM_ID_UN=ALL")
+install
+assert_eq "a refused login can still finish a staging cleanup" "0" "$RC"
+assert_eq "…which removes the stage" "0" "$(count_files '.repo-sudo.*')"
+assert_contains "the reference documents what an install refuses" "$(prose "$SUDO_REF")" \
+    'The refusal applies to install only.'
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "========================================="
 echo "  Total:  $TOTAL"
 printf "  ${GREEN}Passed${NC}: %s\n" "$PASS"
