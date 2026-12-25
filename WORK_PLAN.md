@@ -3,7 +3,7 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T19:26:12Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T22:10:57Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -31,6 +31,7 @@ _None._
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
 - **#1208**: Verify structured heredoc worktree confinement in the Rust guard
+- **#1577**: rm-scope guard misses a quoted rm flag, an env -S payload, a line continuation and a backslash inside the rm word
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -114,7 +115,6 @@ Issues carrying `loom:curated`.
 - **#1532**: Apply checkout-write policy consistently to the three reported fixture families *(curated)*
 - **#1577**: rm-scope guard misses a quoted rm flag, an env -S payload, a line continuation and a backslash inside the rm word *(curated)*
 - **#1582**: Move the opt-in Rust guard pin from loom-guard v0.1.1 to v0.2.0 *(curated)*
-- **#1594**: cut-release.sh can die on a broken pipe before cutting a due release (flakes test-cut-release.sh case 11) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -131,12 +131,12 @@ _None._
 | Operator merge-risk holds | 4 |
 | Very important | 0 |
 | Important | 2 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
 | In Progress (`loom:building`) | 5 |
 | Held, no other bucket | 24 |
 | PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 4 |
-| Curated | 48 |
+| Curated | 47 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
