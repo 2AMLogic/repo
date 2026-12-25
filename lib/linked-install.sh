@@ -345,6 +345,9 @@ global_receipt_save() {
 # reference guides, which are documents, not skills — when no entry with that
 # path is there already. An "entries" list that ends up empty goes with its key.
 global_manifest_updated() {
+  # Not "${1:-{\}}": bash 3.2 keeps the backslash, which is not JSON.
+  local current="${1:-}"
+  [[ -n "$current" ]] || current='{}'
   jq -c --arg owned "$2" --arg wanted "$3" '
     . as $obj
     | (if has("entries") then .entries else [] end) as $e
@@ -357,15 +360,16 @@ global_manifest_updated() {
     as $out
     | $obj
     | if ($out | length) > 0 then .entries = $out else del(.entries) end
-  ' <<<"${1:-{\}}"
+  ' <<<"$current"
 }
 
 # global_manifest_entry_owned — true when the manifest's wanted entry is one
 # the installer added: a new entry, or the one the receipt already names.
 global_manifest_entry_owned() {  # <current-object> <owned-entry-path> <wanted-entry-path>
-  local have
+  local have current="${1:-}"
+  [[ -n "$current" ]] || current='{}'
   have="$(jq -r --arg p "$3" 'if $p == "" then "false"
-    else any((.entries // [])[]?; type == "object" and .path == $p) end' <<<"${1:-{\}}")"
+    else any((.entries // [])[]?; type == "object" and .path == $p) end' <<<"$current")"
   if [[ -n "$3" && ( "$have" != true || "$2" == "$3" ) ]]; then return 0; fi
   return 1
 }
