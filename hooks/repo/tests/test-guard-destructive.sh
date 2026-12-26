@@ -11620,8 +11620,10 @@ for _wc1532_reader in "python3 -c 'pass'; bash <<'DOC'" 'python3 -c "pass"; bash
 done
 assert_wc allow "#1532 heredoc: same body read as text" "$WC_MAIN" "$_wc1532_env" \
     "python3 -c 'pass'; cat <<'DOC'"$'\n'": > $_wc1532_main"$'\nDOC'
-assert_wc allow "#1532 heredoc: quoted pipeline text is data" "$WC_MAIN" "$_wc1532_env" \
-    "cat <<'DOC' '| bash preview'; bash -c :"$'\n'": > $_wc1532_main"$'\nDOC'
+for _wc1532_reader in "bash -c :" "bash -c ':'" "bash ./report.sh"; do
+    assert_wc allow "#1532 heredoc: quoted filename beside a separate shell ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" \
+        "cat <<'DOC' '| bash preview'; $_wc1532_reader"$'\n'": > $_wc1532_main"$'\nDOC'
+done
 
 _wc1532_mixed="cat <<'DOC' | python3 | bash"$'\n''Path("result.txt").write_text("sample")'$'\nDOC'
 assert_wc deny "#1532 heredoc: structured write in a mixed pipeline" "$WC_MAIN" "$_wc1532_env" "$_wc1532_mixed"
@@ -11636,9 +11638,35 @@ for _wc1532_reader in "bash -c 'report_rows'" "bash ./report.sh"; do
     _wc1532_destinations "heredoc passed to an opaque command ($_wc1532_reader)" "$WC_MAIN" \
         "$_wc1532_reader <<'DOC'"$'\n'": > " $'\nDOC'
 done
+_wc1532_system_path=$(command -p getconf PATH)
 for _wc1532_reader in "bash -c ':'" "sh -c 'wc -l'"; do
-    assert_wc allow "#1532 heredoc: known data consumer ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" \
+    PATH="$_wc1532_system_path:$PATH" assert_wc allow "#1532 heredoc: system data consumer ($_wc1532_reader)" \
+        "$WC_MAIN" "-u BASH_ENV -u ENV $_wc1532_env" \
         "$_wc1532_reader <<'DOC'"$'\n'": > $_wc1532_main"$'\nDOC'
+done
+for _wc1532_reader in "bash -c ':'" "bash -c 'wc -l'"; do
+    _wc1532_status=0
+    _wc1532_out=$(
+        function : { true; }
+        wc() { command wc "$@"; }
+        export -f : wc
+        LOOM_WORKTREE_PATH="$WC_WT" run_guard "$_wc1532_reader <<'DOC'"$'\n'": > $_wc1532_main"$'\nDOC' "$WC_MAIN"
+    ) && is_extractor_denial "$_wc1532_out" "$_wc1532_reason" || _wc1532_status=$?
+    dl_assert "#1532 heredoc: exported function leaves the reader uncertain ($_wc1532_reader)" "$_wc1532_status" "$_wc1532_out"
+done
+mkdir -p "$WC_BASE/reader-bin"
+cp "$(type -P wc)" "$WC_BASE/reader-bin/wc"
+PATH="$WC_BASE/reader-bin:$PATH" _wc1532_destinations "heredoc with wc from a different PATH entry" "$WC_MAIN" \
+    $'bash -c \047wc -l\047 <<\047DOC\047\n: > ' $'\nDOC'
+BASH_ENV=/dev/null _wc1532_destinations "heredoc with a shell startup file" "$WC_MAIN" \
+    $'bash -c \047:\047 <<\047DOC\047\n: > ' $'\nDOC'
+# Fixture functions and PATH changes are input text to the hook.
+for _wc1532_reader in "wc() { command wc -l; }; export -f wc; bash -c 'wc -l'" \
+    "function : { true; }; export -f :; bash -c ':'" \
+    "PATH=/opt/example/bin bash -c 'wc -l'" \
+    $'export PATH=/opt/example/bin\nbash -c \047wc -l\047'; do
+    _wc1532_destinations "heredoc with uncertain command lookup ($_wc1532_reader)" "$WC_MAIN" \
+        "$_wc1532_reader <<'DOC'"$'\n'": > " $'\nDOC'
 done
 # A comparison in the Python source remains read-only with either receiver.
 _wc1532_python=$'if 3 > 0:\n    print("ok")\nDOC'
@@ -11681,12 +11709,25 @@ for _wc1532_body in "allowed = ('./b' > './a')" \
     $'allowed = (\n    \'./b\'\n    > \'./a\'\n)' \
     $'allowed = (\n    str(\n        "./b"\n    )\n    > "./a"\n)' \
     $'allowed = "./b" \\\n    > "./a"' \
-    $'allowed = (\n    \'./b\'  # left operand\n\n    > \'./a\'\n)'; do
+    $'allowed = (\n    \'./b\'  # left operand\n\n    > \'./a\'\n)' \
+    "flags = {'later': './b' > './a',}" \
+    $'flags = {\n    "later": "./b"\n    > "./a",\n}' \
+    "flags = {'./b' > './a',}" \
+    $'flags = {\n    "./b"\n    > "./a",\n}' \
+    $'flags = {\n    """a { brace\nand a # sign"""\n    > "./a",\n}'; do
     assert_wc allow "#1532 heredoc: comparison inside a continued expression" "$WC_MAIN" "$_wc1532_env" \
         "python3 - <<'DOC' | bash"$'\n'"$_wc1532_body"$'\nDOC'
 done
+for _wc1532_prefix in '# A docstring starts with """.' "marker = '\"\"\"'" \
+    "# A docstring starts with '''." "marker = \"'''\"" \
+    $'marker = """real docstring\nwith an escaped \\""" delimiter\nand a closing line"""'; do
+    assert_wc allow "#1532 heredoc: quote characters in inert source ($_wc1532_prefix)" "$WC_MAIN" "$_wc1532_env" \
+        "python3 - <<'DOC' | bash"$'\n'"$_wc1532_prefix"$'\n'"if './b' > './a': pass"$'\nDOC'
+done
 _wc1532_destinations "standalone write after a completed expression" "$WC_MAIN" \
     $'python3 - <<\'DOC\' | bash\nallowed = (\n    1\n)\n> "' $'"\nDOC'
+_wc1532_destinations "standalone write after a closed dictionary" "$WC_MAIN" \
+    $'python3 - <<\'DOC\' | bash\nflags = {\n    "literal {": 1,  # {\n}\n> "' $'"\nDOC'
 
 # Interpreter options do not change where the program comes from. Each form is
 # paired with the plain one, and an unquoted checkout path still counts in it.
@@ -11767,13 +11808,14 @@ for _wc1532_awk in gawk mawk; do
     _wc1532_bin=$(command -v "$_wc1532_awk") || continue
     mkdir -p "$WC_BASE/$_wc1532_awk"
     ln -s "$_wc1532_bin" "$WC_BASE/$_wc1532_awk/awk"
-    _wc1532_out=$(make_input $'cat <<\'DOC\'\nexample > report.txt\nDOC' "$WC_MAIN" |
-        env PATH="$WC_BASE/$_wc1532_awk:$PATH" LOOM_WORKTREE_PATH="$WC_WT" "$GUARD" 2>&1) || true
-    dl_assert "#1532 $_wc1532_awk: inert heredoc is silent" "$([[ -z "$_wc1532_out" ]]; echo $?)" "$_wc1532_out"
-    _wc1532_out=$(make_input $'bash <<\'DOC\'\n: > '"$_wc1532_main"$'\nDOC' "$WC_MAIN" |
-        env PATH="$WC_BASE/$_wc1532_awk:$PATH" LOOM_WORKTREE_PATH="$WC_WT" "$GUARD" 2>&1) || true
+    PATH="$WC_BASE/$_wc1532_awk:$PATH" LOOM_WORKTREE_PATH="$WC_WT" assert_allow_silent \
+        "#1532 $_wc1532_awk: inert heredoc exits zero and is silent" $'cat <<\'DOC\'\nexample > report.txt\nDOC' "$WC_MAIN"
+    _wc1532_status=0
+    _wc1532_out=$(PATH="$WC_BASE/$_wc1532_awk:$PATH" LOOM_WORKTREE_PATH="$WC_WT" \
+        run_guard $'bash <<\'DOC\'\n: > '"$_wc1532_main"$'\nDOC' "$WC_MAIN") &&
+        is_extractor_denial "$_wc1532_out" "$_wc1532_reason" || _wc1532_status=$?
     dl_assert "#1532 $_wc1532_awk: shell heredoc names the protected destination" \
-        "$([[ "$_wc1532_out" == "{"*"$_wc1532_reason"* ]]; echo $?)" "$_wc1532_out"
+        "$_wc1532_status" "$_wc1532_out"
 done
 
 _wc1532_env="-u DEST $_wc1532_env"
