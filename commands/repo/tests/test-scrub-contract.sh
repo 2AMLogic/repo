@@ -338,9 +338,11 @@ assert_selection_doc() {  # <file> <section heading prefix>
     assert_contains "$label conditions the fallback on a readable vendored copy" "$txt" \
         '`guard-destructive-generic.sh` when that copy is readable'
     assert_contains "$label says the command is denied when neither guard can run" "$txt" \
-        'When neither guard can run, Loom v0.20.175 denies the command'
+        'When neither guard can run, Loom v0.20.184 denies the command'
     assert_contains "$label names the fail-open override" "$txt" 'LOOM_GUARD_WIRING_FAILOPEN=1'
     assert_contains "$label names the vendored guard pin" "$txt" 'guards.genericGuard'
+    assert_contains "$label conditions the pin on the vendored copy's probes" "$txt" \
+        'only if the vendored copy also passes all four probes'
     for claim in "allows the command when neither" "it now holds" "it holds" "passes **both**" "passes both"; do
         assert_not_contains "$label no longer claims: $claim" "$txt" "$claim"
     done
@@ -408,6 +410,11 @@ if [[ -f "$DISPATCHER_SH" ]]; then
     write_canonical ""
     mkdir -p "$SCRATCH/present/.loom"
     printf '{"guards":{"genericGuard":"vendored"}}\n' > "$SCRATCH/present/.loom/config.json"
+    # The pin counts only for a vendored copy carrying every probe (loom#17680),
+    # so an empty or truncated one cannot displace the canonical guard.
+    assert_eq "dispatcher ignores the pin when the vendored guard lacks the probes" "CANONICAL" \
+        "$(dispatches_to "$SCRATCH/present" "$SCRATCH/hooks/guard-destructive.sh")"
+    printf '# %s\n' "${DISPATCHER_PROBES[@]}" >> "$SCRATCH/hooks/guard-destructive-generic.sh"
     assert_eq "dispatcher keeps the vendored guard when the repository pins it" "VENDORED" \
         "$(dispatches_to "$SCRATCH/present" "$SCRATCH/hooks/guard-destructive.sh")"
 else
