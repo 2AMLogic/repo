@@ -11718,6 +11718,13 @@ for _wc1532_body in "allowed = ('./b' > './a')" \
     assert_wc allow "#1532 heredoc: comparison inside a continued expression" "$WC_MAIN" "$_wc1532_env" \
         "python3 - <<'DOC' | bash"$'\n'"$_wc1532_body"$'\nDOC'
 done
+# Python concatenates adjacent string literals before comparing the value.
+for _wc1532_left in "'docs/guide'" "'docs/' 'guide'" $'"docs/"\n    "guide"' \
+    $'\'docs/\'  # directory\n    "guide"' \
+    $'r"docs/"\n    r"guide"'; do
+    assert_wc allow "#1532 heredoc: Python compares the whole string ($_wc1532_left)" \
+        "$WC_MAIN" "$_wc1532_env" "python3 - <<'DOC' | bash"$'\neligible = (\n    '"$_wc1532_left"$'\n    > "./a"\n)\nDOC'
+done
 for _wc1532_prefix in '# A docstring starts with """.' "marker = '\"\"\"'" \
     "# A docstring starts with '''." "marker = \"'''\"" \
     $'marker = """real docstring\nwith an escaped \\""" delimiter\nand a closing line"""'; do
@@ -11762,7 +11769,7 @@ for _wc1532_reader in "bash <<'DOC' | python3" "cat <<'DOC' | bash | python3" "p
     assert_wc deny "#1532 heredoc: relative write reaches the shell ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" "$_wc1532_write"
     assert_wc_reason "#1532 heredoc: names the relative write ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" "$_wc1532_write" "$_wc1532_reason"
 done
-for _wc1532_body in ': > "' 'echo x | tee "' 'cp /tmp/source "' 'echo x > "' "echo './b' > \"" '{ echo x; } >> "' 'ls -l > "' \
+for _wc1532_body in ': > "' 'echo x | tee "' 'cp /tmp/source "' 'echo x > "' "echo './b' > \"" "echo 'one' 'two' > \"" '{ echo x; } >> "' 'ls -l > "' \
     $'if p > "./a": print(1)\necho x > "' $'print(\'\'\'\nls > "'; do
     _wc1532_destinations "heredoc (path-shaped target in source: $_wc1532_body)" "$WC_MAIN" \
         "cat <<'DOC' | python3 | bash"$'\n'"$_wc1532_body" $'" > log\nDOC'
@@ -11830,8 +11837,27 @@ for _wc1532_inner in 'cat > "$DEST/result.txt"' 'cp /tmp/source "$DEST/result.tx
     assert_wc_reason "#1532 assignment: unresolved destination" "$WC_WT" "$_wc1532_env" "$_wc1532_write; DEST=$WC_WT" \
         "Unresolvable write targets fail closed"
     assert_wc allow "#1532 assignment: worktree destination set before the write" "$WC_WT" "$_wc1532_env" "DEST=$WC_WT; $_wc1532_write"
+
+    _wc1532_rhs='result=$('"$_wc1532_inner"')'
+    assert_wc allow "#1532 assignment: earlier word binds the worktree for $_wc1532_inner" \
+        "$WC_WT" "$_wc1532_env" "DEST='$WC_WT' $_wc1532_rhs"
+    assert_wc_reason "#1532 assignment: earlier word binds the protected path for $_wc1532_inner" \
+        "$WC_WT" "$_wc1532_env" "DEST='$WC_MAIN/src' $_wc1532_rhs" "$_wc1532_reason"
+    assert_wc_reason "#1532 assignment: later word cannot bind an earlier substitution" \
+        "$WC_WT" "$_wc1532_env" "$_wc1532_rhs DEST='$WC_WT'" "Unresolvable write targets fail closed"
 done
+# Include a second substitution marker and a leading separator in the same
+# case so the word positions refer to the original shell text.
+_wc1532_rhs='result=$(cat > "$DEST/result.txt")'
+assert_wc allow "#1532 assignment: multiple RHS substitutions around a binding" \
+    "$WC_WT" "$_wc1532_env" ":; before=\$(printf ready) DEST='$WC_WT' $_wc1532_rhs after=\$(printf done)"
+assert_wc allow "#1532 assignment: input redirection before the assignment words" \
+    "$WC_WT" "$_wc1532_env" "</dev/null DEST='$WC_WT' $_wc1532_rhs"
 _wc1532_write='echo "$(cat > "$DEST/result.txt")"'
+assert_wc allow "#1532 assignment: command arguments expand before a temporary binding" \
+    "$WC_WT" "$_wc1532_env" "DEST='$WC_WT'; DEST='$WC_MAIN/src' $_wc1532_write"
+assert_wc allow "#1532 assignment: declaration operands expand before the builtin runs" \
+    "$WC_WT" "$_wc1532_env" "DEST='$WC_WT'; export DEST='$WC_MAIN/src' $_wc1532_rhs"
 assert_wc allow "#1532 assignment: later reassignment leaves an earlier worktree write allowed" \
     "$WC_WT" "$_wc1532_env" "DEST=$WC_WT; $_wc1532_write; DEST=$WC_MAIN"
 assert_wc deny "#1532 assignment: earlier protected destination" "$WC_WT" "$_wc1532_env" "DEST=$WC_MAIN/src; $_wc1532_write"

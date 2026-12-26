@@ -11203,10 +11203,13 @@ function interpreter_opener_kind(line, p,   n, segs, i, seg, m, toks, j, base, k
         if (!p) return kind
         if (kind == "structured") {
             structured = 1
-            if ((i == at || (plain && !shell)) && reads_program(base, toks, j, m)) program = 1
+            if (!program && (i == at || (plain && !shell)) && reads_program(base, toks, j, m)) program = base
         } else shell = 1
     }
-    if (shell && structured) return program ? "program" : "mixed"
+    if (shell && structured) {
+        HD_PROGRAM = program
+        return program ? "program" : "mixed"
+    }
     if (shell) return "shell"
     return structured ? "structured" : ""
 }
@@ -11373,8 +11376,8 @@ function _hd_command(text,   n, w, words) {
             "print|puts|say|p|pp|die|warn|lambda|del|delete|const|let|var|my|our|local|new|typeof|void|eq|ne|lt|gt|le|ge|cmp"
     return w[n - 1] !~ ("(^|[^A-Za-z0-9_$./-])(" words ")$") && w[n] !~ ("^(" words ")$")
 }
-# A position-aligned view of the source tokens. A string becomes one word
-# of underscores, so its contents cannot open groups, comments or strings.
+# A position-aligned view of the source tokens. Mask the contents of each
+# string, retaining literal boundaries for Python implicit concatenation.
 # A comment ends the source line. Raw text remains available to the shell scan.
 function _hd_source_tokens(line, ctx,   i, n, c, q, out, SQ, DQ) {
     SQ = sprintf("%c", 39)
@@ -11389,12 +11392,12 @@ function _hd_source_tokens(line, ctx,   i, n, c, q, out, SQ, DQ) {
             if (substr(line, i, length(q)) == q) {
                 if (length(q) == 3) { out = out "__"; i += 2 }
                 q = ""
-            }
-            out = out "_"
+                out = out ctx["boundary"]
+            } else out = out "_"
         } else if (c == SQ || c == DQ) {
             q = c
+            out = out ctx["boundary"]
             if (substr(line, i, 3) == c c c) { q = c c c; out = out "__"; i += 2 }
-            out = out "_"
         } else if (c == "#") break
         else out = out c
     }
@@ -11422,6 +11425,9 @@ function _hd_next_source_line(line, ctx, left,   brackets, opened, closed, conti
 # `{ echo x; }`), or no value at all (`:`). An open quote is not decided here.
 function _hd_compares(pre,   s, len, inner, last) {
     sub(/[ \t]+$/, "", pre)
+    # Only Python has marked literal boundaries here. Reduce a run of
+    # adjacent literals (including their string prefixes) to one operand.
+    gsub(/"_*"([ \t]*([rR][bBfFtT]?|[bBfFtT][rR]?|[uU])?"_*")*/, "_", pre)
     # Reduce each bracketed part to one value, the innermost first.
     while (match(pre, /[\[({][^\]\[(){}]*[\])}]/)) {
         s = RSTART
@@ -11477,6 +11483,7 @@ function _program_shell_view(line, raw, live, MASKC, code, left,   path, qc, out
 function _mask_program_body(lines, from, to, body, quoted, mask,   depths, expand, j, first, raw, source, live, k, p, c, left, code, ctx, view, parts) {
     expand = !quoted && (index(body, "$(") || index(body, sprintf("%c", 96)))
     if (expand) subst_depth(body, depths)
+    ctx["boundary"] = (HD_PROGRAM ~ /^python[0-9.]*$/ ? sprintf("%c", 34) : "_")
     ctx["left"] = ""
     ctx["depth"] = 0
     for (j = from; j < to; j++) {
@@ -13793,13 +13800,22 @@ extract_write_targets() {
         delete varmap[name, "first"]
         varmap[name] = AMBIG
     }
+    function snapshot_subst(id, level) {
+        q_cwd[id] = curcwd
+        q_level[id] = level + 1
+        q_state[id] = ++binding_id
+        save_bindings(binding_id)
+    }
     # Consuming a prefix redirection does not end the assignment prefix.
     # Keep its write operand for the same scan that emits later redirections.
     # Use the parallel masks to distinguish an operator from quoted data.
-    function strip_write_prefix(seg, gseg, lseg, decl,   rest, aw_end, word, offset, op, pos, after, end, pending, pending_array, n, j) {
+    function strip_write_prefix(seg, gseg, lseg, decl, sites, segment, stripped, level,
+                                rest, aw_end, word, offset, op, pos, after, end, pending, pending_array, n, j,
+                                starts, site_count, k, at, id, by_word) {
         split("", prefix_targets)
         prefix_target_count = 0
         segprefix = 0
+        site_count = (segment in sites ? sites[segment] : 0)
         rest = seg
         while (1) {
             sub(/^[ \t]+/, "", rest)
@@ -13808,6 +13824,7 @@ extract_write_targets() {
                 word = substr(rest, 1, aw_end - 1)
                 pending[++n] = word
                 pending_array[n] = AW_ARRAY
+                if (site_count) starts[n] = stripped + length(seg) - length(rest) + 1
                 rest = substr(rest, aw_end)
                 segprefix = 1
                 continue
@@ -13843,12 +13860,26 @@ extract_write_targets() {
             }
             prefix_targets[++prefix_target_count] = word
         }
-        # Bash expands command arguments and redirection operands using the
-        # surrounding shell values before applying temporary
-        # assignments. Record the newly recognized bindings only when the
-        # prefix itself is the whole statement.
+        # Bash evaluates an assignment-only command word by word. Queue each
+        # RHS with the bindings just before its own assignment. Command
+        # arguments and redirection operands expand with the entry bindings.
+        for (k = 1; k <= site_count; k++) {
+            id = sites[segment, k]
+            at = sites[segment, k, "offset"]
+            if (at && rest == "" && !decl) {
+                while (j < n && starts[j + 1] <= at) j++
+                if (j && at < starts[j] + length(pending[j])) {
+                    by_word[j, ++by_word[j]] = id
+                    continue
+                }
+            }
+            snapshot_subst(id, level)
+        }
         if (rest == "") {
-            for (j = 1; j <= n; j++) record_write_assignment(pending[j], pending_array[j])
+            for (j = 1; j <= n; j++) {
+                for (k = 1; k <= by_word[j]; k++) snapshot_subst(by_word[j, k], level)
+                record_write_assignment(pending[j], pending_array[j])
+            }
         }
         return rest
     }
@@ -15386,7 +15417,7 @@ extract_write_targets() {
     function prepare_write_buffer(text, views, seg_ps, prove_ifs,
                                   qbuf, out_buf, wbuf, gbuf, lbuf, hbuf, heads, nh, k, hw, HM,
                                   ps_before, ps_owned, has_ps, raw_segs, n_raw, ri, tmp, pid, first_head, ifs_end,
-                                  functions, checked, name, restore, scoped_buf, depth, quotes) {
+                                  functions, checked, name, restore, scoped_buf, depth, quotes, offset) {
         ps_before = q_tail
         out_buf = extract_proc_subst(text, ps_owned, 0, restore)
         has_ps = (q_tail > ps_before)
@@ -15467,11 +15498,17 @@ extract_write_targets() {
         if (has_ps) {
             n_raw = split(qbuf, raw_segs, "\n")
             for (ri = 1; ri <= n_raw; ri++) {
-                tmp = raw_segs[ri]
+                tmp = flow_unmark(raw_segs[ri])
+                offset = 0
                 while (match(tmp, PSMARK "[0-9]+" PSMARK)) {
+                    offset += RSTART - 1
                     pid = substr(tmp, RSTART + 1, RLENGTH - 2) + 0
                     if (pid in ps_owned) {
-                        seg_ps[ri] = (seg_ps[ri] == "" ? pid : seg_ps[ri] " " pid)
+                        k = ++seg_ps[ri]
+                        seg_ps[ri, k] = pid
+                        # A restored command substitution can be an assignment RHS.
+                        # Count its position without the segment tag or site markers.
+                        if (pid in restore) seg_ps[ri, k, "offset"] = offset + 1
                     }
                     tmp = substr(tmp, RSTART + RLENGTH)
                 }
@@ -15628,15 +15665,12 @@ extract_write_targets() {
                 FN[name] = (binding_optional ? function_alternatives((name in FN ? FN[name] : 1), id) : id)
                 continue
             }
-            if ((i in seg_ps) && seg_ps[i] != "") {
-                n_sp = split(seg_ps[i], sp_ids, " ")
-                for (sj = 1; sj <= n_sp; sj++) {
-                    pid = sp_ids[sj] + 0
-                    q_cwd[pid] = curcwd
-                    q_level[pid] = level + 1
-                    q_state[pid] = ++binding_id
-                    save_bindings(binding_id)
-                }
+            # Defer possible assignment statements to the prefix parser.
+            # A command word, including sudo or a declaration builtin, takes
+            # its argument expansions from the shell at segment entry.
+            if ((i in seg_ps) && segs[i] !~ /^[ \t]*([A-Za-z_][A-Za-z0-9_]*[+]?=|[0-9]*[<>]|[{])/) {
+                for (sj = 1; sj <= seg_ps[i]; sj++) snapshot_subst(seg_ps[i, sj], level)
+                delete seg_ps[i]
             }
             if (seg == "") continue
             flow_track(seg)
@@ -15697,7 +15731,8 @@ extract_write_targets() {
                 }
             }
             stripped = origlen - length(seg)
-            seg = strip_write_prefix(seg, substr(gsegs[i], stripped + 1), substr(lsegs[i], stripped + 1), decl_kw)
+            seg = strip_write_prefix(seg, substr(gsegs[i], stripped + 1), substr(lsegs[i], stripped + 1),
+                                     decl_kw, seg_ps, i, stripped, level)
             if (seg == "") {
                 m = 0
                 emit_redirection_targets()
