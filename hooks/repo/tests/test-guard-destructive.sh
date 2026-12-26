@@ -7554,6 +7554,12 @@ _wtc1297_comment_rows() {
         "cp $WTC_MAIN/reportA $WTC_MAIN/report\$(uname)#notes $WTC_WT/" "$WTC_WT"
     assert_allow "#1297 literal hash$1: source filename continues after arithmetic expansion" \
         "cp $WTC_MAIN/reportA $WTC_MAIN/report\$((1+2))#notes $WTC_WT/" "$WTC_WT"
+    assert_allow "#1297 literal hash$1: source filename continues after an extended glob" \
+        "cp $WTC_MAIN/reportA $WTC_MAIN/report+([0-9])#notes $WTC_WT/" "$WTC_WT"
+    assert_allow "#1297 literal hash$1: a hash can start an extended glob pattern" \
+        "cp $WTC_MAIN/reportA $WTC_MAIN/reportB@(#notes) $WTC_WT/" "$WTC_WT"
+    assert_allow "#1297 literal hash$1: a shell heredoc preserves a nested extended glob" \
+        "bash <<'EOF'${nl}shopt -s extglob${nl}cp $WTC_MAIN/reportA $WTC_MAIN/report+(B?(draft))#notes $WTC_WT/${nl}EOF" "$WTC_WT"
 }
 _wtc1297_comment_rows ""
 if command -v mawk >/dev/null 2>&1; then
@@ -15341,7 +15347,14 @@ echo ""
 # =========================================================================
 echo -e "${YELLOW}--- worktree-write-confinement: trailing comment parsing & ambiguity (#1189) ---${NC}"
 # =========================================================================
-eval "$(sed -n '/^strip_shell_comments() {/,/^}/p; /^prepare_comment_scan() {/,/^}/p' "$GUARD")"
+eval "$(sed -n "/^_COMMENT_LEX_AWK='/,/^'$/p; /^strip_shell_comments() {/,/^}/p; /^prepare_comment_scan() {/,/^}/p; /^drop_shell_comments() {/,/^}/p" "$GUARD")"
+
+local glob_input glob_expected glob_result glob_rc=0
+glob_input=$'if !(printf ready # inner comment\n); then :; fi\nshopt -s extglob\nprintf %s !(draft|#notes)#suffix # outer comment'
+glob_expected=$'if !(printf ready \n); then :; fi\nshopt -s extglob\nprintf %s !(draft|#notes)#suffix '
+glob_result=$(drop_shell_comments "$glob_input") && [[ "$glob_result" == "$glob_expected" ]] || glob_rc=1
+gi_assert '#1297: a negated subshell admits comments and a glob argument keeps its hashes' "$glob_rc" \
+    "Expected [$glob_expected], got [$glob_result]"
 
 _wtc1189_parse_check() {
     local desc="$1" input="$2" want_out="$3" want_ambiguous="$4"
@@ -15751,7 +15764,7 @@ echo ""
 # _PCM_LEX_AWK): the scanner reports their opener as not standalone.
 # ---------------------------------------------------------------------------
 _AWK_APOS_FRAGMENTS=(
-    _ESCAPE_AWK _HASLIVESUBST_AWK _QSPLIT_AWK _MKTEMP_REBIND_AWK
+    _ESCAPE_AWK _HASLIVESUBST_AWK _QSPLIT_AWK _COMMENT_LEX_AWK _MKTEMP_REBIND_AWK
     _SAMECMD_ORDER_AWK _CDEXPAND_AWK _CDQUOTE_AWK _CDWORD_AWK
     _MASKGT_AWK _MASKLT_AWK _MASKWS_AWK _MASKHEREDOC_UNQUOTED_AWK
     _CMDWORD_AWK _SHELL_WORDS_AWK _SHELL_LEX_AWK _SH_WORDS_AWK

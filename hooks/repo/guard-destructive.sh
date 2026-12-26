@@ -6649,6 +6649,28 @@ done
 # retain the remaining input when nested shell syntax makes the boundary
 # uncertain. The scanner runs only when a hash is present.
 # =============================================================================
+# After quotes, escapes and expansions have been consumed, every token of an
+# extended glob (including its closing parenthesis) continues the same word.
+_COMMENT_LEX_AWK='
+    BEGIN {
+        # Reserved words that introduce a command without a control operator.
+        introducer = "if|then|elif|else|while|until|do|!|[{]|time([ \t]+-p([ \t]+--)?)?"
+        name = "[A-Za-z_][A-Za-z_0-9]*"
+        conditional_prefix = "^[ \t]*((" introducer "|function[ \t]+" name "|coproc([ \t]+" name ")?)[ \t]+)*$"
+    }
+    function conditional_position(prefix) {
+        gsub(/\\\n/, "", prefix)
+        return prefix ~ conditional_prefix
+    }
+    function extglob_token(two, in_glob) {
+        if (two ~ /^[?*+@!]\($/) return two
+        return in_glob ? substr(two, 1, 1) : ""
+    }
+    function extglob_depth_change(token) {
+        return (token ~ /\($/) - (token == ")")
+    }
+'
+
 strip_shell_comments() {
     # Shell delimiters are ASCII. Use the C locale so macOS awk can compare
     # individual UTF-8 bytes and copy them through unchanged.
@@ -6667,7 +6689,7 @@ strip_shell_comments() {
     # Bash releases differ on a trailing \c, \c? and how many backslashes
     # \c\\ consumes. Take these fixed samples from the shell running the hook.
     printf '%s\n' "$1" | LC_ALL=C ANSI_CONTROL_END=$'\c' ANSI_CONTROL_SLASH=$'\c\\' \
-        awk -v message_locale="$message_locale" -v unicode_mode="$unicode_mode" -v control_question=$'\c?' '
+        awk -v message_locale="$message_locale" -v unicode_mode="$unicode_mode" -v control_question=$'\c?' "$_COMMENT_LEX_AWK"'
         function scan_arithmetic(s, pos,    end_i) {
             end_i = scan_balanced(s, pos, "(", 1)
             if (!end_i) return 0
@@ -7044,10 +7066,6 @@ strip_shell_comments() {
             }
             return pos
         }
-        function conditional_position(prefix) {
-            gsub(/\\\n/, "", prefix)
-            return prefix ~ conditional_prefix
-        }
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END {
             sq = sprintf("%c", 39)
@@ -7060,10 +7078,6 @@ strip_shell_comments() {
             ansi_control["r"] = "\r"
             ansi_control["t"] = "\t"
             ansi_control["v"] = sprintf("%c", 11)
-            # Reserved words that introduce a command without a control operator.
-            introducer = "if|then|elif|else|while|until|do|!|[{]|time([ \t]+-p([ \t]+--)?)?"
-            name = "[A-Za-z_][A-Za-z_0-9]*"
-            conditional_prefix = "^[ \t]*((" introducer "|function[ \t]+" name "|coproc([ \t]+" name ")?)[ \t]+)*$"
             command_start = unresolved_start = 1
             n = length(buf)
             quote = ""
@@ -7171,17 +7185,11 @@ strip_shell_comments() {
                     boundary = 0
                     continue
                 }
-                if (two ~ /^[?*+@!]\($/) {
-                    glob_depth++
-                    out = out two
-                    i++
-                    boundary = 0
-                    continue
-                }
-                if (glob_depth) {
-                    if (c == "(") glob_depth++
-                    if (c == ")") glob_depth--
-                    out = out c
+                glob_token = extglob_token(two, glob_depth)
+                if (glob_token != "") {
+                    glob_depth += extglob_depth_change(glob_token)
+                    out = out glob_token
+                    i += length(glob_token) - 1
                     boundary = 0
                     continue
                 }
@@ -12753,12 +12761,12 @@ write_target_scan_failure_detail() {
 # The result only ever feeds an ADDITIONAL write scan, so a `#` misread here
 # cannot remove a target the scan of the unchanged text finds.
 drop_shell_comments() {
-    printf '%s\n' "$1" | LC_ALL=C awk '
+    printf '%s\n' "$1" | LC_ALL=C awk "$_COMMENT_LEX_AWK"'
         { buf = buf $0 "\n" }
         END {
             sq = sprintf("%c", 39); bt = sprintf("%c", 96)
             n = split(buf, C, "")
-            ws = 1
+            ws = command_start = 1
             for (i = 1; i < n; i++) {
                 c = C[i]; e = C[i + 1]; f = F[d]   # f: the open context
                 if (hd && (i == 1 || C[i - 1] == "\n")) {   # delimiter line?
@@ -12767,7 +12775,7 @@ drop_shell_comments() {
                     bare = line
                     sub(/^\t+/, "", bare)
                     if (bare == W[hh]) {
-                        d = base; printf "%s\n", line; i = j; ws = 1
+                        d = base; printf "%s\n", line; i = j; ws = 1; command_start = i + 1
                         if (++hh > hn) hd = hn = 0
                         continue
                     }
@@ -12781,7 +12789,7 @@ drop_shell_comments() {
                 if (c == "\\") { printf "%s%s", c, e; i++; ws = 0; continue }
                 if (c == "$" && e == "(") {
                     F[++d] = "$("
-                    printf "$("; i++; ws = 1
+                    printf "$("; i++; ws = 1; command_start = i + 1
                     if (C[i + 1] == "(") { F[++d] = "a"; printf "("; i++ }
                     continue
                 }
@@ -12792,7 +12800,7 @@ drop_shell_comments() {
                     continue
                 }
                 if (c == bt) {
-                    if (f == bt) { d--; ws = 0 } else { F[++d] = bt; ws = 1 }
+                    if (f == bt) { d--; ws = 0 } else { F[++d] = bt; ws = 1; command_start = i + 1 }
                     printf "%s", c
                     continue
                 }
@@ -12804,6 +12812,19 @@ drop_shell_comments() {
                 if (f == "\"") { printf "%s", c; continue }
                 if (c == sq) { F[++d] = c; printf "%s", c; ws = 0; continue }
                 if (f == "{") { if (c == "}") d--; printf "%s", c; ws = 0; continue }
+                # At command position !(...) can be a negated subshell when
+                # extglob is off. Keep scanning its shell comments in this view.
+                negation = (command_start && c == "!" && e == "(" && f != "glob" &&
+                            conditional_position(substr(buf, command_start, i - command_start)))
+                if (!negation && f != "a" && (token = extglob_token(c e, f == "glob")) != "") {
+                    delta = extglob_depth_change(token)
+                    if (delta > 0) F[d + 1] = "glob"
+                    d += delta
+                    printf "%s", token
+                    i += length(token) - 1
+                    ws = command_start = 0
+                    continue
+                }
                 # The final ) of either expansion continues the enclosing word.
                 # A subshell or arithmetic command closes at a word boundary.
                 if (c == ")" && f == "$(") { d--; printf "%s", c; ws = 0; continue }
@@ -12826,6 +12847,7 @@ drop_shell_comments() {
                     if (c == "\n" && hn && !hd) { hd = 1; hh = 1; base = d; F[++d] = "(" }
                 }
                 printf "%s", c
+                if (c ~ /[;&|()\n]/) command_start = i + 1
                 ws = (c ~ /^[ \t\n;&|()<>]$/)
             }
         }'
