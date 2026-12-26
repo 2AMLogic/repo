@@ -11,6 +11,12 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-26
+
+- **PR #1592**: chore(loom): resync installed Loom to v0.20.184
+- **PR #1585**: chore(guard-engine): move the loom-guard pin from v0.1.1 to v0.2.0 (#1582)
+- **Issue #1582** (closed): Move the opt-in Rust guard pin from loom-guard v0.1.1 to v0.2.0
+
 ### 2026-12-25
 
 - **PR #1596**: fix: keep a long gate verdict from ending the release cut (#1594)
