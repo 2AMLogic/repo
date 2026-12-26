@@ -11591,6 +11591,310 @@ ln -s "$WC_MAIN/src" "$WC_MAIN/dist-link-src"
 assert_wc deny "#582 control: cp into a plain main-checkout dir denies" "$WC_WT" "" "cp /tmp/a $WC_MAIN/src/f"
 assert_wc allow "#582 control: cp into the managed worktree allows" "$WC_WT" "" "cp /tmp/a $WC_WT/f"
 
+# #1532: check each write policy through hook JSON. All rows share the
+# same managed worktree, including the corresponding permitted destinations.
+_wc1532_main="$WC_MAIN/src/result.txt"
+_wc1532_reason="write to '${_wc1532_main}' resolves to the main repository checkout"
+_wc1532_env="LOOM_WORKTREE_PATH=$WC_WT"
+_wc1532_destinations() {
+    local description="$1" cwd="$2" prefix="$3" suffix="${4:-}"
+    local protected="$prefix$_wc1532_main$suffix" permitted="$prefix$WC_WT/result.txt$suffix"
+    assert_wc deny "#1532 $description: protected destination" "$cwd" "$_wc1532_env" "$protected"
+    assert_wc_reason "#1532 $description: names the protected destination" "$cwd" "$_wc1532_env" "$protected" "$_wc1532_reason"
+    assert_wc allow "#1532 $description: worktree destination" "$cwd" "$_wc1532_env" "$permitted"
+}
+_wc1532_cp=$'cp\t/tmp/source\t'
+_wc1532_destinations "tab-separated copy" "$WC_WT" "$_wc1532_cp"
+_wc1532_destinations "tab-separated move" "$WC_WT" $'mv\t/tmp/source\t'
+_wc1532_destinations "recursive copy with two sources" "$WC_WT" $'cp\t-r\t/tmp/one\t/tmp/two\t'
+_wc1532_destinations "copy after a separator" "$WC_WT" "true; $_wc1532_cp"
+_wc1532_destinations "continued copy destination" "$WC_WT" "$_wc1532_cp"$'\\\n'
+for _wc1532_redirect in '<' '>' '2>'; do
+    _wc1532_destinations "copy with $_wc1532_redirect redirection" "$WC_WT" "$_wc1532_cp" $'\t'"$_wc1532_redirect"$'\t/dev/null'
+done
+assert_wc allow "#1532 copy: scratch destination" "$WC_WT" "$_wc1532_env" "${_wc1532_cp}/tmp/result.txt"
+
+for _wc1532_reader in "python3 -c 'pass'; bash <<'DOC'" 'python3 -c "pass"; bash <<DOC' \
+    'python3 -c "pass"; $SHELL <<DOC' "python3 -m json.tool /dev/null && bash <<'DOC'" "cat <<'DOC' | python3 | bash"; do
+    _wc1532_destinations "heredoc ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_reader"$'\n'": > " $'\nDOC'
+done
+assert_wc allow "#1532 heredoc: same body read as text" "$WC_MAIN" "$_wc1532_env" \
+    "python3 -c 'pass'; cat <<'DOC'"$'\n'": > $_wc1532_main"$'\nDOC'
+for _wc1532_reader in "bash -c :" "bash -c ':'" "bash ./report.sh"; do
+    assert_wc allow "#1532 heredoc: quoted filename beside a separate shell ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" \
+        "cat <<'DOC' '| bash preview'; $_wc1532_reader"$'\n'": > $_wc1532_main"$'\nDOC'
+done
+
+_wc1532_mixed="cat <<'DOC' | python3 | bash"$'\n''Path("result.txt").write_text("sample")'$'\nDOC'
+assert_wc deny "#1532 heredoc: structured write in a mixed pipeline" "$WC_MAIN" "$_wc1532_env" "$_wc1532_mixed"
+assert_wc_reason "#1532 heredoc: structured write reason" "$WC_MAIN" "$_wc1532_env" "$_wc1532_mixed" \
+    "this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write"
+assert_wc allow "#1532 heredoc: structured write from the worktree" "$WC_WT" "$_wc1532_env" "$_wc1532_mixed"
+
+
+# The handling of stdin by a named command or script is unknown. Only a
+# known data consumer can make a shell here-document inert.
+for _wc1532_reader in "bash -c 'report_rows'" "bash ./report.sh"; do
+    _wc1532_destinations "heredoc passed to an opaque command ($_wc1532_reader)" "$WC_MAIN" \
+        "$_wc1532_reader <<'DOC'"$'\n'": > " $'\nDOC'
+done
+_wc1532_system_path=$(command -p getconf PATH)
+_wc1532_usage=$'\n"""Usage example:\nprintf ok > ./src/result.txt\n"""\nDOC'
+for _wc1532_reader in "bash -c ':'" "sh -c 'wc -l'"; do
+    PATH="$_wc1532_system_path:$PATH" assert_wc allow "#1532 heredoc: system data consumer ($_wc1532_reader)" \
+        "$WC_MAIN" "-u BASH_ENV -u ENV $_wc1532_env" \
+        "$_wc1532_reader <<'DOC'"$'\n'": > $_wc1532_main"$'\nDOC'
+    PATH="$_wc1532_system_path:$PATH" assert_wc allow "#1532 heredoc: Python usage example piped to $_wc1532_reader" \
+        "$WC_MAIN" "-u BASH_ENV -u ENV $_wc1532_env" "python3 - <<'DOC' | $_wc1532_reader$_wc1532_usage"
+done
+for _wc1532_reader in "bash -s" "bash -c 'report_rows'" "PATH=/opt/example/bin bash -c ':'"; do
+    assert_wc_reason "#1532 heredoc: unverified downstream reader ($_wc1532_reader)" \
+        "$WC_MAIN" "$_wc1532_env" "python3 - <<'DOC' | $_wc1532_reader$_wc1532_usage" "$_wc1532_reason"
+done
+for _wc1532_reader in "bash -c ':'" "bash -c 'wc -l'"; do
+    _wc1532_status=0
+    _wc1532_out=$(
+        function : { true; }
+        wc() { command wc "$@"; }
+        export -f : wc
+        LOOM_WORKTREE_PATH="$WC_WT" run_guard "$_wc1532_reader <<'DOC'"$'\n'": > $_wc1532_main"$'\nDOC' "$WC_MAIN"
+    ) && is_extractor_denial "$_wc1532_out" "$_wc1532_reason" || _wc1532_status=$?
+    dl_assert "#1532 heredoc: exported function leaves the reader uncertain ($_wc1532_reader)" "$_wc1532_status" "$_wc1532_out"
+done
+mkdir -p "$WC_BASE/reader-bin"
+cp "$(type -P wc)" "$WC_BASE/reader-bin/wc"
+PATH="$WC_BASE/reader-bin:$PATH" _wc1532_destinations "heredoc with wc from a different PATH entry" "$WC_MAIN" \
+    $'bash -c \047wc -l\047 <<\047DOC\047\n: > ' $'\nDOC'
+PATH="$WC_BASE/reader-bin:$PATH" assert_wc_reason "#1532 heredoc: downstream wc from a different PATH entry" \
+    "$WC_MAIN" "$_wc1532_env" "python3 - <<'DOC' | bash -c 'wc -l'$_wc1532_usage" "$_wc1532_reason"
+BASH_ENV=/dev/null assert_wc_reason "#1532 heredoc: downstream Bash with a startup file" \
+    "$WC_MAIN" "$_wc1532_env" "python3 - <<'DOC' | bash -c ':'$_wc1532_usage" "$_wc1532_reason"
+assert_wc_reason "#1532 heredoc: earlier command changes the downstream lookup" \
+    "$WC_MAIN" "$_wc1532_env" "export PATH=/opt/example/bin; python3 - <<'DOC' | bash -c ':'$_wc1532_usage" "$_wc1532_reason"
+BASH_ENV=/dev/null _wc1532_destinations "heredoc with a shell startup file" "$WC_MAIN" \
+    $'bash -c \047:\047 <<\047DOC\047\n: > ' $'\nDOC'
+# Fixture functions and PATH changes are input text to the hook.
+for _wc1532_reader in "wc() { command wc -l; }; export -f wc; bash -c 'wc -l'" \
+    "function : { true; }; export -f :; bash -c ':'" \
+    "PATH=/opt/example/bin bash -c 'wc -l'" \
+    $'export PATH=/opt/example/bin\nbash -c \047wc -l\047'; do
+    _wc1532_destinations "heredoc with uncertain command lookup ($_wc1532_reader)" "$WC_MAIN" \
+        "$_wc1532_reader <<'DOC'"$'\n'": > " $'\nDOC'
+done
+# A comparison in the Python source remains read-only with either receiver.
+_wc1532_python=$'if 3 > 0:\n    print("ok")\nDOC'
+for _wc1532_reader in "bash -c ':'" "sh -euo pipefail -c 'wc -l'" "sudo bash ./report.sh" "bash ./report.sh 2> /dev/null"; do
+    assert_wc allow "#1532 heredoc: Python comparison piped to $_wc1532_reader" "$WC_MAIN" "$_wc1532_env" \
+        "python3 - <<'DOC' | $_wc1532_reader"$'\n'"$_wc1532_python"
+done
+_wc1532_mixed="python3 - <<'DOC' | bash -c ':'"$'\n''Path("result.txt").write_text("sample")'$'\nDOC'
+assert_wc deny "#1532 heredoc: structured write above an inert shell" "$WC_MAIN" "$_wc1532_env" "$_wc1532_mixed"
+assert_wc_reason "#1532 heredoc: structured write above an inert shell, reason" "$WC_MAIN" "$_wc1532_env" "$_wc1532_mixed" \
+    "this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write"
+_wc1532_expansion=$'\nlabel = """$(\n  printf ok > ./src/result.txt\n)"""\nDOC'
+PATH="$_wc1532_system_path:$PATH" assert_wc_reason "#1532 heredoc: outer expansion before a verified data consumer" \
+    "$WC_MAIN" "-u BASH_ENV -u ENV $_wc1532_env" "python3 - <<DOC | bash -c ':'$_wc1532_expansion" "$_wc1532_reason"
+PATH="$_wc1532_system_path:$PATH" assert_wc allow "#1532 heredoc: outer expansion inherits the worktree cwd" \
+    "$WC_WT" "-u BASH_ENV -u ENV $_wc1532_env" "python3 - <<DOC | bash -c ':'$_wc1532_expansion"
+PATH="$_wc1532_system_path:$PATH" assert_wc allow "#1532 heredoc: quoted delimiter keeps the same example literal" \
+    "$WC_MAIN" "-u BASH_ENV -u ENV $_wc1532_env" "python3 - <<'DOC' | bash -c ':'$_wc1532_expansion"
+for _wc1532_reader in "bash -s" "bash -c 'cat | sh'" "bash -c 'eval \"\$(cat)\"'" "bash /dev/stdin" \
+    'bash 2> "/tmp/my log"' "xargs -I% sh -c %"; do
+    _wc1532_destinations "heredoc (python3 | $_wc1532_reader)" "$WC_MAIN" \
+        "cat <<'DOC' | python3 | $_wc1532_reader"$'\n'": > " $'\nDOC'
+done
+
+# When the here-document is the program of the structured stage, the shell after
+# it reads what that program prints. A comparison, an arrow or an assignment in
+# the source is then not a write, whatever the shell does with its input.
+for _wc1532_reader in "python3 - <<'DOC' | bash" "python3 <<'DOC' | sh" "python3 - <<DOC | bash" \
+    "timeout 60 python3 -u - a <<'DOC' 2> /dev/null | bash -s" "cat <<'DOC' | python3 | bash" \
+    "sed s/a/b/ <<'DOC' | python3 - | bash" "(cd src && python3 - <<'DOC') | bash" \
+    "python3 - <<'DOC' > /tmp/x.sh; bash /tmp/x.sh"; do
+    assert_wc allow "#1532 heredoc: Python comparison is source ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" \
+        "$_wc1532_reader"$'\n'"$_wc1532_python"
+done
+for _wc1532_body in 'python3|x = 1 >> 2' 'python3|print(x >= 5)' 'python3|if n > cfg.max_size: print(open("/etc/hosts").read())' \
+    'python3|if a > b/c: print("/tmp/x")' 'python3|cp = ConfigParser()' 'python3|cp = open("/etc/hosts").read()' \
+    'perl|print "ok" if 3 > 0;' 'perl|print "ok" if $a > $b;' 'node|if (3 > 0) console.log("ok")' 'ruby|puts "ok" if 3 > 0' \
+    "python3|if './b' > './a': print('true')" "python3|assert name > './a'" "python3|if d['k'][1:] > './a': print('true')" \
+    "python3|if (a + b) > './a': print('true')" "python3|if 'it\\'s' > './a': print('true')" "python3|    path > './a' and" \
+    "python3|if p.name > '$WC_MAIN/src/a': print('true')" "python3|print('./b' > './a')  # don't" "python3|# a > './b'" \
+    "perl|print 'ok' if \$h{k} > './a';" "perl|print 'ok' if \$a > \$b/scale;" "ruby|puts './b' > './a'" \
+    "node|const ok = p > './a' ? 1 : 2;" "node|if ('./b' > './a') console.log('true')" "node|// it's a > './b'"; do
+    assert_wc allow "#1532 heredoc: read-only source piped to bash ($_wc1532_body)" "$WC_MAIN" "$_wc1532_env" \
+        "${_wc1532_body%%|*} - <<'DOC' | bash"$'\n'"${_wc1532_body#*|}"$'\nDOC'
+done
+for _wc1532_body in "allowed = ('./b' > './a')" \
+    $'allowed = (\n    \'./b\'\n    > \'./a\'\n)' \
+    $'allowed = (\n    str(\n        "./b"\n    )\n    > "./a"\n)' \
+    $'allowed = "./b" \\\n    > "./a"' \
+    $'allowed = (\n    \'./b\'  # left operand\n\n    > \'./a\'\n)' \
+    "flags = {'later': './b' > './a',}" \
+    $'flags = {\n    "later": "./b"\n    > "./a",\n}' \
+    "flags = {'./b' > './a',}" \
+    $'flags = {\n    "./b"\n    > "./a",\n}' \
+    $'flags = {\n    """a { brace\nand a # sign"""\n    > "./a",\n}'; do
+    assert_wc allow "#1532 heredoc: comparison inside a continued expression" "$WC_MAIN" "$_wc1532_env" \
+        "python3 - <<'DOC' | bash"$'\n'"$_wc1532_body"$'\nDOC'
+done
+# Python concatenates adjacent string literals before comparing the value.
+for _wc1532_left in "'docs/guide'" "'docs/' 'guide'" $'"docs/"\n    "guide"' \
+    $'\'docs/\'  # directory\n    "guide"' \
+    $'r"docs/"\n    r"guide"'; do
+    assert_wc allow "#1532 heredoc: Python compares the whole string ($_wc1532_left)" \
+        "$WC_MAIN" "$_wc1532_env" "python3 - <<'DOC' | bash"$'\neligible = (\n    '"$_wc1532_left"$'\n    > "./a"\n)\nDOC'
+done
+for _wc1532_prefix in '# A docstring starts with """.' "marker = '\"\"\"'" \
+    "# A docstring starts with '''." "marker = \"'''\"" \
+    $'marker = """real docstring\nwith an escaped \\""" delimiter\nand a closing line"""'; do
+    assert_wc allow "#1532 heredoc: quote characters in inert source ($_wc1532_prefix)" "$WC_MAIN" "$_wc1532_env" \
+        "python3 - <<'DOC' | bash"$'\n'"$_wc1532_prefix"$'\n'"if './b' > './a': pass"$'\nDOC'
+done
+_wc1532_destinations "standalone write after a completed expression" "$WC_MAIN" \
+    $'python3 - <<\'DOC\' | bash\nallowed = (\n    1\n)\n> "' $'"\nDOC'
+_wc1532_destinations "standalone write after a closed dictionary" "$WC_MAIN" \
+    $'python3 - <<\'DOC\' | bash\nflags = {\n    "literal {": 1,  # {\n}\n> "' $'"\nDOC'
+
+# Interpreter options do not change where the program comes from. Each form is
+# paired with the plain one, and an unquoted checkout path still counts in it.
+for _wc1532_form in 'python3|if 3 > 0: print("ok")||-|--|-- -|--check-hash-based-pycs default|-W "ignore: a b" -|-uX utf8 - arg|2> "/tmp/my log" -' \
+    'perl|print "ok" if 3 > 0;||-|--|-I.|-I lib -|-0777|-wl|-d:Trace' \
+    'ruby|puts "ok" if 3 > 0||-|--|-EUTF-8|-E UTF-8 -|-r json|-W:no-deprecated|--enable frozen-string-literal' \
+    'node|if (3 > 0) console.log("ok")||-|--|--use-strict|--max-old-space-size=512|-r ./x.js|--input-type module -|--env-file .env'; do
+    _wc1532_reader="${_wc1532_form%%|*}"
+    _wc1532_form="${_wc1532_form#*|}"
+    _wc1532_body="${_wc1532_form%%|*}"
+    IFS='|' read -r -a _wc1532_options <<< "${_wc1532_form#*|}"
+    for _wc1532_option in "${_wc1532_options[@]}"; do
+        assert_wc allow "#1532 heredoc: comparison under $_wc1532_reader $_wc1532_option" "$WC_MAIN" "$_wc1532_env" \
+            "$_wc1532_reader $_wc1532_option <<'DOC' | bash"$'\n'"$_wc1532_body"$'\nDOC'
+    done
+    _wc1532_destinations "heredoc (program under $_wc1532_reader $_wc1532_option)" "$WC_MAIN" \
+        "$_wc1532_reader $_wc1532_option <<'DOC' | bash"$'\n'"$_wc1532_body"$'\necho x > ' $'\nDOC'
+done
+for _wc1532_reader in "python3 -uc 'pass'" "python3 -W ignore filter.py" "python3 -- filter.py -" 'python3 $ARGS -' \
+    "perl -I lib -ne print" "perl -0777 -pe 1" "ruby -r json filter.rb" "ruby -W0 -ne print" \
+    "node -p 1" "node --eval=1" "node --import tsx filter.ts"; do
+    _wc1532_write="$_wc1532_reader <<'DOC' | bash"$'\n: > src/result.txt\nDOC'
+    assert_wc deny "#1532 heredoc: input of another program ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" "$_wc1532_write"
+    assert_wc_reason "#1532 heredoc: names the write in that input ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" "$_wc1532_write" "$_wc1532_reason"
+done
+# The full shell view stays when the body can reach the shell itself: an
+# earlier shell, a filter that passes its input on, a copy, or a branch.
+for _wc1532_reader in "bash <<'DOC' | python3" "cat <<'DOC' | bash | python3" "perl -pe 's/a/b/' <<'DOC' | bash" \
+    "python3 filter.py <<'DOC' | bash" "python3 -c 'pass' <<'DOC' | bash" "cat <<'DOC' | tee /tmp/x.sh | python3; bash /tmp/x.sh" \
+    "cat <<'DOC' | tee /tmp/x.sh | python3 | bash /tmp/x.sh" "{ false && python3; bash; } <<'DOC'"; do
+    _wc1532_write="$_wc1532_reader"$'\n: > src/result.txt\nDOC'
+    assert_wc deny "#1532 heredoc: relative write reaches the shell ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" "$_wc1532_write"
+    assert_wc_reason "#1532 heredoc: names the relative write ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" "$_wc1532_write" "$_wc1532_reason"
+done
+for _wc1532_body in ': > "' 'echo x | tee "' 'cp /tmp/source "' 'echo x > "' "echo './b' > \"" "echo 'one' 'two' > \"" '{ echo x; } >> "' 'ls -l > "' \
+    $'if p > "./a": print(1)\necho x > "' $'print(\'\'\'\nls > "'; do
+    _wc1532_destinations "heredoc (path-shaped target in source: $_wc1532_body)" "$WC_MAIN" \
+        "cat <<'DOC' | python3 | bash"$'\n'"$_wc1532_body" $'" > log\nDOC'
+done
+_wc1532_destinations "heredoc (live substitution in unquoted source)" "$WC_MAIN" \
+    $'python3 - <<DOC | bash\nx = "$(echo 1 > ' $')"\nDOC'
+for _wc1532_body in 'if 3 > 0: label = "$(date +%F)"' \
+    'if "./b" > "./a": label = "$(date +%F)"' \
+    $'if 3 > 0: label = """$(\n    date +%F\n)"""'; do
+    assert_wc allow "#1532 heredoc: comparison beside a live substitution" "$WC_MAIN" "$_wc1532_env" \
+        "python3 - <<DOC | bash"$'\n'"$_wc1532_body"$'\nDOC'
+done
+_wc1532_destinations "live write beside a read-only comparison" "$WC_MAIN" \
+    $'python3 - <<DOC | bash\nif 3 > 0: label = "$(echo 1 > ' $')"\nDOC'
+for _wc1532_comparison in '3 > 0' '"./b" > "./a"'; do
+    _wc1532_destinations "multiline substitutions beside $_wc1532_comparison" "$WC_MAIN" \
+        $'python3 - <<DOC | bash\n\nif '"$_wc1532_comparison"$': label = """$(date +%F)$(\n    echo 1 > ' $'\n)"""\nDOC'
+done
+# An apostrophe in the body must not hide a write after the here-document.
+for _wc1532_reader in "python3 - <<'DOC' | bash" "python3 filter.py <<'DOC' | bash" "python3 -c 'pass'; bash <<'DOC'"; do
+    _wc1532_destinations "write after a heredoc with an apostrophe ($_wc1532_reader)" "$WC_MAIN" \
+        "$_wc1532_reader"$'\n# don\'t read /etc\nDOC\necho x > '
+done
+
+# Only the receiving pipeline decides how the body is read. A command elsewhere
+# on the line counts when it names a file or variable that pipeline filled.
+for _wc1532_reader in "cat <<'DOC' | wc -l; bash -c ':'" "wc -l <<'DOC' && bash" "bash; cat <<'DOC' | wc -l" \
+    "cat <<'DOC' | { :; wc -l; }; bash" "{ :; wc -l; } <<'DOC'; bash" "{ cat <<'DOC'; bash; } | wc -l" \
+    "cat <<'DOC' | wc -l > /dev/null; bash > /dev/null"; do
+    assert_wc allow "#1532 heredoc: counted text beside a separate shell ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" \
+        "$_wc1532_reader"$'\nexample > report.txt\nDOC'
+done
+for _wc1532_reader in "cat <<'DOC' | wc -l | bash; true" "cat <<'DOC' | { :; bash; }; true" "{ :; bash; } <<'DOC'" \
+    "{ :; cat <<'DOC'; } | bash" "cat > /tmp/x.sh <<'DOC'; bash /tmp/x.sh" "tee /tmp/x.sh <<'DOC' && bash /tmp/x.sh" \
+    "cat > /tmp/x.sh <<'DOC'; bash /tmp/*.sh"; do
+    _wc1532_destinations "heredoc ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_reader"$'\n'": > " $'\nDOC'
+done
+
+# The scan must also complete under each awk in use: gawk 5.2.1 aborted on
+# every heredoc, which denied inert text with an incomplete-scan reason. Read
+# the raw output, where an awk diagnostic cannot pass for an allow.
+for _wc1532_awk in gawk mawk; do
+    _wc1532_bin=$(command -v "$_wc1532_awk") || continue
+    mkdir -p "$WC_BASE/$_wc1532_awk"
+    ln -s "$_wc1532_bin" "$WC_BASE/$_wc1532_awk/awk"
+    _wc1532_log="$WC_BASE/$_wc1532_awk/guard-output"
+    _wc1532_status=0
+    make_input $'cat <<\'DOC\'\nexample > report.txt\nDOC' "$WC_MAIN" |
+        env PATH="$WC_BASE/$_wc1532_awk:$PATH" LOOM_WORKTREE_PATH="$WC_WT" "$GUARD" >"$_wc1532_log" 2>&1 &&
+        [[ ! -s "$_wc1532_log" ]] || _wc1532_status=$?
+    dl_assert "#1532 $_wc1532_awk: inert heredoc exits zero and is silent" "$_wc1532_status" \
+        "Output bytes: $(wc -c < "$_wc1532_log"). $(cat "$_wc1532_log")"
+    _wc1532_status=0
+    _wc1532_out=$(PATH="$WC_BASE/$_wc1532_awk:$PATH" LOOM_WORKTREE_PATH="$WC_WT" \
+        run_guard $'bash <<\'DOC\'\n: > '"$_wc1532_main"$'\nDOC' "$WC_MAIN") &&
+        is_extractor_denial "$_wc1532_out" "$_wc1532_reason" || _wc1532_status=$?
+    dl_assert "#1532 $_wc1532_awk: shell heredoc names the protected destination" \
+        "$_wc1532_status" "$_wc1532_out"
+done
+
+_wc1532_env="-u DEST $_wc1532_env"
+for _wc1532_inner in 'cat > "$DEST/result.txt"' 'cp /tmp/source "$DEST/result.txt"'; do
+    _wc1532_write='echo "$('"$_wc1532_inner"')"'
+    assert_wc deny "#1532 assignment: destination unknown at the write" "$WC_WT" "$_wc1532_env" "$_wc1532_write; DEST=$WC_WT"
+    assert_wc_reason "#1532 assignment: unresolved destination" "$WC_WT" "$_wc1532_env" "$_wc1532_write; DEST=$WC_WT" \
+        "Unresolvable write targets fail closed"
+    assert_wc allow "#1532 assignment: worktree destination set before the write" "$WC_WT" "$_wc1532_env" "DEST=$WC_WT; $_wc1532_write"
+
+    for _wc1532_rhs in 'result=$('"$_wc1532_inner"')' $'result=$(\n  '"$_wc1532_inner"$'\n)'; do
+        assert_wc allow "#1532 assignment: earlier word binds the worktree for $_wc1532_rhs" \
+            "$WC_WT" "$_wc1532_env" "DEST='$WC_WT' $_wc1532_rhs"
+        assert_wc_reason "#1532 assignment: earlier word binds the protected path for $_wc1532_rhs" \
+            "$WC_WT" "$_wc1532_env" "DEST='$WC_MAIN/src' $_wc1532_rhs" "$_wc1532_reason"
+        assert_wc_reason "#1532 assignment: later word cannot bind an earlier substitution" \
+            "$WC_WT" "$_wc1532_env" "$_wc1532_rhs DEST='$WC_WT'" "Unresolvable write targets fail closed"
+    done
+done
+# Include a second substitution marker and a leading separator in the same
+# case so the word positions refer to the original shell text.
+_wc1532_rhs='result=$(cat > "$DEST/result.txt")'
+assert_wc allow "#1532 assignment: multiple RHS substitutions around a binding" \
+    "$WC_WT" "$_wc1532_env" ":; before=\$(printf ready) DEST='$WC_WT' $_wc1532_rhs after=\$(printf done)"
+assert_wc allow "#1532 assignment: input redirection before the assignment words" \
+    "$WC_WT" "$_wc1532_env" "</dev/null DEST='$WC_WT' $_wc1532_rhs"
+_wc1532_write='echo "$(cat > "$DEST/result.txt")"'
+assert_wc allow "#1532 assignment: command arguments expand before a temporary binding" \
+    "$WC_WT" "$_wc1532_env" "DEST='$WC_WT'; DEST='$WC_MAIN/src' $_wc1532_write"
+assert_wc allow "#1532 assignment: declaration operands expand before the builtin runs" \
+    "$WC_WT" "$_wc1532_env" "DEST='$WC_WT'; export DEST='$WC_MAIN/src' $_wc1532_rhs"
+assert_wc allow "#1532 assignment: later reassignment leaves an earlier worktree write allowed" \
+    "$WC_WT" "$_wc1532_env" "DEST=$WC_WT; $_wc1532_write; DEST=$WC_MAIN"
+assert_wc deny "#1532 assignment: earlier protected destination" "$WC_WT" "$_wc1532_env" "DEST=$WC_MAIN/src; $_wc1532_write"
+assert_wc_reason "#1532 assignment: names the earlier protected destination" "$WC_WT" "$_wc1532_env" \
+    "DEST=$WC_MAIN/src; $_wc1532_write" "$_wc1532_reason"
+
+_wc1532_child_suffix='; cat > "$DEST/result.txt")"'
+_wc1532_child_main='echo "$(DEST='"$WC_MAIN/src$_wc1532_child_suffix"
+_wc1532_child_wt='echo "$(DEST='"$WC_WT$_wc1532_child_suffix"
+assert_wc deny "#1532 assignment: child-local protected destination" "$WC_WT" "$_wc1532_env" \
+    "DEST=$WC_WT; $_wc1532_child_main"
+assert_wc_reason "#1532 assignment: conflicting child binding fails closed" "$WC_WT" "$_wc1532_env" \
+    "DEST=$WC_WT; $_wc1532_child_main" "Unresolvable write targets fail closed"
+assert_wc allow "#1532 assignment: child-local worktree destination" "$WC_WT" "$_wc1532_env" \
+    "$_wc1532_child_wt; DEST=$WC_MAIN"
+
 # -- registered (unmanaged) worktrees --
 assert_wc allow "#582 registered: cp into a nested unmanaged worktree allows" "$WC_WT" "" "cp /tmp/a $WC_NEST/src/f"
 assert_wc allow "#582 registered: relative cp from the nested worktree's own cwd allows" "$WC_NEST" "" "cp /tmp/a src/f"
@@ -14929,7 +15233,8 @@ _wtc1023_check "#1224: control: an escaped dollar then a free one opens the span
 
 # Probe the production reader directly. Each line before the last establishes
 # shell context. The last << on the final line is the candidate under test.
-_wtc1023_reader=$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+_wtc1023_reader="$(sed -n "/^_ESCAPE_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')"
 _wtc1023_read() { # description, input, expected delimiter, expected quote flag
     local actual expected="$3|$4" status=0
     actual=$(printf '%s\n' "$2" | awk "$_wtc1023_reader"'
