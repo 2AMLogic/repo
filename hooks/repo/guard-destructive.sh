@@ -6649,6 +6649,28 @@ done
 # retain the remaining input when nested shell syntax makes the boundary
 # uncertain. The scanner runs only when a hash is present.
 # =============================================================================
+# After quotes, escapes and expansions have been consumed, every token of an
+# extended glob (including its closing parenthesis) continues the same word.
+_COMMENT_LEX_AWK='
+    BEGIN {
+        # Reserved words that introduce a command without a control operator.
+        introducer = "if|then|elif|else|while|until|do|!|[{]|time([ \t]+-p([ \t]+--)?)?"
+        name = "[A-Za-z_][A-Za-z_0-9]*"
+        conditional_prefix = "^[ \t]*((" introducer "|function[ \t]+" name "|coproc([ \t]+" name ")?)[ \t]+)*$"
+    }
+    function conditional_position(prefix) {
+        gsub(/\\\n/, "", prefix)
+        return prefix ~ conditional_prefix
+    }
+    function extglob_token(two, in_glob) {
+        if (two ~ /^[?*+@!]\($/) return two
+        return in_glob ? substr(two, 1, 1) : ""
+    }
+    function extglob_depth_change(token) {
+        return (token ~ /\($/) - (token == ")")
+    }
+'
+
 strip_shell_comments() {
     # Shell delimiters are ASCII. Use the C locale so macOS awk can compare
     # individual UTF-8 bytes and copy them through unchanged.
@@ -6667,7 +6689,7 @@ strip_shell_comments() {
     # Bash releases differ on a trailing \c, \c? and how many backslashes
     # \c\\ consumes. Take these fixed samples from the shell running the hook.
     printf '%s\n' "$1" | LC_ALL=C ANSI_CONTROL_END=$'\c' ANSI_CONTROL_SLASH=$'\c\\' \
-        awk -v message_locale="$message_locale" -v unicode_mode="$unicode_mode" -v control_question=$'\c?' '
+        awk -v message_locale="$message_locale" -v unicode_mode="$unicode_mode" -v control_question=$'\c?' "$_COMMENT_LEX_AWK"'
         function scan_arithmetic(s, pos,    end_i) {
             end_i = scan_balanced(s, pos, "(", 1)
             if (!end_i) return 0
@@ -7044,10 +7066,6 @@ strip_shell_comments() {
             }
             return pos
         }
-        function conditional_position(prefix) {
-            gsub(/\\\n/, "", prefix)
-            return prefix ~ conditional_prefix
-        }
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END {
             sq = sprintf("%c", 39)
@@ -7060,10 +7078,6 @@ strip_shell_comments() {
             ansi_control["r"] = "\r"
             ansi_control["t"] = "\t"
             ansi_control["v"] = sprintf("%c", 11)
-            # Reserved words that introduce a command without a control operator.
-            introducer = "if|then|elif|else|while|until|do|!|[{]|time([ \t]+-p([ \t]+--)?)?"
-            name = "[A-Za-z_][A-Za-z_0-9]*"
-            conditional_prefix = "^[ \t]*((" introducer "|function[ \t]+" name "|coproc([ \t]+" name ")?)[ \t]+)*$"
             command_start = unresolved_start = 1
             n = length(buf)
             quote = ""
@@ -7171,17 +7185,11 @@ strip_shell_comments() {
                     boundary = 0
                     continue
                 }
-                if (two ~ /^[?*+@!]\($/) {
-                    glob_depth++
-                    out = out two
-                    i++
-                    boundary = 0
-                    continue
-                }
-                if (glob_depth) {
-                    if (c == "(") glob_depth++
-                    if (c == ")") glob_depth--
-                    out = out c
+                glob_token = extglob_token(two, glob_depth)
+                if (glob_token != "") {
+                    glob_depth += extglob_depth_change(glob_token)
+                    out = out glob_token
+                    i += length(glob_token) - 1
                     boundary = 0
                     continue
                 }
@@ -10097,7 +10105,7 @@ cmd_has_unproven_cwd_change() {
     END {
         HSEP = sprintf("%c", 30)
         bad = scan_segments(mask_ws(qsplit(buf)))
-        nh = split(subst_heads(buf, HSEP), heads, HSEP)
+        nh = split(subst_heads(buf, HSEP), heads, /\036/)
         for (h = 2; h <= nh && !bad; h++) bad = scan_segments(mask_ws(heads[h]))
         print (bad ? "FOUND" : "NONE")
     }') || verdict="FOUND"
@@ -10933,7 +10941,7 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
+function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, kind) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -10942,57 +10950,28 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
         seg = segs[i]
         sub(/^[ \t]+/, "", seg)
         m = split(seg, toks, /[ \t]+/)
-        if (m == 0) continue
-        j = 1
-        # (1) Strip a BARE `VAR=value` assignment prefix. This is ordinary
-        # shell with no `env` in front (`LC_ALL=C bash <<EOF`) and is the
-        # most common prefix in practice; before #5226 it fell straight
-        # through, because assignments were only skipped AFTER an
-        # env/command/exec/builtin token had already been seen.
-        while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
-        # (2) Strip leading wrapper commands that do not change what runs,
-        # each followed by its own -flags, `VAR=value` assignments and
-        # numeric/duration operands (`timeout 60`, `timeout 1.5h`,
-        # `nice -n 10`, `ionice -c 2`), then re-check for another wrapper.
-        # The wrapper word goes through _interp_basename() too, so
-        # `/usr/bin/sudo` and `\sudo` strip exactly like a bare `sudo`.
-        while (j <= m) {
-            base = _interp_basename(toks[j])
-            if (base ~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/) {
-                j++
-                while (j <= m && (toks[j] ~ /^-/ || toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || toks[j] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/)) j++
-                continue
-            }
-            break
-        }
-        if (j > m) continue
-        base = _interp_basename(toks[j])
-        # SHELL-family interpreters treat a heredoc body as genuine SHELL
-        # syntax -- `>`/`>>`/tee/sed/cp/mv inside it really are the write
-        # idioms extract_write_targets() looks for -- so this kind keeps the
-        # body scanned exactly as before (the original #5351 behavior, no
-        # change here).
-        if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/)
-            return "shell"
-        # STRUCTURED (non-shell) interpreters -- python/perl/ruby/node -- hand
-        # the body to a language with its OWN grammar, in which a bare `>` is
-        # routinely a comparison/generic operator, not a redirection (#331:
-        # `while depth > 0 and i < len(src):` inside a Python heredoc was
-        # misread by the extract_write_targets() shell-syntax `>` scan as a
-        # redirect to a file literally named "0"). mask_heredoc_bodies_selective()
-        # below applies a dedicated write-marker scan for this kind instead of
-        # handing the raw body to the shell-syntax scanner.
-        if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/)
-            return "structured"
-        # (3) Fail CLOSED on a command word that resolves to no name at all --
-        # a variable / command substitution, or an empty word. See the
-        # FAIL-CLOSED TAIL note above: resolvable-but-unknown command words
-        # (`cat`, `tee`, a repo script) keep masking, per #5181. Treated the
-        # same as "shell" (body stays fully visible, unmasked) since this
-        # guard cannot prove what the resolved interpreter actually is.
-        if (base == "" || base ~ /[$`]/)
-            return "unresolvable"
+        kind = interpreter_command_kind(toks, m)
+        if (kind != "") return kind
     }
+    return ""
+}
+function interpreter_command_kind(toks, m,   j, base) {
+    # Skip assignment prefixes and leading launchers with their options and
+    # numeric or duration operands (for example, `timeout 60 bash`).
+    j = 1
+    while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
+    while (j <= m) {
+        base = _interp_basename(toks[j])
+        if (base !~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/) break
+        j++
+        while (j <= m && (toks[j] ~ /^-/ || toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || toks[j] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/)) j++
+    }
+    if (j > m) return ""
+    base = _interp_basename(toks[j])
+    if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/) return "shell"
+    # Structured interpreters get their own write-marker scan (#331).
+    if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/) return "structured"
+    if (base == "" || base ~ /[$`]/) return "unresolvable"
     return ""
 }
 # Boolean wrapper over interpreter_opener_kind() -- kept so any FUTURE caller
@@ -11741,18 +11720,22 @@ function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
 
 # Keep raw words ("w") and command separators ("s") distinct. Argument
 # consumers can also request redirection operators ("r") to skip their operands.
+# op_end records the final byte of each operator. The heredoc classifier
+# requests grouped_words to keep ANSI-C quotes and extended globs together.
 # The index scanner groups case terminators. The GitHub body parser reads their individual tokens.
 _SHELL_LEX_AWK='
-function shell_lex(s, tok, typ, redirections, start, case_terminators, sep_end,   n, i, c, cur, q, cnt, op, C) {
+function shell_lex(s, tok, typ, redirections, start, case_terminators, op_end, grouped_words,
+                   n, i, c, cur, q, cnt, op, C, glob) {
     n = split(s, C, ""); i = 1; cur = ""; q = ""; cnt = start + 0
     while (i <= n) {
         c = C[i]
         if (q != "") {
             cur = cur c
-            if (q == DQ && c == "\\") { i++; if (i <= n) cur = cur C[i]; i++; continue }
-            if (c == q) q = ""
+            if ((q == DQ || q == "A") && c == "\\") { i++; if (i <= n) cur = cur C[i]; i++; continue }
+            if (c == (q == "A" ? SQ : q)) q = ""
             i++; continue
         }
+        if (grouped_words && c == "$" && C[i+1] == SQ) { q = "A"; cur = cur c SQ; i += 2; continue }
         if (c == SQ || c == DQ) { q = c; cur = cur c; i++; continue }
         if (c == "\\") {
             # Backslash-newline is a LINE CONTINUATION: both bytes vanish and
@@ -11761,6 +11744,14 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators, sep_end, 
             if (C[i+1] == "\n") { i += 2; continue }
             cur = cur c; i++; if (i <= n) { cur = cur C[i]; i++ }
             continue
+        }
+        if (grouped_words && c ~ /^[?*+@!]$/ && C[i+1] == "(") {
+            glob++; cur = cur c "("; i += 2; continue
+        }
+        if (glob) {
+            if (c == "(") glob++
+            else if (c == ")") glob--
+            cur = cur c; i++; continue
         }
         if (c == " " || c == "\t") {
             if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
@@ -11776,6 +11767,7 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators, sep_end, 
             tok[++cnt] = substr(op, 1, RLENGTH)
             typ[cnt] = "r"
             i += RLENGTH
+            op_end[cnt] = i - 1
             continue
         }
         if (c == "\n" || c == ";" || c == "&" || c == "|" || c == "(" || c == ")") {
@@ -11788,7 +11780,7 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators, sep_end, 
             }
             else { tok[cnt] = c; i++ }
             typ[cnt] = "s"
-            sep_end[cnt] = i - 1
+            op_end[cnt] = i - 1
             continue
         }
         cur = cur c; i++
@@ -12746,6 +12738,105 @@ write_target_scan_failure_detail() {
     esac
 }
 
+# drop_shell_comments(cmd) -- cmd with the text of every `#` comment removed,
+# including comments inside `$( … )`, backticks and heredoc bodies (#1297).
+# strip_shell_comments() keeps those, and the quote trackers of the write scan
+# read a quote in one (`# it's`) as an opener that masks the lines below it.
+# The result only ever feeds an ADDITIONAL write scan, so a `#` misread here
+# cannot remove a target the scan of the unchanged text finds.
+drop_shell_comments() {
+    printf '%s\n' "$1" | LC_ALL=C awk "$_COMMENT_LEX_AWK"'
+        { buf = buf $0 "\n" }
+        END {
+            sq = sprintf("%c", 39); bt = sprintf("%c", 96)
+            n = split(buf, C, "")
+            ws = command_start = 1
+            for (i = 1; i < n; i++) {
+                c = C[i]; e = C[i + 1]; f = F[d]   # f: the open context
+                if (hd && (i == 1 || C[i - 1] == "\n")) {   # delimiter line?
+                    line = ""
+                    for (j = i; j < n && C[j] != "\n"; j++) line = line C[j]
+                    bare = line
+                    sub(/^\t+/, "", bare)
+                    if (bare == W[hh]) {
+                        d = base; printf "%s\n", line; i = j; ws = 1; command_start = i + 1
+                        if (++hh > hn) hd = hn = 0
+                        continue
+                    }
+                }
+                if (f == sq || f == "A") {          # single and ANSI-C quotes
+                    if (f == "A" && c == "\\") { printf "%s%s", c, e; i++; continue }
+                    if (c == sq) d--
+                    printf "%s", c
+                    continue
+                }
+                if (c == "\\") { printf "%s%s", c, e; i++; ws = 0; continue }
+                if (c == "$" && e == "(") {
+                    F[++d] = "$("
+                    printf "$("; i++; ws = 1; command_start = i + 1
+                    if (C[i + 1] == "(") { F[++d] = "a"; printf "("; i++ }
+                    continue
+                }
+                if (c == "$" && (e == "{" || e == "$" || (e == sq && f != "\""))) {
+                    if (e == "{") F[++d] = "{"
+                    if (e == sq) F[++d] = "A"
+                    printf "%s%s", c, e; i++; ws = 0
+                    continue
+                }
+                if (c == bt) {
+                    if (f == bt) { d--; ws = 0 } else { F[++d] = bt; ws = 1; command_start = i + 1 }
+                    printf "%s", c
+                    continue
+                }
+                if (c == "\"") {
+                    if (f == "\"") d--; else F[++d] = c
+                    printf "%s", c; ws = 0
+                    continue
+                }
+                if (f == "\"") { printf "%s", c; continue }
+                if (c == sq) { F[++d] = c; printf "%s", c; ws = 0; continue }
+                if (f == "{") { if (c == "}") d--; printf "%s", c; ws = 0; continue }
+                # At command position !(...) can be a negated subshell when
+                # extglob is off. Keep scanning its shell comments in this view.
+                negation = (command_start && c == "!" && e == "(" && f != "glob" &&
+                            conditional_position(substr(buf, command_start, i - command_start)))
+                if (!negation && f != "a" && (token = extglob_token(c e, f == "glob")) != "") {
+                    delta = extglob_depth_change(token)
+                    if (delta > 0) F[d + 1] = "glob"
+                    d += delta
+                    printf "%s", token
+                    i += length(token) - 1
+                    ws = command_start = 0
+                    continue
+                }
+                # The final ) of either expansion continues the enclosing word.
+                # A subshell or arithmetic command closes at a word boundary.
+                if (c == ")" && f == "$(") { d--; printf "%s", c; ws = 0; continue }
+                if (c == "(") F[++d] = (f == "a" || e == "(") ? "a" : "("
+                else if (c == ")" && (f == "(" || f == "a")) d--
+                if (f != "a") {
+                    if (c == "#" && ws) {       # a comment: drop it
+                        while (i + 1 < n && C[i + 1] != "\n" && !(f == bt && C[i + 1] == bt)) i++
+                        continue
+                    }
+                    if (c == "<" && e == "<" && C[i + 2] != "<" && C[i - 1] != "<") {
+                        j = i + 2
+                        if (C[j] == "-") j++
+                        while (C[j] == " " || C[j] == "\t") j++
+                        w = ""
+                        for (; j < n && C[j] !~ /^[ \t\n;&|<>()]$/; j++)
+                            if (C[j] != sq && C[j] != "\"" && C[j] != "\\") w = w C[j]
+                        if (w != "") W[++hn] = w
+                    }
+                    if (c == "\n" && hn && !hd) { hd = 1; hh = 1; base = d; F[++d] = "(" }
+                }
+                printf "%s", c
+                if (c ~ /[;&|()\n]/) command_start = i + 1
+                ws = (c ~ /^[ \t\n;&|()<>]$/)
+            }
+        }'
+}
+
 extract_write_targets() {
     # Reuses THIS file's own _ESCAPE_AWK/_QSPLIT_AWK (defined above, shared
     # with parse_force_ops()/extract_rm_targets()/command_has_shell_segment()
@@ -12758,6 +12849,15 @@ extract_write_targets() {
     local write_scan="$1" write_awk
     if [[ "$write_scan" == *"<<"* ]]; then
         apply_scan_mask write_scan mask_scan_heredocs "$COMMAND" write
+    fi
+    # `drop-comments` (#1297): scan the comment-free copy, or emit nothing when
+    # there is no comment to drop.
+    if [[ "${4:-}" == "drop-comments" ]]; then
+        [[ "$write_scan" == *"#"* ]] || return 0
+        local plain
+        plain=$(drop_shell_comments "$write_scan") || return 1
+        [[ "$plain" != "$write_scan" ]] || return 0
+        write_scan="$plain"
     fi
     # rejoin_redir_amp() -- repo#1241. qsplit() cuts the command at EVERY
     # unquoted `&`, including the one inside a redirection (`>&word`, `<&fd`,
@@ -12785,7 +12885,7 @@ extract_write_targets() {
     # A NEWLINE INSIDE A WORD (#1209). qsplit() preserves raw newlines.
     # Splitting on every one separates the operands of a single command.
     #
-    # nlmask() below walks the segmented stream once and rewrites three kinds
+    # nlmask() below walks the segmented stream once and rewrites these kinds
     # of raw newline before any view is split:
     #   - inside `'…'`, `"…"` or `$'…'`, outside any `$( … )`: SYN. The word
     #     stays one token; bash reads the newline as part of it.
@@ -12793,21 +12893,37 @@ extract_write_targets() {
     #     together. Only the shell knows which value it will expand and how
     #     many fields that value will yield. A following literal operand still
     #     has its own token.
+    #   - inside a CLOSED `$( … )` or backtick substitution, where the
+    #     substitution is part of a word of the command that holds it: SYN,
+    #     judged by the rules of the inner shell (#1297). A command boundary
+    #     of the inner shell no longer cuts the outer command, so the operand
+    #     after the word reaches the scan. The inner commands themselves are
+    #     judged through the copies subst_heads() and subst_inner() append,
+    #     each read from an unquoted start.
+    #   - in the body of a heredoc that a shell reads (`bash <<'EOF'`,
+    #     #1297): the same rules again, from an unquoted start of its own,
+    #     up to the delimiter line.
     #   - everywhere else, and always when a separator (ENQ) follows: left
     #     alone, so a raw newline outside a word still ends the segment.
     #
-    # WHAT IS DELIBERATELY NOT MERGED. A newline inside `$( … )` or backticks
-    # is a command boundary of the INNER shell: it stays a boundary of this
-    # stream exactly as before (the first command of the substitution is judged
-    # through subst_heads(), each head newline-marked on its own, from an
-    # unquoted start). So is every newline of a heredoc BODY: after a
-    # `<<DELIM` opener (outside quotes; `<<<` is a here-string) the lines up
-    # to the delimiter line are copied unread, with the quote state frozen.
-    # A quote in body text (a live line of an unquoted heredoc, a script fed
-    # to bash) is then never mistaken for one bash opens, which would have
-    # joined later real commands onto the line before them. A delimiter this
-    # walk cannot read whole never matches, so the rest of the buffer simply
-    # keeps its line breaks.
+    # WHAT STAYS A BOUNDARY. The lines of every other heredoc BODY: after a
+    # `<<DELIM` opener (outside quotes; `<<<` is a here-string) they are
+    # copied unread, with the quote state frozen. The masker decides which
+    # body to leave visible. The newline walk reads a visible body as shell
+    # when its receiving command or a downstream pipeline stage is a shell
+    # or has an unresolved command word. A quote on a live line of an unquoted
+    # data heredoc or in a Python script is never mistaken for one bash opens,
+    # which would have joined later real commands onto the line before them.
+    # A script still open at its delimiter line is put back as it was.
+    # Inside a substitution the lines of a heredoc stay apart, even for a
+    # shell (only a word of the body that runs over several lines is
+    # joined), and so does the end of a comment, so the closing `)"` of
+    # `--body "$(cat <<'EOF' … EOF` + newline + `)"` is still a line of its
+    # own (#1097 keeps its verdict). A delimiter this walk cannot read whole
+    # never matches, so the rest of the buffer simply keeps its line breaks.
+    # A substitution that is still open where this walk expects its close (a
+    # quote or a heredoc inside it that subst_depth() does not know) is put
+    # back whole, and so is every later line of an UNCLOSED `$( `.
     # Comments get the same care: an unquoted `#` at a word start runs to the
     # end of its line and its quotes are text, so
     # `cp s /main/e.sh   # it's fine` keeps its line break.
@@ -12869,7 +12985,8 @@ extract_write_targets() {
     # variable holds `<main-checkout>/evil.sh` still DENIES (with the ordinary
     # `worktree-write-confinement` tag). This can only ever make an
     # unresolvable target resolvable -- it never relaxes a containment test.
-    write_awk="$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK$_MASKGT_AWK$_MASKLT_AWK$_MASKWS_AWK$_SHELL_LEX_AWK"'
+    # The newline walk shares the heredoc masker command-word classifier.
+    write_awk="$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK$_MASKGT_AWK$_MASKLT_AWK$_MASKWS_AWK$_SHELL_LEX_AWK$_MASKHEREDOC_AWK"'
     function rejoin_redir_amp(s, views, prefix_segments,
                              sq, mk, nl, head, rest, p, n, last, k, c, w, chunk, segment) {
         sq = sprintf("%c", 39)
@@ -13929,77 +14046,154 @@ extract_write_targets() {
         }
         return out
     }
-    # nlmask(s, prefix_segments) -- #1209; rules above this awk call.
-    # Count the removed line breaks inside the original IFS-preserving
-    # prefix so later calls cannot inherit a proof that ended before them.
-    # q: open quote (A = ANSI-C); br: open braced expansions; d: subst_depth().
-    function nlmask(s, prefix_segments,   C, o, n, i, c, e, p, d, x, q, br, start, multi, boundary, ws, by, hn, hd, ht, t, k, j, u, w, SQ, DQ, NL, ENQ, line) {
+    # nlmask(s, prefix_segments) -- #1209, #1297; rules above this awk call.
+    # nlrange() walks the mutable byte array NLC, with the original bytes NLO
+    # and substitution depths NLD available by index. Keep these arrays
+    # across recursive calls: substr on the whole buffer per byte is quadratic
+    # on One True Awk.
+    function nlmask(s, prefix_segments,   o, n, i, line) {
         NL_PREFIX_SEGMENTS = prefix_segments
         if (index(s, "\n") == 0) return s
-        SQ = sprintf("%c", 39); DQ = sprintf("%c", 34); NL = sprintf("%c", 22)
-        ENQ = sprintf("%c", 5)
-        n = split(s, C, ""); subst_depth(s, d, x)
-        i = 1; p = ""; q = ""; br = 0; ws = 1; by = 0; hn = 0
-        while (i <= n) {
-            if (by) {        # heredoc body line: data, and the state stays frozen
-                k = index(substr(s, i), "\n"); if (k == 0) k = n - i + 2
-                w = substr(s, i, k - 1)
-                if (ht[1]) sub(/^\t+/, "", w)
-                if (w == hd[1]) {
-                    hn--; for (j = 1; j <= hn; j++) { hd[j] = hd[j + 1]; ht[j] = ht[j + 1] }
-                    if (!hn) by = 0
+        NLN = length(s)
+        NLSQ = sprintf("%c", 39); NLDQ = sprintf("%c", 34); NLSYN = sprintf("%c", 22)
+        NLENQ = sprintf("%c", 5); NLBT = sprintf("%c", 96)
+        n = split(s, NLC, ""); subst_depth(s, NLD, NLX, NLO)
+        nlrange(1, n + 1, 0, 0)
+        # Count the removed line breaks inside the original IFS-preserving
+        # prefix so later calls cannot inherit a proof that ended before them.
+        line = 0
+        for (i = 1; i <= n && line < prefix_segments; i++) {
+            if (NLO[i] != "\n") continue
+            line++
+            if (NLC[i] != "\n") NL_PREFIX_SEGMENTS--
+        }
+        o = ""
+        for (i = 1; i <= n; i++) o = o NLC[i]
+        return o
+    }
+    # Same escape parity as bs_escaped(), using the original bytes even when
+    # the walk has removed a backslash-newline or marked whitespace in NLC.
+    function nl_escaped(i,   p, bs) {
+        for (p = i - 1; p >= 1 && NLO[p] == "\\"; p--) bs++
+        return bs % 2
+    }
+    # nlrange(lo, hi, mode, base) -- mark each newline in NLC[lo..hi-1] as the
+    # shell reading those bytes separates its commands, from an unquoted
+    # start. base is the substitution depth of the lines that shell reads itself.
+    #   mode 0: the command line of the outer shell.
+    #   mode 1: the body of a CLOSED `$( … )` or backtick substitution. A
+    #           command boundary of the inner shell is still inside the word
+    #           that holds the substitution, so it becomes SYN -- except the
+    #           lines of a heredoc body and the end of a comment, which stay
+    #           boundaries.
+    #   mode 2: the body of a heredoc that an interpreter reads as shell. It
+    #           ends at the delimiter line whatever the state is there.
+    # Returns 1 when the state of the shell reading the range is closed again
+    # at hi; 0 asks for the range to be put back as it was.
+    function nlrange(lo, hi, mode, base,   i, c, e, q, br, start, multi, boundary, ws, by, hn, cm,
+                     k, j, u, w, t, end, cl, b, m, SQ, DQ, NL, ENQ, BT, hd, ht, hs) {
+        SQ = NLSQ; DQ = NLDQ; NL = NLSYN; ENQ = NLENQ; BT = NLBT
+        i = lo; q = ""; br = 0; ws = 1; by = 0; hn = 0; cm = 0
+        while (i < hi) {
+            if (by) {        # heredoc body: data, and the state stays frozen
+                t = 0
+                for (u = i; u < hi; u = j + 1) {
+                    w = ""
+                    for (j = u; j <= NLN && NLO[j] != "\n"; j++)
+                        if (j < hi) w = w NLO[j]
+                    # A line whose newline lies beyond this range is incomplete.
+                    if (j <= NLN && j >= hi) w = ""
+                    if (ht[1]) sub(/^\t+/, "", w)
+                    if (w == hd[1]) { t = u; end = (j <= NLN ? j + 1 : hi); break }
                 }
-                if (i + k - 1 <= n) line++
-                i += k
+                # A script still open at its delimiter line is put back as it
+                # was: a quote left open there would run past the delimiter in
+                # the views built on this stream.
+                if (hs[1] && !nlrange(i, t ? t : hi, 2, base))
+                    for (j = i; j < (t ? t : hi); j++) NLC[j] = NLO[j]
+                if (!t) { i = hi; break }
+                hn--; for (j = 1; j <= hn; j++) { hd[j] = hd[j + 1]; ht[j] = ht[j + 1]; hs[j] = hs[j + 1] }
+                if (!hn) by = 0
+                i = end
                 continue
             }
-            c = C[i]; e = C[i + 1]
+            c = NLC[i]; e = NLC[i + 1]
             if (c == "\n") {        # a separator newline (ENQ follows) is a boundary
-                if (e != ENQ) {
+                # In a heredoc body read as shell, the last line break precedes
+                # the delimiter line, which belongs to the shell that reads it.
+                if (e != ENQ && !(mode == 2 && i == hi - 1)) {
                     if (q == SQ || q == "A") c = NL
-                    else if (d[i] == 0) {
+                    else if (NLD[i] == base) {
                         if (q == DQ) c = NL
                         else if (br > 0) c = BRNL
-                        else if (hn > 0) by = 1
+                        else if (hn > 0) {
+                            # The whole opener line is now available, including
+                            # any quoted newlines or separators after a delimiter.
+                            for (j = 1; j <= hn; j++)
+                                hs[j] = hs[j] && nlshellfed(hs[j], lo, i, base)
+                            by = 1
+                        }
+                        else if (mode == 1 && !cm) c = NL
                     }
                 }
                 if (br) {
                     if (c == "\n") boundary = 1
                     else multi = 1
                 }
-                # Only a real line break starts a word; a marked one is word data.
-                line++
-                if (c != "\n" && line <= prefix_segments) NL_PREFIX_SEGMENTS--
-                C[i++] = c; p = c; ws = (c == "\n")
+                # An unquoted command boundary starts a word in the inner shell
+                # even when it is marked as word data for the outer shell.
+                ws = (c == "\n" || (c == NL && q == ""))
+                cm = 0
+                NLC[i++] = c
                 continue
             }
             if (c == ENQ) {         # ENQ H: a command from inside a substitution
                 if (e == "H") { q = ""; br = 0; hn = 0 }
-                i += 2; p = e; ws = 1
+                i += 2; ws = 1
                 continue
             }
-            if (q != "" && !(q == DQ && d[i] > 0)) {        # inside a quoted word
+            if (q != "" && !(q == DQ && NLD[i] > base)) {        # inside a quoted word
                 if (c == "\\" && e == "\n" && q == DQ) {        # a line continuation: gone
-                    if (++line <= prefix_segments) NL_PREFIX_SEGMENTS--
-                    C[i] = ""; C[i + 1] = ""; i += 2; p = "\\"
+                    NLC[i] = ""; NLC[i + 1] = ""; i += 2
                     continue
                 }
-                if (c == "\\" && e != "" && e != "\n" && q != SQ) { i += 2; p = "\\"; continue }
+                if (c == "\\" && e != "" && e != "\n" && q != SQ) { i += 2; continue }
                 if (q == "A" ? c == SQ : c == q) q = ""
-                i++; p = c
+                i++
                 continue
             }
-            if (d[i] > 0) { i++; p = c; ws = 0; continue }
-            if (c == "\\" && e != "" && e != "\n") { i += 2; p = "\\"; ws = 0; continue }
-            if (c == SQ || c == DQ) { q = c; i++; p = c; ws = 0; continue }
+            # `$( ` or a backtick opens a command substitution the shell
+            # reading this range expands. Single quotes and ANSI-C quoting,
+            # where bash expands nothing, were consumed by the branch above.
+            if (((c == "$" && e == "(" && NLD[i] == base + 1 && NLD[i + 1] == base + 1) ||
+                 (c == BT && NLD[i] > base && NLD[i] > (i > 1 ? NLD[i - 1] : 0))) && !nl_escaped(i)) {
+                u = (c == "$") ? 2 : 1
+                cl = 0
+                for (j = i + u; j < hi; j++) if (NLD[j] <= base) { cl = j; break }
+                if (!cl) { i += u; ws = 0; continue }        # unclosed: every later line is judged on its own
+                if (!nlrange(i + u, cl, 1, base + 1))
+                    for (j = i + u; j < cl; j++) NLC[j] = NLO[j]
+                if (br) {        # a braced word around it is still one word
+                    b = 0; m = 0
+                    for (j = i + u; j < cl; j++)
+                        if (NLO[j] == "\n") { if (NLC[j] == "\n") b = 1; else m = 1 }
+                    if (b) boundary = 1
+                    else if (m) multi = 1
+                }
+                i = cl + 1; ws = 0
+                continue
+            }
+            if (NLD[i] > base) { i++; ws = 0; continue }
+            if (c == "\\" && e != "" && e != "\n") { i += 2; ws = 0; continue }
+            if (c == SQ || c == DQ) { q = c; i++; ws = 0; continue }
             # `$$` is the process ID: it consumes both dollars, so a following
             # quote or brace is not an opener of its own.
-            if (c == "$" && e == "$" && !bs_escaped(s, i)) { i += 2; p = "x"; ws = 0; continue }
+            if (c == "$" && e == "$" && !nl_escaped(i)) { i += 2; ws = 0; continue }
             # A free dollar opens ANSI-C quoting or a braced expansion.
-            if (c == "$" && (e == SQ || e == "{") && !bs_escaped(s, i)) {
+            if (c == "$" && (e == SQ || e == "{") && !nl_escaped(i)) {
                 if (e == SQ) q = "A"
                 else if (++br == 1) { start = i; multi = 0; boundary = 0 }
-                i += 2; p = e; ws = 0
+                i += 2; ws = 0
                 continue
             }
             if (c == "}" && br > 0) {
@@ -14007,51 +14201,113 @@ extract_write_targets() {
                 # Leave independently segmented inner commands readable.
                 if (--br == 0 && multi && !boundary) {
                     for (j = start; j < i; j++) {
-                        if (C[j] == " ") C[j] = sprintf("%c", 2)
-                        else if (C[j] == "\t") C[j] = sprintf("%c", 3)
+                        if (NLC[j] == " ") NLC[j] = sprintf("%c", 2)
+                        else if (NLC[j] == "\t") NLC[j] = sprintf("%c", 3)
                     }
                 }
-                i++; p = c; ws = 0
+                i++; ws = 0
                 continue
             }
             if (c == "#" && ws && !br) {        # a comment: its quotes are text
-                k = index(substr(s, i), "\n")
-                if (k == 0) break
-                i += k - 1
+                cm = 1
+                while (i <= NLN && NLO[i] != "\n") i++
                 continue
             }
             # `<<WORD`: the body follows the next real line break. A word this
             # walk cannot read whole never matches: the rest stays as it was.
-            if (c == "<" && e == "<" && C[i + 2] != "<" && C[i - 1] != "<" && !br) {
+            if (c == "<" && e == "<" && NLC[i + 2] != "<" && NLC[i - 1] != "<" && !br) {
                 j = i + 2; w = ""; t = 0
-                if (C[j] == "-") { t = 1; j++ }
-                while (C[j] == " " || C[j] == "\t") j++
+                if (NLC[j] == "-") { t = 1; j++ }
+                while (NLC[j] == " " || NLC[j] == "\t") j++
                 k = j
-                while (C[j] ~ /^[^ \t\n;&|<>()]$/) {
-                    if (C[j] == "\\" && C[j + 1] != "" && C[j + 1] != "\n") { w = w C[j + 1]; j += 2; continue }
-                    if (C[j] == SQ || C[j] == DQ) {
-                        for (u = j + 1; C[u] != C[j] && C[u] != "\n" && C[u] != ""; u++) {
-                            if (C[j] == DQ && C[u] == "\\" && (C[u + 1] ~ /^[$`\\]$/ || C[u + 1] == DQ)) u++
-                            w = w C[u]
+                while (NLC[j] ~ /^[^ \t\n;&|<>()]$/) {
+                    if (NLC[j] == "\\" && NLC[j + 1] != "" && NLC[j + 1] != "\n") { w = w NLC[j + 1]; j += 2; continue }
+                    if (NLC[j] == SQ || NLC[j] == DQ) {
+                        for (u = j + 1; NLC[u] != NLC[j] && NLC[u] != "\n" && NLC[u] != ""; u++) {
+                            if (NLC[j] == DQ && NLC[u] == "\\" && (NLC[u + 1] ~ /^[$`\\]$/ || NLC[u + 1] == DQ)) u++
+                            w = w NLC[u]
                         }
-                        if (C[u] == C[j]) { j = u + 1; continue }
+                        if (NLC[u] == NLC[j]) { j = u + 1; continue }
                         j = u; w = ENQ ENQ; break
                     }
-                    e = C[j + 1]
-                    if (C[j] == "`" || (C[j] == "$" && (e == SQ || e == DQ || e == "(" || e == "{" || e == "["))) {
+                    e = NLC[j + 1]
+                    if (NLC[j] == "`" || (NLC[j] == "$" && (e == SQ || e == DQ || e == "(" || e == "{" || e == "["))) {
                         w = ENQ ENQ; break
                     }
-                    w = w C[j++]
+                    w = w NLC[j++]
                 }
                 hn++; hd[hn] = (j == k ? ENQ ENQ : w); ht[hn] = t
-                i = j; p = "x"; ws = 0
+                # Keep the opener offset until the end of its logical line.
+                hs[hn] = (hd[hn] != ENQ ENQ ? i : 0)
+                i = j; ws = 0
                 continue
             }
             ws = (c == " " || c == "\t" || c ~ /^[;&|()<>]$/)
-            i++; p = c
+            i++
         }
-        for (i = 1; i <= n; i++) o = o C[i]
-        return o
+        return (q == "" && br == 0 && hn == 0 && !by && !cm)
+    }
+    # Recover the logical opener line, preserving the distinction between a
+    # pipe, a redirection, and a separator between independent commands.
+    function nlshellfed(p, lo, hi, base,   ls, j, k, line, opener) {
+        for (ls = p; ls > lo; ls--) {
+            if (NLC[ls - 1] == "\n" && NLC[ls] != NLENQ && NLD[ls - 1] <= base) break
+        }
+        line = ""
+        for (j = ls; j < hi; j++) {
+            if (j == p) opener = length(line) + 1
+            # Operators inside a nested substitution cannot connect stages
+            # here. Keep a dollar so a computed command word stays unresolved.
+            if (NLD[j] > base) {
+                line = line "$"
+                while (j + 1 < hi && NLD[j + 1] > base) j++
+                if (j + 1 < hi && (NLC[j + 1] == ")" || NLC[j + 1] == NLBT)) j++
+                continue
+            }
+            if (NLC[j] == "\n") {
+                if (NLC[j + 1] != NLENQ) break
+                k = NLC[j + 2]; j += 2
+                if (k == "P") line = line "|"
+                else if (k == "R" || k == "B") line = line "&"
+                else if (k == "A") line = line "&&"
+                else if (k == "O") line = line "||"
+                else if (k == "S") line = line ";"
+                else break
+                continue
+            }
+            line = line NLC[j]
+        }
+        return nl_pipeline_reads_shell(line, opener)
+    }
+    # Only the command owning this redirection and the stages fed through
+    # its pipe can interpret the body. The lexer keeps quoted separators and
+    # redirections out of the pipeline grammar.
+    function nl_pipeline_reads_shell(line, opener,   tok, typ, ends, words, n, i, word, argc, feeds, kind, pipe) {
+        n = shell_lex(line, tok, typ, 1, 0, 0, ends, 1)
+        for (i = 1; i <= n + 1; i++) {
+            word = tok[i]
+            # A compound pipeline stage can interpret its input through a
+            # command inside the group. Keep it visible to the shell walk.
+            if (feeds && !argc && (word == "(" || word ~ /^([{]|if|while|until|for|select|case)$/)) return 1
+            if (typ[i] == "r") {
+                if (ends[i] - length(word) + 1 == opener) feeds = 1
+                if (typ[i + 1] == "w" && substr(tok[i + 1], 1, 1) != "#") i++
+            } else if (typ[i] == "w" && substr(word, 1, 1) != "#") {
+                if (argc || word !~ /^(!|if|then|elif|else|while|until|do|[{])$/)
+                    words[++argc] = word
+            } else {
+                pipe = (typ[i] == "s" && word == "|")
+                if (feeds) {
+                    kind = interpreter_command_kind(words, argc)
+                    if (kind == "shell" || kind == "unresolvable") return 1
+                    if (!pipe) return 0
+                }
+                if (pipe && tok[i + 1] == "&" && ends[i + 1] == ends[i] + 1) i++
+                if (typ[i] == "w") return 0  # comment
+                argc = 0
+            }
+        }
+        return 0
     }
     # Return the last index of the compound command that opens at kp (if,
     # while, until, for or select), or 0 when its closing keyword is missing.
@@ -14462,7 +14718,7 @@ extract_write_targets() {
     function body_allows_arg_subst(body,   heads, nh, k, sdep, sq, inner, isegs, ni) {
         if (!cmds_safe(body)) return 0
         if (index(body, "$(") > 0 || index(body, BQ) > 0) {
-            nh = split(subst_heads(body, HSEP), heads, HSEP)
+            nh = split(subst_heads(body, HSEP), heads, /\036/)
             for (k = 2; k <= nh; k++) {
                 if (!cmds_safe(heads[k])) return 0
             }
@@ -15073,7 +15329,10 @@ extract_write_targets() {
         wbuf = mask_ws(qbuf)
         gbuf = mask_gt(wbuf)
         lbuf = mask_lt(wbuf)
-        nh = split(hbuf, heads, HSEP)
+        # A head keeps its line breaks. One True Awk (macOS) also splits on a
+        # newline when the separator is a one-character string, which cuts a
+        # quoted word in half; a regex literal splits on HSEP alone (#1297).
+        nh = split(hbuf, heads, /\036/)
         first_head = 0
         if (nh > 1) first_head = split(qbuf, raw_segs, "\n") + 1
         for (k = 2; k <= nh; k++) {
@@ -16631,6 +16890,13 @@ if worktree_isolation_guard_enabled && \
 
     _wt_scan_rc=0
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _wt_scan_rc=$?
+    # A second scan without the comments ADDS the targets a quote inside one hid
+    # (#1297). The first scan stays, so none of its denials can be lost.
+    _wt_plain_targets=""
+    if [[ "$_wt_scan_rc" -eq 0 && "$COMMAND" == *"#"* ]]; then
+        _wt_plain_targets=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD" "" drop-comments) || _wt_scan_rc=$?
+        [[ -z "$_wt_plain_targets" ]] || WRITE_TARGETS+=$'\n'"$_wt_plain_targets"
+    fi
     if [[ "$_wt_scan_rc" -ne 0 ]]; then
         if _wt_isolation_in_play || _wt_pin_valid; then
             _wt_scan_detail=$(write_target_scan_failure_detail "$_wt_scan_rc")
