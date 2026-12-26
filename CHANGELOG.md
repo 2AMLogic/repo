@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.31.4 (2026-12-26)
+
+- The README and the guard reference now say that `guards.genericGuard:
+  "vendored"` keeps Loom's vendored guard only if that copy also passes all four
+  dispatcher probes, and name Loom v0.20.184 for the deny when neither guard can
+  run (#1592).
+
 ## 0.31.3 (2026-12-26)
 
 - **`install.sh --guard-engine=rust` installs `loom-guard` v0.2.0 (#1582).** `lib/guard-engine.sh` pinned v0.1.1, so a consumer who opted into the `rust` or `shadow` engine kept a binary that passed over many commands it should have judged, and a `shadow` comparison reported differences that v0.2.0 had already fixed. The version and the digest pinned for each of the three release targets (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`) now come from v0.2.0's `SHA256SUMS`. The installer's checks are unchanged: the download must match both the pinned digest and its line in the release's `SHA256SUMS`, and a mismatch fails the install before anything is written. The bash guard stays the default and the engine stays opt-in, so an install without `--guard-engine=rust` is unaffected. On v0.2.0 a `rust` or `shadow` engine judges shapes the old binary did not see, among them a shell inside `if`, `case`, `for` or a function body, a here-document on a numbered or named descriptor, a write through a symlink to a directory below the primary checkout, and a `cd` to a path that exists but cannot be entered.
