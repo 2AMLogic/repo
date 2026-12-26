@@ -22,12 +22,12 @@
 # REPO_LOOM_GUARD_RELEASE_BASE moves where the files come from (tests use a
 # stub file:// release); it never relaxes the digest check. A version
 # containing "unreleased" is refused unless that override is set.
-LOOM_GUARD_VERSION="0.1.1"
+LOOM_GUARD_VERSION="0.2.0"
 guard_engine_pinned_sha256() {  # <target> -> the pinned archive digest
   case "$1" in
-    x86_64-unknown-linux-musl)  echo 2afa96225da6fb1d41c7c7c92b8558aba41f0723e22652441c7ce3658e0b9bb7 ;;
-    aarch64-unknown-linux-musl) echo 166ba12edb5f06097b7ee8bdd6e5d6d60dba3986d82c3a6334f5ca0ce725f254 ;;
-    aarch64-apple-darwin)       echo 26958285b21bd4d531960e02389e65633efd321d4396b01a7079a3f9acdebe3a ;;
+    x86_64-unknown-linux-musl)  echo ae5374650b3d435b7284defe49577665eee3537f5f5b94769b15280c9e6f0135 ;;
+    aarch64-unknown-linux-musl) echo 674d9ebdb6d2eeacffd20adc660336ec8569ea45d670ad6e414aa77475fe140d ;;
+    aarch64-apple-darwin)       echo db6d379a232d05ffd848bccdb665a896aefff6f471042bc0e6cc9d2b1febfe8d ;;
     *) return 1 ;;
   esac
 }
