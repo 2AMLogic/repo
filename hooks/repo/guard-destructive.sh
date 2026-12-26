@@ -10941,7 +10941,7 @@ function _interp_basename(tok,   base, SQ, DQ) {
     sub(/^.*\//, "", base)
     return base
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
+function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, kind) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -10950,57 +10950,28 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base) {
         seg = segs[i]
         sub(/^[ \t]+/, "", seg)
         m = split(seg, toks, /[ \t]+/)
-        if (m == 0) continue
-        j = 1
-        # (1) Strip a BARE `VAR=value` assignment prefix. This is ordinary
-        # shell with no `env` in front (`LC_ALL=C bash <<EOF`) and is the
-        # most common prefix in practice; before #5226 it fell straight
-        # through, because assignments were only skipped AFTER an
-        # env/command/exec/builtin token had already been seen.
-        while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
-        # (2) Strip leading wrapper commands that do not change what runs,
-        # each followed by its own -flags, `VAR=value` assignments and
-        # numeric/duration operands (`timeout 60`, `timeout 1.5h`,
-        # `nice -n 10`, `ionice -c 2`), then re-check for another wrapper.
-        # The wrapper word goes through _interp_basename() too, so
-        # `/usr/bin/sudo` and `\sudo` strip exactly like a bare `sudo`.
-        while (j <= m) {
-            base = _interp_basename(toks[j])
-            if (base ~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/) {
-                j++
-                while (j <= m && (toks[j] ~ /^-/ || toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || toks[j] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/)) j++
-                continue
-            }
-            break
-        }
-        if (j > m) continue
-        base = _interp_basename(toks[j])
-        # SHELL-family interpreters treat a heredoc body as genuine SHELL
-        # syntax -- `>`/`>>`/tee/sed/cp/mv inside it really are the write
-        # idioms extract_write_targets() looks for -- so this kind keeps the
-        # body scanned exactly as before (the original #5351 behavior, no
-        # change here).
-        if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/)
-            return "shell"
-        # STRUCTURED (non-shell) interpreters -- python/perl/ruby/node -- hand
-        # the body to a language with its OWN grammar, in which a bare `>` is
-        # routinely a comparison/generic operator, not a redirection (#331:
-        # `while depth > 0 and i < len(src):` inside a Python heredoc was
-        # misread by the extract_write_targets() shell-syntax `>` scan as a
-        # redirect to a file literally named "0"). mask_heredoc_bodies_selective()
-        # below applies a dedicated write-marker scan for this kind instead of
-        # handing the raw body to the shell-syntax scanner.
-        if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/)
-            return "structured"
-        # (3) Fail CLOSED on a command word that resolves to no name at all --
-        # a variable / command substitution, or an empty word. See the
-        # FAIL-CLOSED TAIL note above: resolvable-but-unknown command words
-        # (`cat`, `tee`, a repo script) keep masking, per #5181. Treated the
-        # same as "shell" (body stays fully visible, unmasked) since this
-        # guard cannot prove what the resolved interpreter actually is.
-        if (base == "" || base ~ /[$`]/)
-            return "unresolvable"
+        kind = interpreter_command_kind(toks, m)
+        if (kind != "") return kind
     }
+    return ""
+}
+function interpreter_command_kind(toks, m,   j, base) {
+    # Skip assignment prefixes and leading launchers with their options and
+    # numeric or duration operands (for example, `timeout 60 bash`).
+    j = 1
+    while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
+    while (j <= m) {
+        base = _interp_basename(toks[j])
+        if (base !~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/) break
+        j++
+        while (j <= m && (toks[j] ~ /^-/ || toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || toks[j] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/)) j++
+    }
+    if (j > m) return ""
+    base = _interp_basename(toks[j])
+    if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/) return "shell"
+    # Structured interpreters get their own write-marker scan (#331).
+    if (base ~ /^(python[0-9.]*|perl|ruby|node|nodejs)$/) return "structured"
+    if (base == "" || base ~ /[$`]/) return "unresolvable"
     return ""
 }
 # Boolean wrapper over interpreter_opener_kind() -- kept so any FUTURE caller
@@ -11749,18 +11720,22 @@ function shell_extract_subst(s, depth,   out, n, i, c, q, dep, j, inner) {
 
 # Keep raw words ("w") and command separators ("s") distinct. Argument
 # consumers can also request redirection operators ("r") to skip their operands.
+# op_end records the final byte of each operator. The heredoc classifier
+# requests grouped_words to keep ANSI-C quotes and extended globs together.
 # The index scanner groups case terminators. The GitHub body parser reads their individual tokens.
 _SHELL_LEX_AWK='
-function shell_lex(s, tok, typ, redirections, start, case_terminators, sep_end,   n, i, c, cur, q, cnt, op, C) {
+function shell_lex(s, tok, typ, redirections, start, case_terminators, op_end, grouped_words,
+                   n, i, c, cur, q, cnt, op, C, glob) {
     n = split(s, C, ""); i = 1; cur = ""; q = ""; cnt = start + 0
     while (i <= n) {
         c = C[i]
         if (q != "") {
             cur = cur c
-            if (q == DQ && c == "\\") { i++; if (i <= n) cur = cur C[i]; i++; continue }
-            if (c == q) q = ""
+            if ((q == DQ || q == "A") && c == "\\") { i++; if (i <= n) cur = cur C[i]; i++; continue }
+            if (c == (q == "A" ? SQ : q)) q = ""
             i++; continue
         }
+        if (grouped_words && c == "$" && C[i+1] == SQ) { q = "A"; cur = cur c SQ; i += 2; continue }
         if (c == SQ || c == DQ) { q = c; cur = cur c; i++; continue }
         if (c == "\\") {
             # Backslash-newline is a LINE CONTINUATION: both bytes vanish and
@@ -11769,6 +11744,14 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators, sep_end, 
             if (C[i+1] == "\n") { i += 2; continue }
             cur = cur c; i++; if (i <= n) { cur = cur C[i]; i++ }
             continue
+        }
+        if (grouped_words && c ~ /^[?*+@!]$/ && C[i+1] == "(") {
+            glob++; cur = cur c "("; i += 2; continue
+        }
+        if (glob) {
+            if (c == "(") glob++
+            else if (c == ")") glob--
+            cur = cur c; i++; continue
         }
         if (c == " " || c == "\t") {
             if (cur != "") { cnt++; tok[cnt] = cur; typ[cnt] = "w"; cur = "" }
@@ -11784,6 +11767,7 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators, sep_end, 
             tok[++cnt] = substr(op, 1, RLENGTH)
             typ[cnt] = "r"
             i += RLENGTH
+            op_end[cnt] = i - 1
             continue
         }
         if (c == "\n" || c == ";" || c == "&" || c == "|" || c == "(" || c == ")") {
@@ -11796,7 +11780,7 @@ function shell_lex(s, tok, typ, redirections, start, case_terminators, sep_end, 
             }
             else { tok[cnt] = c; i++ }
             typ[cnt] = "s"
-            sep_end[cnt] = i - 1
+            op_end[cnt] = i - 1
             continue
         }
         cur = cur c; i++
@@ -12925,10 +12909,10 @@ extract_write_targets() {
     # WHAT STAYS A BOUNDARY. The lines of every other heredoc BODY: after a
     # `<<DELIM` opener (outside quotes; `<<<` is a here-string) they are
     # copied unread, with the quote state frozen. The masker decides which
-    # body is which (interpreter_opener_kind()): one it leaves visible for a
-    # shell, or for a command word it cannot resolve, is read as shell; any
-    # other is data, and a quote in body text (a live line of an unquoted
-    # heredoc, a script fed to python) is never mistaken for one bash opens,
+    # body to leave visible. The newline walk reads a visible body as shell
+    # when its receiving command or a downstream pipeline stage is a shell
+    # or has an unresolved command word. A quote on a live line of an unquoted
+    # data heredoc or in a Python script is never mistaken for one bash opens,
     # which would have joined later real commands onto the line before them.
     # A script still open at its delimiter line is put back as it was.
     # Inside a substitution the lines of a heredoc stay apart, even for a
@@ -13001,8 +12985,7 @@ extract_write_targets() {
     # variable holds `<main-checkout>/evil.sh` still DENIES (with the ordinary
     # `worktree-write-confinement` tag). This can only ever make an
     # unresolvable target resolvable -- it never relaxes a containment test.
-    # $_MASKHEREDOC_AWK is prepended for interpreter_opener_kind() alone:
-    # nlrange() asks the masker which heredoc bodies a shell reads.
+    # The newline walk shares the heredoc masker command-word classifier.
     write_awk="$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_CDEXPAND_AWK$_CDQUOTE_AWK$_CDWORD_AWK$_MASKGT_AWK$_MASKLT_AWK$_MASKWS_AWK$_SHELL_LEX_AWK$_MASKHEREDOC_AWK"'
     function rejoin_redir_amp(s, views, prefix_segments,
                              sq, mk, nl, head, rest, p, n, last, k, c, w, chunk, segment) {
@@ -14143,7 +14126,13 @@ extract_write_targets() {
                     else if (NLD[i] == base) {
                         if (q == DQ) c = NL
                         else if (br > 0) c = BRNL
-                        else if (hn > 0) by = 1
+                        else if (hn > 0) {
+                            # The whole opener line is now available, including
+                            # any quoted newlines or separators after a delimiter.
+                            for (j = 1; j <= hn; j++)
+                                hs[j] = hs[j] && nlshellfed(hs[j], lo, i, base)
+                            by = 1
+                        }
                         else if (mode == 1 && !cm) c = NL
                     }
                 }
@@ -14248,9 +14237,8 @@ extract_write_targets() {
                     w = w NLC[j++]
                 }
                 hn++; hd[hn] = (j == k ? ENQ ENQ : w); ht[hn] = t
-                # The masker leaves a body visible for a shell to read, or for
-                # a command word it cannot resolve: read that body as shell.
-                hs[hn] = (hd[hn] != ENQ ENQ) && nlshellfed(i)
+                # Keep the opener offset until the end of its logical line.
+                hs[hn] = (hd[hn] != ENQ ENQ ? i : 0)
                 i = j; ws = 0
                 continue
             }
@@ -14259,22 +14247,67 @@ extract_write_targets() {
         }
         return (q == "" && br == 0 && hn == 0 && !by && !cm)
     }
-    # nlshellfed(p) -- the heredoc opener whose `<<` starts at byte p stands on
-    # a logical line that hands the body to a shell, or to a command word this
-    # scan cannot resolve: the classifier of the masker, interpreter_opener_kind(),
-    # on that line rebuilt as the walk has marked it so far.
-    function nlshellfed(p,   ls, j, k, line) {
-        for (ls = p; ls > 1 && !(NLC[ls - 1] == "\n" && NLC[ls] != NLENQ); ls--) ;
+    # Recover the logical opener line, preserving the distinction between a
+    # pipe, a redirection, and a separator between independent commands.
+    function nlshellfed(p, lo, hi, base,   ls, j, k, line, opener) {
+        for (ls = p; ls > lo; ls--) {
+            if (NLC[ls - 1] == "\n" && NLC[ls] != NLENQ && NLD[ls - 1] <= base) break
+        }
         line = ""
-        for (j = ls; j <= NLN; j++) {
+        for (j = ls; j < hi; j++) {
+            if (j == p) opener = length(line) + 1
+            # Operators inside a nested substitution cannot connect stages
+            # here. Keep a dollar so a computed command word stays unresolved.
+            if (NLD[j] > base) {
+                line = line "$"
+                while (j + 1 < hi && NLD[j + 1] > base) j++
+                if (j + 1 < hi && (NLC[j + 1] == ")" || NLC[j + 1] == NLBT)) j++
+                continue
+            }
             if (NLC[j] == "\n") {
-                if (NLC[j + 1] == NLENQ) { line = line ";"; j += 2; continue }
-                break
+                if (NLC[j + 1] != NLENQ) break
+                k = NLC[j + 2]; j += 2
+                if (k == "P") line = line "|"
+                else if (k == "R" || k == "B") line = line "&"
+                else if (k == "A") line = line "&&"
+                else if (k == "O") line = line "||"
+                else if (k == "S") line = line ";"
+                else break
+                continue
             }
             line = line NLC[j]
         }
-        k = interpreter_opener_kind(line)
-        return (k == "shell" || k == "unresolvable")
+        return nl_pipeline_reads_shell(line, opener)
+    }
+    # Only the command owning this redirection and the stages fed through
+    # its pipe can interpret the body. The lexer keeps quoted separators and
+    # redirections out of the pipeline grammar.
+    function nl_pipeline_reads_shell(line, opener,   tok, typ, ends, words, n, i, word, argc, feeds, kind, pipe) {
+        n = shell_lex(line, tok, typ, 1, 0, 0, ends, 1)
+        for (i = 1; i <= n + 1; i++) {
+            word = tok[i]
+            # A compound pipeline stage can interpret its input through a
+            # command inside the group. Keep it visible to the shell walk.
+            if (feeds && !argc && (word == "(" || word ~ /^([{]|if|while|until|for|select|case)$/)) return 1
+            if (typ[i] == "r") {
+                if (ends[i] - length(word) + 1 == opener) feeds = 1
+                if (typ[i + 1] == "w" && substr(tok[i + 1], 1, 1) != "#") i++
+            } else if (typ[i] == "w" && substr(word, 1, 1) != "#") {
+                if (argc || word !~ /^(!|if|then|elif|else|while|until|do|[{])$/)
+                    words[++argc] = word
+            } else {
+                pipe = (typ[i] == "s" && word == "|")
+                if (feeds) {
+                    kind = interpreter_command_kind(words, argc)
+                    if (kind == "shell" || kind == "unresolvable") return 1
+                    if (!pipe) return 0
+                }
+                if (pipe && tok[i + 1] == "&" && ends[i + 1] == ends[i] + 1) i++
+                if (typ[i] == "w") return 0  # comment
+                argc = 0
+            }
+        }
+        return 0
     }
     # Return the last index of the compound command that opens at kp (if,
     # while, until, for or select), or 0 when its closing keyword is missing.

@@ -7213,10 +7213,11 @@ _wtc1209_mask() {
     printf '%s\n' "$1" | (
         # shellcheck disable=SC1090
         source "$WTC1209_LIB"
-        awk "$_ESCAPE_AWK""$_HASLIVESUBST_AWK""$_QSPLIT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$WTC1209_NLMASK"'
+        awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_QSPLIT_AWK$_MASKWS_AWK$_SHELL_LEX_AWK$_MASKHEREDOC_AWK$WTC1209_NLMASK"'
             { buf = buf (NR > 1 ? "\n" : "") $0 }
             END {
                 QS_MARK = 1
+                SQ = sprintf("%c", 39); DQ = sprintf("%c", 34)
                 BRNL = sprintf("%c", 21); SYN = sprintf("%c", 22); ENQ = sprintf("%c", 5)
                 q = unmask_ws(nlmask(qsplit(buf)))
                 gsub(SYN, "<NL>", q); gsub(BRNL, "<PARAM>", q); gsub(ENQ "[A-Z]", "", q)
@@ -7585,6 +7586,10 @@ assert_allow "#1297: worktree destination after a multi-line word in a bash here
     "bash <<'EOF'${_NL1209}cp /tmp/src.txt pre\"a${_NL1209}b\" $WTC_WT/ok1297.sh${_NL1209}EOF" "$WTC_WT"
 assert_allow "#1297: a data heredoc body holding a write idiom stays masked" \
     "cat <<'EOF'${_NL1209}cp /tmp/src.txt pre\"a${_NL1209}b\" $WTC_MAIN/e1297.sh${_NL1209}EOF" "$WTC_WT"
+assert_allow "#1297: a shell before a data heredoc in an AND list leaves the body as data" \
+    "bash -c : && cat <<'EOF'${_NL1209}cp source first\"chapter${_NL1209}two\" $WTC_MAIN/e1297.sh${_NL1209}EOF" "$WTC_WT"
+assert_allow "#1297: a shell after a data heredoc in an OR list leaves the body as data" \
+    "cat <<'EOF' || bash -c :${_NL1209}cp source first\"chapter${_NL1209}two\" $WTC_MAIN/e1297.sh${_NL1209}EOF" "$WTC_WT"
 
 # ---- Parser, operands preserved ------------------------------------------
 _wtc1209_parser "#1297 parser: cp destination after a command boundary of the inner shell" \
@@ -7664,6 +7669,27 @@ _wtc1209_rule "#1297: a script still open at its delimiter line is put back as i
 _wtc1209_rule "#1297: a heredoc piped into bash on the opener line is read as shell" \
     "cat <<'EOF' | bash${_NL1209}cp c pre\"d${_NL1209}e\" f${_NL1209}EOF" \
     $'cat <<\'EOF\' <BR>\n bash<BR>\ncp c pre"d<NL>e" f<BR>\nEOF<BR>'
+_wtc1209_rule "#1297: only the downstream stages of the same pipeline can read a heredoc" \
+    $'bash -c : | cat <<\'EOF\' | cat; bash -c :\ncp c pre"d\ne" f\nEOF' \
+    $'bash -c : <BR>\n cat <<\'EOF\' <BR>\n cat<BR>\n bash -c :<BR>\ncp c pre"d<BR>\ne" f<BR>\nEOF<BR>'
+_wtc1209_rule "#1297: a quoted separator in the heredoc command is data" \
+    $'cat <<\'EOF\' "text ; bash | sh"\ncp c pre"d\ne" f\nEOF' \
+    $'cat <<\'EOF\' "text ; bash | sh"<BR>\ncp c pre"d<BR>\ne" f<BR>\nEOF<BR>'
+_wtc1209_rule "#1297: extended glob alternatives before the opener stay in the owning command" \
+    $'bash -s -- @(draft|final) <<\'EOF\'\ncp c pre"d\ne" f\nEOF' \
+    $'bash -s -- @(draft<BR>\nfinal) <<\'EOF\'<BR>\ncp c pre"d<NL>e" f<BR>\nEOF<BR>'
+_wtc1209_rule "#1297: a shell can read a heredoc through intermediate pipeline stages" \
+    $'cat <<\'EOF\' | cat | env bash\ncp c pre"d\ne" f\nEOF' \
+    $'cat <<\'EOF\' <BR>\n cat <BR>\n env bash<BR>\ncp c pre"d<NL>e" f<BR>\nEOF<BR>'
+_wtc1209_rule "#1297: a pipe carrying stdout and stderr reaches the shell" \
+    $'cat <<\'EOF\' |& bash\ncp c pre"d\ne" f\nEOF' \
+    $'cat <<\'EOF\' <BR>\n<BR>\n bash<BR>\ncp c pre"d<NL>e" f<BR>\nEOF<BR>'
+_wtc1209_rule "#1297: a pipe after a multiline redirection is part of the opener line" \
+    $'cat <<\'EOF\' 2>"log\nname" | bash\ncp c pre"d\ne" f\nEOF' \
+    $'cat <<\'EOF\' 2>"log<NL>name" <BR>\n bash<BR>\ncp c pre"d<NL>e" f<BR>\nEOF<BR>'
+_wtc1209_rule "#1297: heredocs on one line keep their own receiving commands" \
+    $'cat <<\'DATA\' && bash <<\'SCRIPT\'\ncp c pre"d\ne" f\nDATA\ncp c pre"d\ne" g\nSCRIPT' \
+    $'cat <<\'DATA\' <BR>\n bash <<\'SCRIPT\'<BR>\ncp c pre"d<BR>\ne" f<BR>\nDATA<BR>\ncp c pre"d<NL>e" g<BR>\nSCRIPT<BR>'
 _wtc1209_rule "#1297: the body of a data heredoc is not read" \
     "cat <<'EOF'${_NL1209}cp c pre\"d${_NL1209}e\" f${_NL1209}EOF${_NL1209}cp g h" \
     $'cat <<\'EOF\'<BR>\ncp c pre"d<BR>\ne" f<BR>\nEOF<BR>\ncp g h<BR>'
@@ -7685,7 +7711,7 @@ _wtc1297_scale() (
     local metered
     metered=$(printf '%s\n' "$_ESCAPE_AWK" "$WTC1209_NLMASK" | sed -E \
         's/substr\(([[:alnum:]_]+),/substr(((walk += length(\1)) ? \1 : ""),/g')
-    awk "$metered""$_MASKHEREDOC_AWK"'
+    awk "$metered$_SHELL_LEX_AWK$_MASKHEREDOC_AWK"'
         function measure(n,   pad, text) {
             pad = "a"
             while (length(pad) < n) pad = pad pad
