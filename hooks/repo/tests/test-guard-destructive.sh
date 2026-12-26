@@ -11808,8 +11808,13 @@ for _wc1532_awk in gawk mawk; do
     _wc1532_bin=$(command -v "$_wc1532_awk") || continue
     mkdir -p "$WC_BASE/$_wc1532_awk"
     ln -s "$_wc1532_bin" "$WC_BASE/$_wc1532_awk/awk"
-    PATH="$WC_BASE/$_wc1532_awk:$PATH" LOOM_WORKTREE_PATH="$WC_WT" assert_allow_silent \
-        "#1532 $_wc1532_awk: inert heredoc exits zero and is silent" $'cat <<\'DOC\'\nexample > report.txt\nDOC' "$WC_MAIN"
+    _wc1532_log="$WC_BASE/$_wc1532_awk/guard-output"
+    _wc1532_status=0
+    make_input $'cat <<\'DOC\'\nexample > report.txt\nDOC' "$WC_MAIN" |
+        env PATH="$WC_BASE/$_wc1532_awk:$PATH" LOOM_WORKTREE_PATH="$WC_WT" "$GUARD" >"$_wc1532_log" 2>&1 &&
+        [[ ! -s "$_wc1532_log" ]] || _wc1532_status=$?
+    dl_assert "#1532 $_wc1532_awk: inert heredoc exits zero and is silent" "$_wc1532_status" \
+        "Output bytes: $(wc -c < "$_wc1532_log"). $(cat "$_wc1532_log")"
     _wc1532_status=0
     _wc1532_out=$(PATH="$WC_BASE/$_wc1532_awk:$PATH" LOOM_WORKTREE_PATH="$WC_WT" \
         run_guard $'bash <<\'DOC\'\n: > '"$_wc1532_main"$'\nDOC' "$WC_MAIN") &&
