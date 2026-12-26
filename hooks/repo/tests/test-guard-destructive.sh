@@ -7065,10 +7065,12 @@ echo -e "${YELLOW}--- worktree-write-confinement: a newline inside a word (#1209
 WTC1209_DIR="$(scratch_dir)"
 WTC1209_LIB="$WTC1209_DIR/extract-write-targets.sh"
 for _v1209 in _ESCAPE_AWK _HASLIVESUBST_AWK _QSPLIT_AWK _CDEXPAND_AWK _CDQUOTE_AWK \
-        _CDWORD_AWK _MASKGT_AWK _MASKLT_AWK _MASKWS_AWK _SHELL_LEX_AWK _MASKHEREDOC_AWK; do
+        _CDWORD_AWK _MASKGT_AWK _MASKLT_AWK _MASKWS_AWK _SHELL_LEX_AWK \
+        _MASKHEREDOC_AWK _MASKHEREDOC_UNQUOTED_AWK; do
     sed -n "/^${_v1209}='/,/^'\$/p" "$GUARD"
 done > "$WTC1209_LIB"
 sed -n '/^apply_scan_mask() {$/,/^}$/p' "$GUARD" >> "$WTC1209_LIB"
+sed -n '/^mask_scan_heredocs() {$/,/^}$/p' "$GUARD" >> "$WTC1209_LIB"
 sed -n '/^extract_write_targets() {$/,/^}$/p' "$GUARD" >> "$WTC1209_LIB"
 # nlmask() and the walk it starts, nlrange() with nlshellfed(), up to the
 # next function of the write parser.
@@ -7085,7 +7087,7 @@ _wtc1209_targets() {
         # shellcheck disable=SC1090
         source "$WTC1209_LIB"
         # shellcheck disable=SC2034 # read by extract_write_targets() for a heredoc
-        COMMAND=""
+        COMMAND="$1"
         extract_write_targets "$1" /neutral
     ) | while IFS= read -r line; do
         line="${line#*$_US1209}"
@@ -7618,7 +7620,7 @@ _wtc1209_parser "#1297 parser: heredoc fed to an unresolvable interpreter" \
     "\$SHELL <<'EOF'${_NL1209}cp /nd/src pre\"a${_NL1209}b\" /nd/dst${_NL1209}EOF" "/nd/dst"
 _wtc1209_parser "#1297 parser: the lines of a data heredoc body are not read, the line after it is judged" \
     "cat <<'EOF'${_NL1209}cp /nd/src pre\"a${_NL1209}b\" /nd/dst${_NL1209}EOF${_NL1209}cp /nd/src /nd/after" \
-    $'pre\"a\n/nd/after'
+    "/nd/after"
 
 # ---- The rules of nlrange(), the walk behind nlmask() ---------------------
 _wtc1209_rule "#1297: a command boundary of the inner shell is word data for the outer command" \
