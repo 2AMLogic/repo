@@ -11639,10 +11639,17 @@ for _wc1532_reader in "bash -c 'report_rows'" "bash ./report.sh"; do
         "$_wc1532_reader <<'DOC'"$'\n'": > " $'\nDOC'
 done
 _wc1532_system_path=$(command -p getconf PATH)
+_wc1532_usage=$'\n"""Usage example:\nprintf ok > ./src/result.txt\n"""\nDOC'
 for _wc1532_reader in "bash -c ':'" "sh -c 'wc -l'"; do
     PATH="$_wc1532_system_path:$PATH" assert_wc allow "#1532 heredoc: system data consumer ($_wc1532_reader)" \
         "$WC_MAIN" "-u BASH_ENV -u ENV $_wc1532_env" \
         "$_wc1532_reader <<'DOC'"$'\n'": > $_wc1532_main"$'\nDOC'
+    PATH="$_wc1532_system_path:$PATH" assert_wc allow "#1532 heredoc: Python usage example piped to $_wc1532_reader" \
+        "$WC_MAIN" "-u BASH_ENV -u ENV $_wc1532_env" "python3 - <<'DOC' | $_wc1532_reader$_wc1532_usage"
+done
+for _wc1532_reader in "bash -s" "bash -c 'report_rows'" "PATH=/opt/example/bin bash -c ':'"; do
+    assert_wc_reason "#1532 heredoc: unverified downstream reader ($_wc1532_reader)" \
+        "$WC_MAIN" "$_wc1532_env" "python3 - <<'DOC' | $_wc1532_reader$_wc1532_usage" "$_wc1532_reason"
 done
 for _wc1532_reader in "bash -c ':'" "bash -c 'wc -l'"; do
     _wc1532_status=0
@@ -11658,6 +11665,12 @@ mkdir -p "$WC_BASE/reader-bin"
 cp "$(type -P wc)" "$WC_BASE/reader-bin/wc"
 PATH="$WC_BASE/reader-bin:$PATH" _wc1532_destinations "heredoc with wc from a different PATH entry" "$WC_MAIN" \
     $'bash -c \047wc -l\047 <<\047DOC\047\n: > ' $'\nDOC'
+PATH="$WC_BASE/reader-bin:$PATH" assert_wc_reason "#1532 heredoc: downstream wc from a different PATH entry" \
+    "$WC_MAIN" "$_wc1532_env" "python3 - <<'DOC' | bash -c 'wc -l'$_wc1532_usage" "$_wc1532_reason"
+BASH_ENV=/dev/null assert_wc_reason "#1532 heredoc: downstream Bash with a startup file" \
+    "$WC_MAIN" "$_wc1532_env" "python3 - <<'DOC' | bash -c ':'$_wc1532_usage" "$_wc1532_reason"
+assert_wc_reason "#1532 heredoc: earlier command changes the downstream lookup" \
+    "$WC_MAIN" "$_wc1532_env" "export PATH=/opt/example/bin; python3 - <<'DOC' | bash -c ':'$_wc1532_usage" "$_wc1532_reason"
 BASH_ENV=/dev/null _wc1532_destinations "heredoc with a shell startup file" "$WC_MAIN" \
     $'bash -c \047:\047 <<\047DOC\047\n: > ' $'\nDOC'
 # Fixture functions and PATH changes are input text to the hook.
@@ -11678,6 +11691,13 @@ _wc1532_mixed="python3 - <<'DOC' | bash -c ':'"$'\n''Path("result.txt").write_te
 assert_wc deny "#1532 heredoc: structured write above an inert shell" "$WC_MAIN" "$_wc1532_env" "$_wc1532_mixed"
 assert_wc_reason "#1532 heredoc: structured write above an inert shell, reason" "$WC_MAIN" "$_wc1532_env" "$_wc1532_mixed" \
     "this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write"
+_wc1532_expansion=$'\nlabel = """$(\n  printf ok > ./src/result.txt\n)"""\nDOC'
+PATH="$_wc1532_system_path:$PATH" assert_wc_reason "#1532 heredoc: outer expansion before a verified data consumer" \
+    "$WC_MAIN" "-u BASH_ENV -u ENV $_wc1532_env" "python3 - <<DOC | bash -c ':'$_wc1532_expansion" "$_wc1532_reason"
+PATH="$_wc1532_system_path:$PATH" assert_wc allow "#1532 heredoc: outer expansion inherits the worktree cwd" \
+    "$WC_WT" "-u BASH_ENV -u ENV $_wc1532_env" "python3 - <<DOC | bash -c ':'$_wc1532_expansion"
+PATH="$_wc1532_system_path:$PATH" assert_wc allow "#1532 heredoc: quoted delimiter keeps the same example literal" \
+    "$WC_MAIN" "-u BASH_ENV -u ENV $_wc1532_env" "python3 - <<'DOC' | bash -c ':'$_wc1532_expansion"
 for _wc1532_reader in "bash -s" "bash -c 'cat | sh'" "bash -c 'eval \"\$(cat)\"'" "bash /dev/stdin" \
     'bash 2> "/tmp/my log"' "xargs -I% sh -c %"; do
     _wc1532_destinations "heredoc (python3 | $_wc1532_reader)" "$WC_MAIN" \
@@ -11838,13 +11858,14 @@ for _wc1532_inner in 'cat > "$DEST/result.txt"' 'cp /tmp/source "$DEST/result.tx
         "Unresolvable write targets fail closed"
     assert_wc allow "#1532 assignment: worktree destination set before the write" "$WC_WT" "$_wc1532_env" "DEST=$WC_WT; $_wc1532_write"
 
-    _wc1532_rhs='result=$('"$_wc1532_inner"')'
-    assert_wc allow "#1532 assignment: earlier word binds the worktree for $_wc1532_inner" \
-        "$WC_WT" "$_wc1532_env" "DEST='$WC_WT' $_wc1532_rhs"
-    assert_wc_reason "#1532 assignment: earlier word binds the protected path for $_wc1532_inner" \
-        "$WC_WT" "$_wc1532_env" "DEST='$WC_MAIN/src' $_wc1532_rhs" "$_wc1532_reason"
-    assert_wc_reason "#1532 assignment: later word cannot bind an earlier substitution" \
-        "$WC_WT" "$_wc1532_env" "$_wc1532_rhs DEST='$WC_WT'" "Unresolvable write targets fail closed"
+    for _wc1532_rhs in 'result=$('"$_wc1532_inner"')' $'result=$(\n  '"$_wc1532_inner"$'\n)'; do
+        assert_wc allow "#1532 assignment: earlier word binds the worktree for $_wc1532_rhs" \
+            "$WC_WT" "$_wc1532_env" "DEST='$WC_WT' $_wc1532_rhs"
+        assert_wc_reason "#1532 assignment: earlier word binds the protected path for $_wc1532_rhs" \
+            "$WC_WT" "$_wc1532_env" "DEST='$WC_MAIN/src' $_wc1532_rhs" "$_wc1532_reason"
+        assert_wc_reason "#1532 assignment: later word cannot bind an earlier substitution" \
+            "$WC_WT" "$_wc1532_env" "$_wc1532_rhs DEST='$WC_WT'" "Unresolvable write targets fail closed"
+    done
 done
 # Include a second substitution marker and a leading separator in the same
 # case so the word positions refer to the original shell text.

@@ -2369,7 +2369,7 @@ function subst_heads(s, sep,   d, q, n, i, c, dep, k, res, cseg, con, top, BQ) {
 # If prefix_end is supplied, count complete segments from that source prefix
 # before appending any synthetic substitution segments. A value past the end
 # includes the final segment even when it has no terminating separator.
-function qsplit(s, ansi_marker, prefix_end, outer_only,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi, cmt, pi, prefix) {
+function qsplit(s, ansi_marker, prefix_end,   out, n, i, c, j, qc, ci, tc, inner, SQ, DQ, acs, acn, sdep, sq, ansi, cmt, pi, prefix) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     out = ""
@@ -2535,7 +2535,7 @@ function qsplit(s, ansi_marker, prefix_end, outer_only,   out, n, i, c, j, qc, c
         prefix = out
         QS_PREFIX_SEGMENTS = gsub(/\n/, "", prefix) + (prefix_end > n)
     }
-    return outer_only ? out : out subst_inner(s, sdep, sq)
+    return out subst_inner(s, sdep, sq)
 }
 # cont_redir_record(s, n, i) — repo#1108. i indexes the backslash of a line
 # continuation qsplit() has just proved UNQUOTED. bash deletes `\`+newline
@@ -10825,6 +10825,7 @@ function heredoc_delim_at(line, p,   j, n, c, nc, w, quoted, ansi, len, top, SQ,
     # byte is a letter and the punctuation comes later.
     if (w == "" || (HD_QUOTE != "" && (quoted || w !~ /^[A-Za-z_][A-Za-z_0-9]*$/))) return ""
     HEREDOC_DELIM_QUOTED = quoted + 0
+    HEREDOC_WORD_END = j
     return w
 }
 function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, MASKC, start) {
@@ -10970,7 +10971,7 @@ function _hd_names(text, name,   w, n, i) {
 # (`tee x.sh <<EOF; bash x.sh`), a variable it read, or a function the line
 # defines. All commands count then, and also when an expansion or a glob
 # (`bash *.sh`) could spell such a name.
-function write_heredoc_stages(line, p, segs,   cuts, part, sep, depth, take, i, k, n, m, r, first, len, d, words, w, rest, names, all, SQ, DQ) {
+function write_heredoc_stages(line, p, segs,   cuts, part, sep, depth, take, i, k, n, m, r, first, len, d, words, w, rest, names, all, SQ, DQ, first_list, receiver) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     len = length(line)
@@ -10982,7 +10983,11 @@ function write_heredoc_stages(line, p, segs,   cuts, part, sep, depth, take, i, 
         part[++n] = substr(line, first, i - first)
         sep[n] = (i <= len ? cuts[i] : "")
         depth[n] = depth[n - 1] + _hd_compound(part[n])
-        if (!r && i > p) r = n
+        if (!first_list && sep[n] == "list") first_list = n
+        if (!r && i > p) {
+            r = n
+            receiver = substr(line, first, p - first) " " substr(line, HEREDOC_WORD_END, i - HEREDOC_WORD_END)
+        }
         first = i + 1
     }
     # A closer carries the redirections of its compound: go back to the opener.
@@ -11037,10 +11042,23 @@ function write_heredoc_stages(line, p, segs,   cuts, part, sep, depth, take, i, 
     for (i = m = 0; i++ < n; ) {
         if (!all && !(i in take)) continue
         segs[++m] = part[i]
+        # Only simple stages in the opening pipeline have the lookup that
+        # the hook inherited. Remove just this heredoc from its receiver.
+        if (!all && !depth[i] && (!first_list || i <= first_list))
+            segs[m, "initial"] = (i == r ? receiver : part[i])
         if (i == r) HD_AT = m
         if (depth[i]) HD_PLAIN = 0
     }
     return m
+}
+# A system shell given one of these literal programs consumes stdin as data
+# or ignores it. The lookup proof covers both the shell and what -c invokes.
+function _hd_data_reader(cmd, shell, utilities) {
+    if (!index(utilities, " " shell " ")) return 0
+    if (!sub("^[ \t]*" shell "[ \t]+-c[ \t]+", "", cmd)) return 0
+    sub(/[ \t]+$/, "", cmd)
+    if (cmd ~ /^(:|":"|\047:\047)$/) return index(utilities, " : ") != 0
+    return cmd ~ /^("wc -l"|\047wc -l\047)$/ && index(utilities, " wc ") != 0
 }
 # Read the shell word that starts at toks[k]: HD_WORD is its text without the
 # quotes, and the result is the index of its last token. A quoted or escaped
@@ -11125,7 +11143,7 @@ function reads_program(base, toks, j, m,   k, t, i, c, ended, takes, prog, value
 # one (`python3 - <<EOF | bash`): the shell reads what that program prints. It
 # needs the heredoc on that command itself, or a plain pipeline that leads to
 # it with no earlier shell and no other place for the body to go.
-function interpreter_opener_kind(line, p,   n, segs, i, seg, m, toks, j, base, kind, structured, shell, at, plain, program) {
+function interpreter_opener_kind(line, p, utilities,   n, segs, i, seg, m, toks, j, base, kind, structured, shell, at, plain, program) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -11172,8 +11190,10 @@ function interpreter_opener_kind(line, p,   n, segs, i, seg, m, toks, j, base, k
         # idioms extract_write_targets() looks for -- so this kind keeps the
         # body scanned exactly as before (the original #5351 behavior, no
         # change here).
-        if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/)
+        if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/) {
+            if (utilities != "" && ((i, "initial") in segs) && _hd_data_reader(segs[i, "initial"], base, utilities)) continue
             kind = "shell"
+        }
         # STRUCTURED (non-shell) interpreters -- python/perl/ruby/node -- hand
         # the body to a language with its OWN grammar, in which a bare `>` is
         # routinely a comparison/generic operator, not a redirection (#331:
@@ -11480,8 +11500,12 @@ function _program_shell_view(line, raw, live, MASKC, code, left,   path, qc, out
 # Keep two aligned views of an unquoted program body. At a live expansion
 # the source sees a value and the shell sees the original bytes, including
 # the closing delimiter. subst_depth handles nested quotes and multiple lines.
-function _mask_program_body(lines, from, to, body, quoted, mask,   depths, expand, j, first, raw, source, live, k, p, c, left, code, ctx, view, parts) {
+function _mask_program_body(lines, from, to, body, quoted, mask, shell_output,   depths, expand, j, first, raw, source, live, k, p, c, left, code, ctx, view, parts) {
     expand = !quoted && (index(body, "$(") || index(body, sprintf("%c", 96)))
+    if (!shell_output && !expand) {
+        _mask_heredoc_body_lines(lines, from, to, mask)
+        return
+    }
     if (expand) subst_depth(body, depths)
     ctx["boundary"] = (HD_PROGRAM ~ /^python[0-9.]*$/ ? sprintf("%c", 34) : "_")
     ctx["left"] = ""
@@ -11512,16 +11536,19 @@ function _mask_program_body(lines, from, to, body, quoted, mask,   depths, expan
             source = live = raw
             gsub(/./, mask, live)
         }
-        # Fragments of a multiline string are still a single operand.
-        left = ctx["left"] (ctx["quote"] == "" ? " " : "")
-        code = _hd_source_tokens(source, ctx)
-        view = _program_shell_view(source, raw, live, mask, code, left)
+        view = live
+        if (shell_output) {
+            # Fragments of a multiline string are still a single operand.
+            left = ctx["left"] (ctx["quote"] == "" ? " " : "")
+            code = _hd_source_tokens(source, ctx)
+            view = _program_shell_view(source, raw, live, mask, code, left)
+            _hd_next_source_line(code, ctx, left)
+        }
         if (first == j) lines[j] = view
         else {
             split(view, parts, "\n")
             for (k = first; k <= j; k++) lines[k] = parts[k - first + 1]
         }
-        _hd_next_source_line(code, ctx, left)
     }
 }
 # Same closed-block detection as mask_heredoc_bodies(), but SKIPS masking
@@ -11605,7 +11632,7 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
         }
     }
 }
-function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, utilities, start) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = _hd_split(s, lines, start)
     if (nl == 0) return ""
@@ -11634,10 +11661,8 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                 if (trimmed == delim) { closeat = j; break }
             }
             if (closeat == 0) continue
-            # An inherited lookup only describes the first, unmodified opener.
-            if (shell_only && first_reader_is_data && i == 1 && line == substr(orig, 1, index(orig, "\n") - 1))
-                kind = ""
-            else kind = interpreter_opener_kind(line, shell_only ? p : 0)
+            utilities = (shell_only && i == 1 && line == substr(orig, 1, index(orig, "\n") - 1) ? system_utilities : "")
+            kind = interpreter_opener_kind(line, shell_only ? p : 0, utilities)
             # A captured script is shell input when it is interpreted later,
             # regardless of quoting or expansions at capture time.
             if (kind == "" && _heredoc_capture_reparsed(line, p, orig)) kind = "shell"
@@ -11659,27 +11684,12 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
                 for (j = i + 1; j < closeat; j++)
                     bodytext = bodytext (j == i + 1 ? "" : "\n") lines[j]
                 hasmarker = structured_body_has_write_marker(bodytext)
-                if (kind != "structured") {
-                    # Keep the shell view and the structured write check. The
-                    # outer shell runs a live substitution in either view.
-                    if (kind == "program")
-                        _mask_program_body(lines, i + 1, closeat, bodytext, delim_quoted, MASKC)
-                    if (hasmarker) lines[i + 1] = "> __loom_opaque_heredoc_write__\n" lines[i + 1]
-                } else if (hasmarker) {
-                    first = 1
-                    for (j = i + 1; j < closeat; j++) {
-                        if (first) {
-                            lines[j] = "> __loom_opaque_heredoc_write__"
-                            first = 0
-                        } else {
-                            body = lines[j]
-                            gsub(/./, MASKC, body)
-                            lines[j] = body
-                        }
-                    }
-                } else {
-                    _mask_heredoc_body_lines(lines, i + 1, closeat, MASKC)
-                }
+                # A mixed pipeline can pass the whole body to a shell. For
+                # program source, retain outer expansions and check shell
+                # output only when a downstream stage might interpret it.
+                if (kind != "mixed")
+                    _mask_program_body(lines, i + 1, closeat, bodytext, delim_quoted, MASKC, kind == "program")
+                if (hasmarker) lines[i + 1] = "> __loom_opaque_heredoc_write__\n" lines[i + 1]
             }
             # kind == "shell" or "unresolvable" -- leave the body fully
             # visible, byte-for-byte unchanged (original #5351 behavior).
@@ -11778,33 +11788,26 @@ function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line,
 }
 '
 
-# Only a standalone first command can use the inherited lookup. An earlier
-# command, a wrapper or a startup file can change both the shell and its reader.
-# Inspect the original opener and the system utilities without invoking them.
-heredoc_has_system_reader() {
-    local opener="${1%%$'\n'*}" shell reader name delimiter commands pattern
-    [[ -z "${BASH_ENV:-}" && -z "${ENV:-}" ]] || return 1
-    name='[a-zA-Z_][a-zA-Z_0-9]*'
-    delimiter="($name|'$name'|\"$name\")"
-    commands="(:|':'|\":\"|'wc -l'|\"wc -l\")"
-    pattern="^[[:blank:]]*(bash|sh)[[:blank:]]+-c[[:blank:]]+$commands[[:blank:]]+<<-?[[:blank:]]*$delimiter[[:blank:]]*$"
-    [[ "$opener" =~ $pattern ]] || return 1
-    shell="${BASH_REMATCH[1]}"
-    reader="${BASH_REMATCH[2]}"
-    force_capture_utility_available "$shell" || return 1
-    if [[ "$reader" == *:* ]]; then
-        [[ "$(type -t :)" == builtin ]]
-    else
-        force_capture_utility_available wc
-    fi
+# Verify the inherited command lookup without running a reader. The heredoc
+# parser matches these names against complete stages of the original opener.
+heredoc_system_utilities() {
+    local opener="${1%%$'\n'*}" utility verified=" "
+    [[ -z "${BASH_ENV:-}" && -z "${ENV:-}" && "$opener" == *-c* ]] || return 0
+    for utility in bash sh wc; do
+        if [[ "$opener" == *"$utility"* ]] && force_capture_utility_available "$utility"; then
+            verified+="$utility "
+        fi
+    done
+    [[ "$(type -t :)" != builtin ]] || verified+=": "
+    printf '%s' "$verified"
 }
 
 # Read the original command separately so prior redactions cannot hide a
 # later interpreter. Streaming both inputs also avoids argv/env size limits.
 mask_scan_heredocs() {
-    local first_reader_is_data=0
-    [[ "$3" == write ]] && heredoc_has_system_reader "$2" && first_reader_is_data=1
-    printf '%s' "$1" | awk -v mode="$3" -v first_reader_is_data="$first_reader_is_data" "$_ESCAPE_AWK$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
+    local system_utilities=""
+    if [[ "$3" == write ]]; then system_utilities=$(heredoc_system_utilities "$2"); fi
+    printf '%s' "$1" | awk -v mode="$3" -v system_utilities="$system_utilities" "$_ESCAPE_AWK$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
         FILENAME != "-" { orig = orig (FNR > 1 ? "\n" : "") $0; next }
         { buf = buf (FNR > 1 ? "\n" : "") $0 }
         END {
@@ -14241,12 +14244,12 @@ extract_write_targets() {
         if (cmd) { restore[id] = 1; restore[0] = 1 }
         return op marker closer
     }
-    function extract_proc_subst(s, ps_owned, syntax, restore,   bindings, C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, out_start, out, fr, fk, comment) {
-        # A command substitution expands against the bindings at this word.
-        # When the buffer both assigns and reads a variable, queue the whole
-        # child shell with the existing source-position binding/cwd snapshot.
-        bindings = !syntax && index(s, "=") && s ~ /[$][{a-zA-Z_]/ && (index(s, "$(") || index(s, BQ))
-        if (!syntax && !bindings && index(s, "<(") == 0 && index(s, ">(") == 0) return s
+    function extract_proc_subst(s, ps_owned, syntax, restore,   queue_commands, C, n, i, c, dep, kind, qs, inq, ps_dep, ps_op, ps_start, out_start, out, fr, fk, comment) {
+        # Child commands inherit the bindings and cwd at their word. Queue
+        # them when a binding can matter or a newline could split that word.
+        queue_commands = !syntax && (index(s, "$(") || index(s, BQ)) && \
+                         (index(s, "\n") || (index(s, "=") && s ~ /[$][{a-zA-Z_]/))
+        if (!syntax && !queue_commands && index(s, "<(") == 0 && index(s, ">(") == 0) return s
         n = split(s, C, "")
         split("", kind)
         split("", qs)
@@ -14285,7 +14288,7 @@ extract_write_targets() {
                 i++
                 continue
             }
-            if (bindings && !dep && !bs_escaped(s, i) &&
+            if (queue_commands && !dep && !bs_escaped(s, i) &&
                 (c == BQ || (c == "$" && C[i + 1] == "(" && C[i + 2] != "("))) {
                 out = out substr(s, out_start, i - out_start)
                 ps_dep = 1
@@ -15401,12 +15404,15 @@ extract_write_targets() {
     }
     # The outer word still needs the original substitution spelling (for
     # example inside a pathname). Keep the site marker until its segment
-    # has been associated with the pending child scan.
-    function restore_subst_text(s, restore,   out, p, id) {
+    # has been associated with the pending child scan. A child newline is
+    # word data in this outer view. Its original spelling stays in the queue.
+    function restore_subst_text(s, restore,   out, p, id, body) {
         while (match(s, PSMARK "[0-9]+" PSMARK)) {
             p = RSTART + RLENGTH
             id = substr(s, RSTART + 1, RLENGTH - 2) + 0
-            out = out substr(s, 1, p - 1) ((id in restore) ? q_text[id] : "")
+            body = ((id in restore) ? q_text[id] : "")
+            gsub(/\n/, "\026", body)
+            out = out substr(s, 1, p - 1) body
             s = substr(s, p)
         }
         return out s
@@ -15417,7 +15423,7 @@ extract_write_targets() {
     function prepare_write_buffer(text, views, seg_ps, prove_ifs,
                                   qbuf, out_buf, wbuf, gbuf, lbuf, hbuf, heads, nh, k, hw, HM,
                                   ps_before, ps_owned, has_ps, raw_segs, n_raw, ri, tmp, pid, first_head, ifs_end,
-                                  functions, checked, name, restore, scoped_buf, depth, quotes, offset) {
+                                  functions, checked, name, restore, offset) {
         ps_before = q_tail
         out_buf = extract_proc_subst(text, ps_owned, 0, restore)
         has_ps = (q_tail > ps_before)
@@ -15472,30 +15478,23 @@ extract_write_targets() {
         # byte follows a write command (#1177). Literal separator text
         # belongs in quotes -- `echo "a | b"`, or the single-quoted spelling,
         # is one inert argument to bash and to this scan alike.
-        # The placeholder view supplies only the substitutions still to scan.
-        # The outer command retains all original operands and quote context.
-        scoped_buf = out_buf
-        # Test membership: gawk 5.2.1 corrupts its heap when an unassigned
-        # element such as restore[0] is passed to a function.
-        if (0 in restore) out_buf = cont_redir_buf(restore_subst_text(scoped_buf, restore))
+        # Keep each queued child at its word until outer segmentation is
+        # complete. Only unqueued substitutions need synthetic segments.
         if (prove_ifs) {
             split("", functions)
             split("", checked)
             for (name in FN) functions[name] = FN[name]
             ifs_end = ifs_preserving_prefix(out_buf, functions, checked, 0, 1)
         }
-        qbuf = qsplit(out_buf, "", ifs_end, (0 in restore))
-        if (0 in restore) {
-            subst_depth(scoped_buf, depth, quotes)
-            qbuf = qbuf subst_inner(scoped_buf, depth, quotes)
-        }
+        qbuf = qsplit(out_buf, "", ifs_end)
         # Mark in-word newlines and adjust the IFS proof before rejoining
         # redirection ampersands (#1209, #1241).
         qbuf = nlmask(qbuf, QS_PREFIX_SEGMENTS)
         qbuf = rejoin_redir_amp(qbuf, views, NL_PREFIX_SEGMENTS)
-        hbuf = subst_heads(scoped_buf, HSEP)
+        hbuf = subst_heads(out_buf, HSEP)
 
         if (has_ps) {
+            if (0 in restore) qbuf = restore_subst_text(qbuf, restore)
             n_raw = split(qbuf, raw_segs, "\n")
             for (ri = 1; ri <= n_raw; ri++) {
                 tmp = flow_unmark(raw_segs[ri])
