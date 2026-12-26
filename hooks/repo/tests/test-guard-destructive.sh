@@ -15347,7 +15347,15 @@ echo ""
 # =========================================================================
 echo -e "${YELLOW}--- worktree-write-confinement: trailing comment parsing & ambiguity (#1189) ---${NC}"
 # =========================================================================
-eval "$(sed -n "/^_COMMENT_LEX_AWK='/,/^'$/p; /^strip_shell_comments() {/,/^}/p; /^prepare_comment_scan() {/,/^}/p; /^drop_shell_comments() {/,/^}/p" "$GUARD")"
+# Bash 3.2 brace-expands the sed ranges when this substitution is nested
+# inside a double-quoted eval argument. Extract the helpers first.
+local comment_helpers
+comment_helpers=$(sed -n \
+    -e "/^_COMMENT_LEX_AWK='/,/^'$/p" \
+    -e '/^strip_shell_comments() {$/,/^}$/p' \
+    -e '/^prepare_comment_scan() {$/,/^}$/p' \
+    -e '/^drop_shell_comments() {$/,/^}$/p' "$GUARD")
+eval "$comment_helpers"
 
 local glob_input glob_expected glob_result glob_rc=0
 glob_input=$'if !(printf ready # inner comment\n); then :; fi\nshopt -s extglob\nprintf %s !(draft|#notes)#suffix # outer comment'
@@ -15398,6 +15406,8 @@ _wtc1189_parse_check 'regex alternation keeps its hash operand' \
     '[[ ready =~ ready|#tag ]] # note' '[[ ready =~ ready|#tag ]] ' 0
 _wtc1189_parse_check 'pattern alternation keeps its hash operand' \
     'printf %s @(ready|#tag) # note' 'printf %s @(ready|#tag) ' 0
+_wtc1189_parse_check 'hashes inside and after an extended glob stay in the word' \
+    'printf %s @(#notes)#suffix # note' 'printf %s @(#notes)#suffix ' 0
 _wtc1189_parse_check 'quote following the PID expansion is an ordinary single quote' \
     "printf %s \$\$'data\\' # note" "printf %s \$\$'data\\' " 0
 _wtc1189_parse_check 'paired dollars stay literal in the heredoc delimiter' \
