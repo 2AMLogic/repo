@@ -13,6 +13,9 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ### 2026-12-25
 
+- **PR #1596**: fix: keep a long gate verdict from ending the release cut (#1594)
+- **Issue #1594** (closed): cut-release.sh can die on a broken pipe before cutting a due release (flakes test-cut-release.sh case 11)
+- **Issue #1008** (closed): test: confirm the #978 force-scope fixture fix on the affected Mac
 - **Issue #1447** (closed): Intermittent guard test failure when checking the hook-errors.log line count
 - **PR #1396**: fix(guard): handle whitespace in recursive storage commands
 - **Issue #1393** (closed): Guard handling of whitespace in recursive storage commands
