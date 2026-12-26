@@ -11630,8 +11630,17 @@ assert_wc_reason "#1532 heredoc: structured write reason" "$WC_MAIN" "$_wc1532_e
 assert_wc allow "#1532 heredoc: structured write from the worktree" "$WC_WT" "$_wc1532_env" "$_wc1532_mixed"
 
 
-# A shell stage whose command string or script file is literal does not parse
-# its input, so a Python comparison above it is not a redirection.
+# The handling of stdin by a named command or script is unknown. Only a
+# known data consumer can make a shell here-document inert.
+for _wc1532_reader in "bash -c 'report_rows'" "bash ./report.sh"; do
+    _wc1532_destinations "heredoc passed to an opaque command ($_wc1532_reader)" "$WC_MAIN" \
+        "$_wc1532_reader <<'DOC'"$'\n'": > " $'\nDOC'
+done
+for _wc1532_reader in "bash -c ':'" "sh -c 'wc -l'"; do
+    assert_wc allow "#1532 heredoc: known data consumer ($_wc1532_reader)" "$WC_MAIN" "$_wc1532_env" \
+        "$_wc1532_reader <<'DOC'"$'\n'": > $_wc1532_main"$'\nDOC'
+done
+# A comparison in the Python source remains read-only with either receiver.
 _wc1532_python=$'if 3 > 0:\n    print("ok")\nDOC'
 for _wc1532_reader in "bash -c ':'" "sh -euo pipefail -c 'wc -l'" "sudo bash ./report.sh" "bash ./report.sh 2> /dev/null"; do
     assert_wc allow "#1532 heredoc: Python comparison piped to $_wc1532_reader" "$WC_MAIN" "$_wc1532_env" \
@@ -11668,6 +11677,17 @@ for _wc1532_body in 'python3|x = 1 >> 2' 'python3|print(x >= 5)' 'python3|if n >
     assert_wc allow "#1532 heredoc: read-only source piped to bash ($_wc1532_body)" "$WC_MAIN" "$_wc1532_env" \
         "${_wc1532_body%%|*} - <<'DOC' | bash"$'\n'"${_wc1532_body#*|}"$'\nDOC'
 done
+for _wc1532_body in "allowed = ('./b' > './a')" \
+    $'allowed = (\n    \'./b\'\n    > \'./a\'\n)' \
+    $'allowed = (\n    str(\n        "./b"\n    )\n    > "./a"\n)' \
+    $'allowed = "./b" \\\n    > "./a"' \
+    $'allowed = (\n    \'./b\'  # left operand\n\n    > \'./a\'\n)'; do
+    assert_wc allow "#1532 heredoc: comparison inside a continued expression" "$WC_MAIN" "$_wc1532_env" \
+        "python3 - <<'DOC' | bash"$'\n'"$_wc1532_body"$'\nDOC'
+done
+_wc1532_destinations "standalone write after a completed expression" "$WC_MAIN" \
+    $'python3 - <<\'DOC\' | bash\nallowed = (\n    1\n)\n> "' $'"\nDOC'
+
 # Interpreter options do not change where the program comes from. Each form is
 # paired with the plain one, and an unquoted checkout path still counts in it.
 for _wc1532_form in 'python3|if 3 > 0: print("ok")||-|--|-- -|--check-hash-based-pycs default|-W "ignore: a b" -|-uX utf8 - arg|2> "/tmp/my log" -' \
@@ -11708,6 +11728,18 @@ for _wc1532_body in ': > "' 'echo x | tee "' 'cp /tmp/source "' 'echo x > "' "ec
 done
 _wc1532_destinations "heredoc (live substitution in unquoted source)" "$WC_MAIN" \
     $'python3 - <<DOC | bash\nx = "$(echo 1 > ' $')"\nDOC'
+for _wc1532_body in 'if 3 > 0: label = "$(date +%F)"' \
+    'if "./b" > "./a": label = "$(date +%F)"' \
+    $'if 3 > 0: label = """$(\n    date +%F\n)"""'; do
+    assert_wc allow "#1532 heredoc: comparison beside a live substitution" "$WC_MAIN" "$_wc1532_env" \
+        "python3 - <<DOC | bash"$'\n'"$_wc1532_body"$'\nDOC'
+done
+_wc1532_destinations "live write beside a read-only comparison" "$WC_MAIN" \
+    $'python3 - <<DOC | bash\nif 3 > 0: label = "$(echo 1 > ' $')"\nDOC'
+for _wc1532_comparison in '3 > 0' '"./b" > "./a"'; do
+    _wc1532_destinations "multiline substitutions beside $_wc1532_comparison" "$WC_MAIN" \
+        $'python3 - <<DOC | bash\n\nif '"$_wc1532_comparison"$': label = """$(date +%F)$(\n    echo 1 > ' $'\n)"""\nDOC'
+done
 # An apostrophe in the body must not hide a write after the here-document.
 for _wc1532_reader in "python3 - <<'DOC' | bash" "python3 filter.py <<'DOC' | bash" "python3 -c 'pass'; bash <<'DOC'"; do
     _wc1532_destinations "write after a heredoc with an apostrophe ($_wc1532_reader)" "$WC_MAIN" \
@@ -15107,7 +15139,8 @@ _wtc1023_check "#1224: control: an escaped dollar then a free one opens the span
 
 # Probe the production reader directly. Each line before the last establishes
 # shell context. The last << on the final line is the candidate under test.
-_wtc1023_reader=$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+_wtc1023_reader="$(sed -n "/^_ESCAPE_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')
+$(sed -n "/^_MASKHEREDOC_AWK='/,/^'$/p" "$GUARD" | sed '1d;$d')"
 _wtc1023_read() { # description, input, expected delimiter, expected quote flag
     local actual expected="$3|$4" status=0
     actual=$(printf '%s\n' "$2" | awk "$_wtc1023_reader"'

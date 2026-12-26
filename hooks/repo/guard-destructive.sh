@@ -8300,7 +8300,7 @@ mktemp_scan_text_ensure() {
     _MKTEMP_SCAN_DONE=1
     COMMAND_MKTEMP_SCAN="$COMMAND_NO_LITERAL_TEXT"
     if [[ "$COMMAND_MKTEMP_SCAN" == *"<<"* ]]; then
-        COMMAND_MKTEMP_SCAN=$(printf '%s' "$COMMAND_MKTEMP_SCAN" | awk "$_MASKHEREDOC_AWK"'
+        COMMAND_MKTEMP_SCAN=$(printf '%s' "$COMMAND_MKTEMP_SCAN" | awk "$_ESCAPE_AWK$_MASKHEREDOC_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
         END { printf "%s", mask_heredoc_bodies(buf) }') || COMMAND_MKTEMP_SCAN=""
     fi
@@ -11108,48 +11108,23 @@ function reads_program(base, toks, j, m,   k, t, i, c, ended, takes, prog, value
     }
     return 1
 }
-# Whether the shell named by toks[j] can parse its standard input as commands.
-# It cannot when literal text says what runs instead: a command string that
-# names no interpreter (`bash -c :`), or a script file the rest of the line
-# does not also name (`bash ./report.sh`). Its input is then data for that
-# command, as it is for any other reader. Everything unproven counts as yes.
-function shell_reads_stdin(line, seg, base, toks, j, m,   k, t, n, w, text, SQ, DQ) {
-    SQ = sprintf("%c", 39)
-    DQ = sprintf("%c", 34)
-    # xargs turns its input into the arguments, so it can supply either one.
-    if (seg ~ /xargs|\/dev\/(stdin|fd)|\/proc\//) return 1
-    k = j + 1
-    if (base !~ /^(eval|source|\.)$/) {
-        for (; k <= m && toks[k] ~ /^[-+]/; k++) {
-            if (toks[k] ~ /^--(norc|noprofile|posix|login)$/) continue
-            if (toks[k] !~ /^[-+][A-Za-z]+$/ || toks[k] ~ /s/) return 1
-            if (toks[k] ~ /^-.*c/) { base = "eval"; k++; break }
-            if (toks[k] ~ /[oO]$/) k++
+# A literal command string or script name alone says nothing about where its
+# stdin goes. Exempt only command strings with known data-only behavior.
+function shell_stdin_is_data(seg, base, toks, j, m,   k, cmd) {
+    if (base !~ /^(bash|sh|zsh|dash|ksh)$/ || seg ~ /xargs/) return 0
+    for (k = j + 1; k < m; k++) {
+        if (toks[k] ~ /^-[efux]*c$/) {
+            # Match the whole literal, retaining the distinction between
+            # shell quoting and quote characters inside the command string.
+            cmd = toks[k + 1]
+            if (cmd == ":" || cmd == "\047:\047" || cmd == "\":\"") return 1
+            cmd = cmd " " toks[k + 2]
+            return cmd == "\047wc -l\047" || cmd == "\"wc -l\""
         }
+        if (toks[k] ~ /^-[efux]*o$/ && toks[k + 1] ~ /^[A-Za-z_]+$/) k++
+        else if (toks[k] !~ /^-[efux]+$|^--(norc|noprofile|posix)$/) break
     }
-    if (base == "eval") {
-        if (k > m || toks[k] ~ /[<>]/) return 1
-        for (; k <= m; k++) text = text " " toks[k]
-        gsub("[" SQ DQ "]", "", text)
-        if (text ~ /[[$`\\*?{]/) return 1
-        return text ~ /(^|[ \t;&|(!=\/])((ba|z|da|k|mk|a|fi|c|tc)?sh|eval|source|python[0-9.]*|perl|ruby|node|nodejs)([^A-Za-z0-9_.-]|$)/ ||
-               text ~ /(^|[ \t;&|(!])[.][ \t]/
-    }
-    for (; k <= m; k++) {
-        t = toks[k]
-        # A quoted or escaped blank splits one word into several tokens here.
-        if (gsub("[" SQ DQ "]", "", t) % 2 || t ~ /\\/) return 1
-        if (t ~ /[<>]/) {
-            if (t ~ /[<>&|-]$/ && gsub("[" SQ DQ "]", "", toks[++k]) % 2) return 1
-            continue
-        }
-        if (t !~ /^[A-Za-z0-9_.\/~+@%,:][A-Za-z0-9_.\/~+@%,:=-]*$/) return 1
-        sub(/^.*\//, "", t)
-        n = split(line, w, /[^A-Za-z0-9_.+-]+/)
-        for (k = j = 0; k++ < n; ) j += (w[k] == t)
-        return j > 1
-    }
-    return 1
+    return 0
 }
 # With p, the offset of a heredoc on the line, only the commands that can
 # receive its body count, and "mixed" reports both kinds of interpreter.
@@ -11205,7 +11180,7 @@ function interpreter_opener_kind(line, p,   n, segs, i, seg, m, toks, j, base, k
         # body scanned exactly as before (the original #5351 behavior, no
         # change here).
         if (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.)$/) {
-            if (p && !shell_reads_stdin(line, seg, base, toks, j, m)) continue
+            if (p && shell_stdin_is_data(seg, base, toks, j, m)) continue
             kind = "shell"
         }
         # STRUCTURED (non-shell) interpreters -- python/perl/ruby/node -- hand
@@ -11416,16 +11391,39 @@ function _hd_command(text,   n, w, words) {
             "print|puts|say|p|pp|die|warn|lambda|del|delete|const|let|var|my|our|local|new|typeof|void|eq|ne|lt|gt|le|ge|cmp"
     return w[n - 1] !~ ("(^|[^A-Za-z0-9_$./-])(" words ")$") && w[n] !~ ("^(" words ")$")
 }
-# Whether the `>` that follows PRE in program source compares two values. What
-# precedes it is then one value, alone or after an operator, a bracket or a
-# keyword (`if p > "./a"`). A shell write has a command there (`echo x`,
-# `{ echo x; }`), or no value at all (`:`). An open quote is not decided here.
-function _hd_compares(pre,   SQ, DQ, s, len, inner, last) {
+# Collapse quoted strings before examining operators or grouping characters.
+function _hd_source_values(pre,   SQ, DQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     gsub(/\\./, "_", pre)
     gsub(DQ "[^" DQ "]*" DQ "|" SQ "[^" SQ "]*" SQ, "_", pre)
-    if (pre ~ ("[" SQ DQ "]")) return 0
+    return pre
+}
+# A leading comparison operator can take its left operand from a preceding
+# line within a grouped expression, or across an explicit line continuation.
+function _hd_next_source_line(line, ctx,   brackets, opened, closed, continued) {
+    line = _hd_source_values(line)
+    sub(/[ \t]*#.*/, "", line)
+    if (line ~ /^[ \t]*$/) {
+        if (!ctx["depth"]) ctx["left"] = ""
+        return
+    }
+    if (line ~ /["\047]/) { ctx["depth"] = 0; ctx["left"] = ""; return }
+    brackets = line
+    opened = gsub(/[[(]/, "", brackets)
+    closed = gsub(/[])]/, "", brackets)
+    ctx["depth"] += opened - closed
+    if (ctx["depth"] < 0) ctx["depth"] = 0
+    continued = sub(/\\[ \t]*$/, "", line)
+    ctx["left"] = (ctx["depth"] || continued) ? ctx["left"] " " line : ""
+}
+# Whether the `>` that follows PRE in program source compares two values. What
+# precedes it is then one value, alone or after an operator, a bracket or a
+# keyword (`if p > "./a"`). A shell write has a command there (`echo x`,
+# `{ echo x; }`), or no value at all (`:`). An open quote is not decided here.
+function _hd_compares(pre,   s, len, inner, last) {
+    pre = _hd_source_values(pre)
+    if (pre ~ /["\047]/) return 0
     sub(/[ \t]+$/, "", pre)
     # Reduce each bracketed part to one value, the innermost first.
     while (match(pre, /[\[({][^\]\[(){}]*[\])}]/)) {
@@ -11448,31 +11446,78 @@ function _hd_compares(pre,   SQ, DQ, s, len, inner, last) {
 # any other operand becomes a separator, and so does one that compares a value
 # with a quoted path or with `$NAME/x`. TEXT is set inside a triple-quoted
 # string, which holds what the program may print, so every path counts there.
-function _program_shell_view(line, MASKC, text,   path, qc, out, pre, rest, s, len) {
+function _program_shell_view(line, raw, live, MASKC, text, left,   path, qc, out, pre, rest, s, len, token, tokens, operand) {
     qc = sprintf("%c%c", 39, 34)
     path = "([.][.]?/|~/|/[A-Za-z0-9_.~$-]|[$][{]?[A-Za-z_][A-Za-z0-9_]*[}]?/[A-Za-z_.])"
     if (line ~ /^[ \t]*(#|\/\/)/ || line !~ ("(^|[ \t(=>:,;|&" qc "])" path) ||
-        line ~ /^[ \t]*[A-Za-z_][A-Za-z0-9_.]*[ \t]+[-+*\/|&%]?=[ \t]/) {
-        gsub(/./, MASKC, line)
-        return line
-    }
-    while (match(line, />+/)) {
+        line ~ /^[ \t]*[A-Za-z_][A-Za-z0-9_.]*[ \t]+[-+*\/|&%]?=[ \t]/) return live
+
+    # Inspect source tokens only. Copy other bytes from RAW so quotes and
+    # redirections inside a shell expansion reach the write scanner intact.
+    tokens = (_hd_open_quote(line, "") == "" ? ">+" : ">+|[" qc "]")
+    while (match(line, tokens)) {
         s = RSTART
         len = RLENGTH
         rest = substr(line, s + len)
+        token = substr(line, s, len)
         pre = pre substr(line, 1, s - 1)
-        if (rest ~ ("^[|&]?[ \t]*[" qc "]?" path) &&
-            (text != "" || rest !~ ("^[ \t]*[" qc "$]") || !_hd_compares(pre)))
-            out = out substr(line, 1, s + len - 1)
-        else
-            out = out substr(line, 1, s - 1) ";" MASKC " "
-        pre = pre substr(line, s, len)
+        operand = (pre ~ /^[ \t]*$/ ? left : pre)
+        out = out substr(raw, 1, s - 1)
+        if (token !~ /^>/) out = out " "   # unmatched quote in source prose
+        else if (rest ~ ("^[|&]?[ \t]*[" qc "]?" path) &&
+                 (text != "" || rest !~ ("^[ \t]*[" qc "$]") || !_hd_compares(operand)))
+            out = out token
+        else out = out ";" MASKC " "
+        pre = pre token
         line = rest
+        raw = substr(raw, s + len)
     }
-    out = out line
-    # An apostrophe in prose must not hide the rest of the line.
-    if (_hd_open_quote(out, "") != "") gsub("[" qc "]", " ", out)
-    return out
+    return out raw
+}
+# Keep two aligned views of an unquoted program body. At a live expansion
+# the source sees a value and the shell sees the original bytes, including
+# the closing delimiter. subst_depth handles nested quotes and multiple lines.
+function _mask_program_body(lines, from, to, body, quoted, mask,   depths, expand, j, first, raw, source, live, k, p, c, quote, ctx, view, parts) {
+    expand = !quoted && (index(body, "$(") || index(body, sprintf("%c", 96)))
+    if (expand) subst_depth(body, depths)
+    ctx["left"] = ""
+    ctx["depth"] = 0
+    for (j = from; j < to; j++) {
+        first = j
+        raw = lines[j]
+        if (expand) {
+            # Classify both ends of a multiline expansion in the same view.
+            while (j + 1 < to && depths[p + length(raw) + 1]) raw = raw "\n" lines[++j]
+            source = live = ""
+            for (k = 1; k <= length(raw); k++) {
+                c = substr(raw, k, 1)
+                ++p
+                if (depths[p] || (p > 1 && depths[p - 1])) {
+                    source = source "_"
+                    # In the shell-only view the result is data. Quote the
+                    # expansion as a word so its close never joins a target.
+                    if (p == 1 || !depths[p - 1]) live = live " \""
+                    live = live c
+                    if (!depths[p]) live = live "\" "
+                } else {
+                    source = source c; live = live mask
+                }
+            }
+            p++  # newline between physical lines
+        } else {
+            source = live = raw
+            gsub(/./, mask, live)
+        }
+        view = _program_shell_view(source, raw, live, mask, quote, ctx["left"])
+        if (first == j) lines[j] = view
+        else {
+            split(view, parts, "\n")
+            for (k = first; k <= j; k++) lines[k] = parts[k - first + 1]
+        }
+        if (quote == "") _hd_next_source_line(source, ctx)
+        quote = _hd_long_string(source, quote)
+        if (quote != "") { ctx["depth"] = 0; ctx["left"] = "" }
+    }
 }
 # Same closed-block detection as mask_heredoc_bodies(), but SKIPS masking
 # (leaves the body visible) for any block whose opener is interpreter-fed
@@ -11555,7 +11600,7 @@ function _heredoc_mark_live_lines(lines, from, to,   j, line, n, k, c, BTC) {
         }
     }
 }
-function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, quote, start) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, kind, hasmarker, first, start) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = _hd_split(s, lines, start)
     if (nl == 0) return ""
@@ -11604,23 +11649,13 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, gh_body, heredocs,  
             } else if (shell_only && (kind == "structured" || kind == "mixed" || kind == "program")) {
                 bodytext = ""
                 for (j = i + 1; j < closeat; j++)
-                    bodytext = (bodytext == "" ? lines[j] : bodytext "\n" lines[j])
+                    bodytext = bodytext (j == i + 1 ? "" : "\n") lines[j]
                 hasmarker = structured_body_has_write_marker(bodytext)
                 if (kind != "structured") {
                     # Keep the shell view and the structured write check. The
                     # outer shell runs a live substitution in either view.
-                    if (kind == "program") {
-                        delete _HBEF_LIVE
-                        _HBEF_DEPTH = 0
-                        _HBEF_BTOPEN = 0
-                        if (!delim_quoted) _heredoc_mark_live_lines(lines, i + 1, closeat)
-                        quote = ""
-                        for (j = i + 1; j < closeat; j++) {
-                            body = lines[j]
-                            if (!_HBEF_LIVE[j]) lines[j] = _program_shell_view(body, MASKC, quote)
-                            quote = _hd_long_string(body, quote)
-                        }
-                    }
+                    if (kind == "program")
+                        _mask_program_body(lines, i + 1, closeat, bodytext, delim_quoted, MASKC)
                     if (hasmarker) lines[i + 1] = "> __loom_opaque_heredoc_write__\n" lines[i + 1]
                 } else if (hasmarker) {
                     first = 1
@@ -11738,7 +11773,7 @@ function mask_unquoted_cat_heredoc_bodies(s, orig,   out, lines, nl, i, j, line,
 # Read the original command separately so prior redactions cannot hide a
 # later interpreter. Streaming both inputs also avoids argv/env size limits.
 mask_scan_heredocs() {
-    printf '%s' "$1" | awk -v mode="$3" "$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
+    printf '%s' "$1" | awk -v mode="$3" "$_ESCAPE_AWK$_MASKHEREDOC_AWK$_MASKHEREDOC_UNQUOTED_AWK"'
         FILENAME != "-" { orig = orig (FNR > 1 ? "\n" : "") $0; next }
         { buf = buf (FNR > 1 ? "\n" : "") $0 }
         END {
