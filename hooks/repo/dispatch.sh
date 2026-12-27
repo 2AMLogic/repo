@@ -104,7 +104,17 @@ version_older() {
     return 1
 }
 
-HOOK_DIR="$HERE/../skills/repo/hooks"
+# An Antigravity SessionStart resolves the channel to its version tree once, so
+# the VERSION read, the hook checks and the dispatch cannot straddle a channel
+# activation. Diagnostics keep naming the channel.
+TREE="$HERE/.."
+if [[ "$AGY" == true && "$EVENT" == SessionStart ]]; then
+    TREE="$(CDPATH= cd -P -- "$HERE/.." 2>/dev/null && pwd -P)" || {
+        echo "Repo Skills: cannot resolve the channel's version tree from $HERE." >&2
+        exit 2
+    }
+fi
+HOOK_DIR="$TREE/skills/repo/hooks"
 if [[ "$EVENT" == PreToolUse ]]; then
     HOOK="$HOOK_DIR/guard-destructive.sh"
     DESCRIPTION="the destructive-command guard"
@@ -128,7 +138,7 @@ if [[ "$EVENT" == PreToolUse ]]; then
 fi
 
 # SessionStart.
-CHANNEL_VERSION="$(tr -d '[:space:]' 2>/dev/null <"$HERE/../VERSION")" || CHANNEL_VERSION=""
+CHANNEL_VERSION="$(tr -d '[:space:]' 2>/dev/null <"$TREE/VERSION")" || CHANNEL_VERSION=""
 if [[ "$AGY" == true ]]; then
     [[ -n "$CHANNEL_VERSION" ]] || fail_closed "the Antigravity channel is missing a readable VERSION"
     HOOK="$HOOK_DIR/agy-handoff.sh"

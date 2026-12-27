@@ -620,6 +620,19 @@ assert_contains "swap around the read: the checked file is inlined" "$HOOK_OUT" 
 assert_not_contains "swap around the read: the other file is not" "$HOOK_OUT" "race-secret-sentinel"
 
 # ---------------------------------------------------------------------------
+# Lookup permission on .claude/ is enough to open the note by name: a parent
+# that cannot be listed must not hide it. (Root passes this either way.)
+R="$(make_repo lookup-only)"
+printf 'lookup-only-note\n' > "$R/.claude/handoff.md"
+chmod 0300 "$R/.claude"
+run_hook "$R" startup
+assert_contains "lookup-only .claude/: the note is inlined" "$HOOK_OUT" "lookup-only-note"
+HOOK_OUT=$(jq -nc --arg w "$R" '{cwd:$w, source:"startup"}' \
+    | LOOM_ROLE= REPO_HANDOFF_SIBLING_ROOT= REPO_HANDOFF_POINTER_ONLY=1 bash "$HOOK" 2>/dev/null)
+assert_contains "lookup-only .claude/: pointer mode announces the note" "$HOOK_OUT" "$R/.claude/handoff.md"
+chmod 0700 "$R/.claude"
+
+# ---------------------------------------------------------------------------
 echo ""
 echo "-- silent no-op paths --"
 # ---------------------------------------------------------------------------

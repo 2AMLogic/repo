@@ -2,7 +2,9 @@
 # Managed Antigravity SessionStart entry. Copy installs can pin either sibling
 # independently. Probe both with empty stdin before giving the bridge an event.
 set -u
-dir="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 1
+# Resolve once, physically: the probes and the dispatch below must reach the
+# same files even if a linked channel is re-pointed while this script runs.
+dir="$(CDPATH= cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)" || exit 1
 
 mode="${1:-}"
 unavailable() {

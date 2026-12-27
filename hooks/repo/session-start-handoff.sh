@@ -316,9 +316,24 @@ directory = os.path.join(root, ".claude")
 name = "handoff.md"
 
 
+def open_directory():
+    # Only lookup in the directory is needed, so do not require permission to
+    # list it: O_PATH on Linux, O_SEARCH on macOS.
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if hasattr(os, "O_PATH"):
+        return os.open(directory, os.O_PATH | flags)
+    try:
+        return os.open(directory, os.O_RDONLY | flags)
+    except PermissionError:
+        if sys.platform != "darwin":
+            raise
+        # O_SEARCH is O_EXEC | O_DIRECTORY; not every Python exports either.
+        return os.open(directory, getattr(os, "O_EXEC", 0x40000000) | flags)
+
+
 def pending_note():
     # This short-lived process owns both descriptors until it exits.
-    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    parent = open_directory()
     parent_stat = os.fstat(parent)
     info = os.stat(name, dir_fd=parent, follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode) or not os.access(name, os.R_OK, dir_fd=parent):

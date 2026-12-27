@@ -230,6 +230,39 @@ if [[ -x "$BRIDGE" ]]; then
     assert_eq "relative sibling root from .agents yields the same pointer as the absolute root" \
         "$MIXED_OUT" "$REL_OUT"
 
+    # A linked channel activated between the protocol probes and the dispatch
+    # must not change which release runs: version 1's probe re-points the
+    # channel at version 2, whose bridge is a legacy one.
+    FLIP="$SCRATCH/channel-flip/repo"
+    for _v in 1 2; do
+        mkdir -p "$FLIP/versions/$_v/hooks" "$FLIP/versions/$_v/skills/repo/hooks"
+        printf '%s.0.0\n' "$_v" > "$FLIP/versions/$_v/VERSION"
+        cp "$REPO_ROOT/hooks/repo/dispatch.sh" "$FLIP/versions/$_v/hooks/dispatch.sh"
+        cp "$REPO_ROOT/hooks/repo/agy-handoff.sh" "$BRIDGE" \
+            "$REPO_ROOT/hooks/repo/session-start-handoff.sh" "$FLIP/versions/$_v/skills/repo/hooks/"
+    done
+    printf '#!/usr/bin/env bash\necho legacy-release-ran\n' \
+        > "$FLIP/versions/2/skills/repo/hooks/guard-agy-bridge.sh"
+    cat > "$FLIP/versions/1/skills/repo/hooks/session-start-handoff.sh" <<FLIPPING
+#!/usr/bin/env bash
+if [[ "\${1:-}" == --handoff-protocol ]]; then
+    ln -sfn versions/2 "$FLIP/stable"
+    echo handoff-pointer-v1
+    exit 0
+fi
+exec "$REPO_ROOT/hooks/repo/session-start-handoff.sh"
+FLIPPING
+    chmod +x "$FLIP"/versions/*/hooks/*.sh "$FLIP"/versions/*/skills/repo/hooks/*.sh
+    for _entry in skills/repo/hooks/agy-handoff.sh "hooks/dispatch.sh agy:HandoffPointer"; do
+        ln -sfn versions/1 "$FLIP/stable"
+        read -r _script _arg <<<"$_entry"
+        FLIP_OUT="$(cd "$WT_REPO" && jq -nc --arg w "$WT_REPO" '{cwd:$w, hookEventName:"SessionStart"}' \
+            | "${HANDOFF_ENV[@]}" bash "$FLIP/stable/$_script" ${_arg:+"$_arg"} 2>/dev/null)"
+        assert_eq "the probe re-pointed the channel ($_script)" versions/2 "$(readlink "$FLIP/stable")"
+        assert_contains "$_script dispatches to the release it probed" "$FLIP_OUT" "$WT_REPO/.claude/handoff.md"
+        assert_not_contains "$_script does not run the newly activated release" "$FLIP_OUT" "legacy-release-ran"
+    done
+
     # Size does not matter: an oversize note yields the same pointer, with
     # neither its section headers nor the body.
     {
