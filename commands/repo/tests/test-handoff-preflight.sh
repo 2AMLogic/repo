@@ -111,9 +111,12 @@
 #      routed to it, the jq-WRITE-failure terminal state is named, and the
 #      stale-script repair row -- which had no check behind it -- is out of
 #      the "Failing check" table
-#   8  --force proceeds but must correct the step-5 restart block
+#   8  step 5 uses the note delivered in step 4, including under --force
 #   9  the gitignore check and the REPO_HANDOFF_SIBLING_ROOT advisory are
 #      present, and the advisory does not block
+#  9c  the Antigravity branch gets the same check 4: its step-0 block prints
+#      the ignore verdict and only the reader check decides the exit status,
+#      because install.sh writes no such rule (repo#1602)
 #  10  the artifacts handoff.md depends on still exist and still say what it
 #      relies on (the hook, its two matchers, install.sh's wiring function)
 #  11  a linked consumer is recognised from its receipt, 2L accepts only the
@@ -129,6 +132,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/git-fixture.sh"
 git_fixture_scrub_env
 
 HANDOFF="$REPO_ROOT/commands/repo/handoff.md"
+RUNTIMES="$REPO_ROOT/skills/repo/references/handoff-runtimes.md"
 HOOK="$REPO_ROOT/hooks/repo/session-start-handoff.sh"
 INSTALL="$REPO_ROOT/install.sh"
 
@@ -501,13 +505,26 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 8. --force keeps the restart block honest
+# 8. Restart instructions distinguish the new note from any older file.
 # ---------------------------------------------------------------------------
 echo
-echo "-- 8. --force --"
+echo "-- 8. restart instructions --"
 assert_contains "--force is described in step 0" "$PRE_SECTION" '`--force`'
 RESTART_SECTION="$(awk '/^### 5\. Emit the restart block/{f=1} /^## Principles/{f=0} f' "$HANDOFF")"
-assert_contains "step 5 handles the --force case" "$RESTART_SECTION" '--force'
+# The decision must precede the first restart example, including in the
+# guide an Antigravity or Codex operator can read directly.
+RESTART_INTRO="$(awk '/^```/{exit} {print}' <<<"$RESTART_SECTION" | tr '\n' ' ')"
+assert_contains "a chat-only handoff ends before any restart block, even under --force" \
+    "$RESTART_INTRO" 'If step 4 gave the note only in chat, even under `--force`, end with'
+assert_contains "the operator can carry the chat note across sessions" \
+    "$RESTART_INTRO" 'Copy the note above before quitting and paste it into your next session.'
+assert_contains "the restart block requires a successful write of the new note" \
+    "$RESTART_INTRO" 'Only print a restart block after step 4 writes the new note to disk.'
+RUNTIME_RESTART_INTRO="$(awk '/^## Restart block /{f=1} f && /^\|/{exit} f' "$RUNTIMES" | tr '\n' ' ')"
+assert_contains "the Antigravity and Codex restart rows require the new note on disk" \
+    "$RUNTIME_RESTART_INTRO" 'Use these rows only after step 4 writes the new note to disk.'
+assert_contains "step 5 handles a saved note after a forced reader failure" "$RESTART_SECTION" \
+    'Under `--force` past a failed step-0 preflight'
 assert_matches "step 5 says the note will NOT be announced" "$RESTART_SECTION" \
     'NOT be announced|not be announced'
 assert_contains "step 5 tells the operator to read it by hand" "$RESTART_SECTION" \
@@ -544,6 +561,82 @@ assert_matches "--dry-run suppresses the gitignore auto-fix" "$PRE_FLAT" \
     'add nothing|apply no repair'
 assert_not_contains "the gitignore row is no longer a blocking repair row" \
     "$PRE_SECTION" "| \`.claude/handoff.md\` not gitignored |"
+
+# ---------------------------------------------------------------------------
+# 9c. The Antigravity branch gets the same check 4 (repo#1602)
+#
+# Check 4 above is one line the agent runs and reads the exit status of, and
+# the rule is "auto-fixes rather than blocks". The Antigravity reader preflight
+# lives in handoff-runtimes.md as ONE bash block whose exit status step 0
+# calls a blocking failure, and that block opened with
+# `git check-ignore -q .claude/handoff.md || exit 1`. install.sh writes no
+# such rule, so on every fresh install the block exited 1 before it reached
+# its reader check and /repo:handoff stopped there: the only runtime where a
+# missing rule blocked instead of auto-fixing. The verdict is now printed and
+# only the reader check decides the exit status. These pins keep the prose
+# honest; the block itself is run in hooks/repo/tests/test-guard-agy-bridge.sh
+# (6d and 6e), on a fresh install with no pre-seeded .gitignore.
+# ---------------------------------------------------------------------------
+echo
+echo "-- 9c. the Antigravity branch's check 4 (repo#1602) --"
+if [[ -f "$RUNTIMES" ]]; then
+    ok "handoff-runtimes.md exists"
+    RT_BODY="$(cat "$RUNTIMES")"
+    RT_FLAT="$(printf '%s' "$RT_BODY" | tr '\n' ' ' | tr -s ' ')"
+    AGY_BLOCK="$(awk '/^```bash$/ { block = 1; next } block && /^```$/ { exit } block { print }' "$RUNTIMES")"
+    if [[ -n "$AGY_BLOCK" ]]; then
+        ok "the Antigravity preflight block is extractable"
+    else
+        no "the Antigravity preflight block is extractable" "no bash fence in $RUNTIMES"
+    fi
+    assert_not_contains "the Antigravity block no longer exits on an unignored note" \
+        "$AGY_BLOCK" 'check-ignore -q .claude/handoff.md || exit'
+    assert_contains "the Antigravity block prints a check-4 verdict" "$AGY_BLOCK" \
+        'echo "check 4: .claude/handoff.md is not gitignored'
+    assert_contains "the Antigravity block tells a tracked note from an unignored one" "$AGY_BLOCK" \
+        'git ls-files --error-unmatch .claude/handoff.md'
+    assert_matches "only the reader check decides the block's exit status" "$RT_FLAT" \
+        'only the reader check decides the block.s exit status'
+    assert_matches "the Antigravity check 4 auto-fixes like the Claude Code one" "$RT_FLAT" \
+        'check-4 verdict never blocks; it auto-fixes, exactly as check 4 does in the Claude Code path'
+    assert_matches "the guide records that install.sh writes no such rule" "$RT_FLAT" \
+        'install\.sh` writes no `\.claude/handoff\.md` rule'
+    assert_matches "the repair names the entry to add" "$RT_FLAT" \
+        'add a `\.claude/handoff\.md` line to `\.gitignore`'
+    assert_matches "a repeated run adds no duplicate entry" "$RT_FLAT" \
+        'only if that file does not already carry that line'
+    assert_matches "the Antigravity repair is reported, not silent" "$RT_FLAT" \
+        'say that it was added'
+    assert_matches "--dry-run suppresses the Antigravity auto-fix" "$RT_FLAT" \
+        'Under `--dry-run`, report the verdict and add nothing'
+    assert_matches "a tracked note is not made safe by an ignore rule" "$RT_FLAT" \
+        'TRACKED` means the note is already in the index, which no ignore rule can protect: do not add one, report it'
+    assert_contains "a tracked note is left to the operator" "$RT_BODY" \
+        '`git rm --cached .claude/handoff.md` to the operator'
+    assert_matches "the guide rechecks the effective rule after the repair" "$RT_FLAT" \
+        'Then rerun `git check-ignore -q \.claude/handoff\.md`'
+    assert_matches "an overriding rule is named and the disk write withheld" "$RT_FLAT" \
+        'name the winning rule to the operator \(`git check-ignore -v \.claude/handoff\.md`\) and do not write the note to disk'
+    assert_matches "a tracked note is preserved at the write step" "$RT_FLAT" \
+        'step 4 leaves the file as it is and gives the note in the conversation'
+else
+    no "handoff-runtimes.md exists" "not found at $RUNTIMES"
+fi
+# The write decision itself, shared by every runtime: a line in .gitignore is
+# not proof (a later `!` rule can win, and a tracked file ignores no rule), so
+# step 4 asks git immediately before writing and withholds both halves.
+STEP4_FLAT="$(awk '/^### 4\. / { s = 1 } s && /^\*\*What goes in/ { exit } s' "$HANDOFF" | tr '\n' ' ' | tr -s ' ')"
+assert_matches "step 4 checks the effective ignore rule just before writing" "$STEP4_FLAT" \
+    'Just before writing, run `git check-ignore -q` on it'
+assert_matches "step 4 withholds the write for a tracked or overridden note" "$STEP4_FLAT" \
+    'If it fails \(tracked, or a `!` rule wins\), write neither half: say why and give the note in chat'
+# The command's own Antigravity bullet calls a non-zero exit a blocking
+# failure; it must also say the printed verdict is not one, or an agent
+# reading only handoff.md stops on "not gitignored" exactly as before. The
+# command must fit Antigravity's /skill preload cap
+# (hooks/repo/tests/test-install-codex-skill.sh), so its detail lives in the guide.
+assert_matches "step 0's Antigravity bullet says its check-4 line never blocks" "$PRE_SECTION" \
+    'the repair\. Its check-4 line never blocks\.'
 
 # ---------------------------------------------------------------------------
 # 9b. Both spellings of the installed command (repo#789, repo#971)
