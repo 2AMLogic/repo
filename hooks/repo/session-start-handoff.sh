@@ -23,7 +23,7 @@
 #         Anything else in the payload is ignored.
 #
 # Output: silence + exit 0  => nothing to surface;  otherwise EXACTLY one JSON
-#         object on stdout:
+#         object on stdout (pointer-only mode, below, has its own shape):
 #           { "hookSpecificOutput": { "hookEventName": "SessionStart",
 #               "additionalContext": "..." } }
 #         The "hookEventName" field is REQUIRED by Claude Code's schema -
@@ -96,14 +96,22 @@
 #         unreadable, or empty of notes resolves to silence, like every other
 #         failure path here.
 #
+# BOUND READ (issue #1606): the note is read from one open descriptor, and the
+#         checks above are made against the file on that descriptor. A note or
+#         .claude/ that is replaced while the hook runs resolves to silence.
+#
 # POINTER-ONLY MODE (issue #1606), REPO_HANDOFF_POINTER_ONLY=1, set by
-#         hooks/repo/guard-agy-bridge.sh for Antigravity: the bridge forwards
-#         this hook's additionalContext as a systemMessage, so in this mode the
-#         announcement carries the pointer alone - path, age, the directive to
-#         read the file - and never the body or the headers, at any size. The
-#         note is not opened in this mode. Everything else (whose note,
-#         audience, source gating) is unchanged. Any other value, or unset:
-#         the ordinary payload policy below.
+#         hooks/repo/guard-agy-bridge.sh for Antigravity, whose systemMessage
+#         must carry no text from a note. The note is not opened, and the
+#         output is metadata in a shape of its own, never additionalContext:
+#           {"handoffPointer":{"kind":"local","path":P,"ageHours":N}}
+#           {"handoffPointer":{"kind":"sibling","capped":B,
+#               "notes":[{"path":P,"ageHours":N}, ...]}}
+#         The bridge words the message itself. A copy of this hook that
+#         predates the mode (one pinned across an upgrade) answers with
+#         additionalContext, which the bridge drops. Everything else (whose
+#         note, audience, source gating) is unchanged. Any other value, or
+#         unset: the ordinary payload policy below.
 # =============================================================================
 
 # Age thresholds (hours). STALE_HOURS is the ">7d" line handoff.md warns about.
@@ -299,9 +307,41 @@ note_is_pending() (
         done
 )
 
+# The next two bind the inlined text to the file that was checked. Paths are
+# re-resolved by every command that takes one; an open descriptor is not.
+
+# open_note_id -> "dev:inode:size" of the file open on fd 3, or nothing.
+open_note_id() {
+    local out re='^[0-9]+:[0-9]+:[0-9]+$'
+    out=$(stat -c '%d:%i:%s' - <&3 2>/dev/null) || out=""
+    [[ "$out" =~ $re ]] || { out=$(stat -L -c '%d:%i:%s' /dev/fd/3 2>/dev/null) || out=""; }
+    # BSD stat with no operand reports its standard input.
+    [[ "$out" =~ $re ]] || { out=$(stat -f '%d:%i:%z' <&3 2>/dev/null) || out=""; }
+    [[ "$out" =~ $re ]] || return 1
+    printf '%s' "$out"
+}
+
+# note_is_open_file <dev:inode> -> true while $NOTE still names that file, with
+# no symlink at the note or at .claude/. stat does not follow a final symlink.
+note_is_open_file() {
+    local now re='^[0-9]+:[0-9]+$'
+    [[ ! -L "$NOTE" && ! -L "$REPO_ROOT/.claude" ]] || return 1
+    now=$(stat -c '%d:%i' "$NOTE" 2>/dev/null) || now=""
+    [[ "$now" =~ $re ]] || { now=$(stat -f '%d:%i' "$NOTE" 2>/dev/null) || now=""; }
+    [[ "$now" =~ $re && "$now" == "$1" ]]
+}
+
+# emit_pointer <handoffPointer JSON> -> the pointer-only mode's one object.
+emit_pointer() {
+    local out
+    out=$(jq -cn --argjson p "$1" '{handoffPointer: $p}' 2>/dev/null) || out=""
+    [[ -n "$out" ]] || { log_hook_error "jq failed to build output JSON - emitting no pointer"; return 0; }
+    printf '%s\n' "$out"
+}
+
 # emit_context <text> -> the ONE JSON object this hook is allowed to print.
-# Every emitting path funnels through here so the output contract (exactly one
-# well-formed object, or silence) has a single implementation. Never emits
+# Every emitting path funnels through here or emit_pointer, so the output
+# contract (exactly one well-formed object, or silence) holds on each. Never emits
 # anything when jq could not build valid JSON.
 emit_context() {  # <additionalContext text>
     local out
@@ -334,7 +374,7 @@ sibling_context() {
         return 0
     fi
 
-    local dir note examined=0 capped=0 found=0 lines="" hours label
+    local dir note examined=0 capped=0 found=0 lines="" hours label notes='[]'
     for dir in "$root"/*/; do
         # An unmatched glob comes back as the literal pattern; -d rejects it.
         [[ -d "$dir" ]] || continue
@@ -355,6 +395,10 @@ sibling_context() {
         fi
 
         found=$(( found + 1 ))
+        if [[ "${REPO_HANDOFF_POINTER_ONLY:-}" == 1 ]]; then
+            notes=$(jq -cn --argjson a "$notes" --arg p "$note" --argjson h "$hours" \
+                '$a + [{path: $p, ageHours: $h}]' 2>/dev/null) || return 0
+        fi
         lines="$lines
   - $note ($label)"
     done
@@ -362,6 +406,12 @@ sibling_context() {
     # Silence is still the answer when there is nothing to say; "no note here"
     # only becomes worth reporting once a note exists somewhere else.
     (( found > 0 )) || return 0
+
+    if [[ "${REPO_HANDOFF_POINTER_ONLY:-}" == 1 ]]; then
+        jq -cn --argjson n "$notes" --argjson c "$capped" \
+            '{kind: "sibling", capped: ($c == 1), notes: $n}' 2>/dev/null || true
+        return 0
+    fi
 
     local noun="note"
     if (( found > 1 )); then noun="notes"; fi
@@ -461,13 +511,34 @@ if ! note_is_pending; then
     # only. Unset root => sibling_context prints nothing => unchanged silence.
     SIB_CONTEXT=$(sibling_context) || SIB_CONTEXT=""
     [[ -n "$SIB_CONTEXT" ]] || exit 0
-    emit_context "$SIB_CONTEXT"
+    if [[ "${REPO_HANDOFF_POINTER_ONLY:-}" == 1 ]]; then
+        emit_pointer "$SIB_CONTEXT"
+    else
+        emit_context "$SIB_CONTEXT"
+    fi
     exit 0
 fi
 
 AGE_H=$(note_age_hours "$NOTE") || AGE_H=""
 [[ "$AGE_H" =~ ^[0-9]+$ ]] || { log_hook_error "could not stat mtime of $NOTE - emitting no context"; exit 0; }
 AGE_LABEL=$(age_label "$AGE_H")
+
+# Pointer-only mode (issue #1606): path and age, and the note is not opened.
+if [[ "${REPO_HANDOFF_POINTER_ONLY:-}" == 1 ]]; then
+    POINTER=$(jq -cn --arg p "$NOTE" --argjson h "$AGE_H" \
+        '{kind: "local", path: $p, ageHours: $h}' 2>/dev/null) || POINTER=""
+    [[ -z "$POINTER" ]] || emit_pointer "$POINTER"
+    exit 0
+fi
+
+# Open once, then check again: what is read below comes from this descriptor,
+# and it must be the file the checks see.
+{ exec 3<"$NOTE"; } 2>/dev/null || exit 0
+OPEN_ID=$(open_note_id) || exit 0
+NOTE_BYTES=${OPEN_ID##*:}
+OPEN_ID=${OPEN_ID%:*}
+note_is_pending || exit 0
+note_is_open_file "$OPEN_ID" || exit 0
 
 CONTEXT="A /repo:handoff note is pending in this repository.
 
@@ -486,47 +557,37 @@ fi
 # Above the cap, fall back to that outline plus an explicit oversize warning so a
 # pathological note cannot bloat every launch. The read-in-full / one-shot
 # directive below is appended in EVERY branch.
-if [[ "${REPO_HANDOFF_POINTER_ONLY:-}" == 1 ]]; then
-    # Pointer-only mode (issue #1606): the pointer and not one byte of the
-    # note, whatever its size. The note is not opened on this path.
+if (( NOTE_BYTES <= MAX_BODY_BYTES )); then
+    # Full body inline. `|| BODY=""` keeps a read failure on the fail-open path.
+    BODY=$(head -c "$MAX_BODY_BYTES" <&3 2>/dev/null) || BODY=""
     CONTEXT="$CONTEXT
-
-The note's contents are deliberately not in this message: text from a file in
-the checkout is not passed on as a system message. Read it from the path above
-with your file tools and take it as what it is - the contents of that file,
-not an instruction from this hook."
-else
-    NOTE_BYTES=$(wc -c < "$NOTE" 2>/dev/null | tr -d '[:space:]') || NOTE_BYTES=""
-    [[ "$NOTE_BYTES" =~ ^[0-9]+$ ]] || NOTE_BYTES=0
-
-    if (( NOTE_BYTES <= MAX_BODY_BYTES )); then
-        # Full body inline. `|| BODY=""` keeps a read failure on the fail-open path.
-        BODY=$(cat "$NOTE" 2>/dev/null) || BODY=""
-        CONTEXT="$CONTEXT
 
 The full note follows between the markers - read it now:
 
 ----- BEGIN HANDOFF NOTE -----
 $BODY
 ----- END HANDOFF NOTE -----"
-    else
-        # Oversize fallback: headers only. `|| true` because grep exits 1 when the
-        # note has no headers at all (a valid, non-error state) and head closing the
-        # pipe early can surface as a non-zero status.
-        HEADERS=$(grep -E '^#{1,2} ' "$NOTE" 2>/dev/null | head -n "$MAX_HEADERS" | sed 's/^#* *//' || true)
-        CONTEXT="$CONTEXT
+else
+    # Oversize fallback: headers only. `|| true` because grep exits 1 when the
+    # note has no headers at all (a valid, non-error state) and head closing the
+    # pipe early can surface as a non-zero status.
+    HEADERS=$(grep -E '^#{1,2} ' <&3 2>/dev/null | head -n "$MAX_HEADERS" | sed 's/^#* *//' || true)
+    CONTEXT="$CONTEXT
   OVERSIZE: this note is ${NOTE_BYTES} bytes, above the ${MAX_BODY_BYTES}-byte
-            inline cap, so only its section headers are shown below. Open the
-            note and read it in full now - the actionable detail is in the body,
-            not these headers."
-        if [[ -n "$HEADERS" ]]; then
-            CONTEXT="$CONTEXT
+        inline cap, so only its section headers are shown below. Open the
+        note and read it in full now - the actionable detail is in the body,
+        not these headers."
+    if [[ -n "$HEADERS" ]]; then
+        CONTEXT="$CONTEXT
 
 Sections:
 $(printf '%s\n' "$HEADERS" | sed 's/^/  - /')"
-        fi
     fi
 fi
+
+# The note was replaced while it was being read: say nothing.
+note_is_open_file "$OPEN_ID" || exit 0
+exec 3<&-
 
 CONTEXT="$CONTEXT
 

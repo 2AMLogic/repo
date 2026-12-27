@@ -5,6 +5,9 @@
 #   3. AGENTS.md REPO-SKILLS marker block in install.sh / resync / uninstall
 #   4. skills/repo/references/*.md copy/sync/uninstall when present
 #   5. commands/repo/handoff.md ANTIGRAVITY_AGENT=1 awareness
+#   6. skills/repo/references/handoff-runtimes.md step-0 preflight block: the
+#      reader check alone decides its exit status; the .claude/handoff.md
+#      ignore verdict is printed and auto-fixes (#1602)
 #
 # Usage: ./hooks/repo/tests/test-guard-agy-bridge.sh
 # Exit code 0 = all tests pass, 1 = failures detected.
@@ -182,6 +185,44 @@ if [[ -x "$BRIDGE" ]]; then
     assert_contains "SessionStart pointer tells the agent to read the file" "$SS_MSG" "Read it from the path above"
     assert_not_contains "SessionStart systemMessage carries no note text (#1606)" "$SS_MSG" "Next: verify bridge"
     assert_not_contains "SessionStart systemMessage carries no note heading (#1606)" "$SS_MSG" "Heading-marker-small-1606"
+
+    # An older hook pinned across an upgrade ignores the pointer-only flag and
+    # answers with the note in additionalContext. The bridge forwards none of
+    # it, nor any other answer that is not a well-formed pointer.
+    MIXED="$SCRATCH/mixed-version-bridge"
+    mkdir -p "$MIXED"
+    cp "$BRIDGE" "$MIXED/guard-agy-bridge.sh"
+    mixed_answer() {  # <hook stdout> -> the bridge's output
+        printf '%s' "$1" > "$MIXED/answer"
+        printf '#!/usr/bin/env bash\ncat >/dev/null\ncat "$(dirname "$0")/answer"\n' \
+            > "$MIXED/session-start-handoff.sh"
+        chmod +x "$MIXED/session-start-handoff.sh"
+        jq -nc --arg w "$WT_REPO" '{cwd:$w, hookEventName:"SessionStart"}' \
+            | bash "$MIXED/guard-agy-bridge.sh" 2>/dev/null
+    }
+    assert_eq "a legacy hook's additionalContext is not forwarded (#1606)" "{}" \
+        "$(mixed_answer '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"legacy-note-body"}}')"
+    for _bad in \
+        '{"handoffPointer":"legacy-note-body"}' \
+        '{"handoffPointer":{"kind":"local","path":"legacy-note-body","ageHours":0}}' \
+        '{"handoffPointer":{"kind":"local","path":"/r\nbody/.claude/handoff.md","ageHours":0}}' \
+        '{"handoffPointer":{"kind":"local","path":"/r/.claude/handoff.md","ageHours":"body"}}' \
+        '{"handoffPointer":{"kind":"sibling","notes":[{"path":"body","ageHours":0}]}}'; do
+        assert_eq "a malformed pointer emits {}: $_bad" "{}" "$(mixed_answer "$_bad")"
+    done
+    MIXED_OUT="$(mixed_answer '{"handoffPointer":{"kind":"local","path":"/r/.claude/handoff.md","ageHours":200,"extra":"legacy-note-body"}}')"
+    assert_contains "a valid pointer is worded with path and stale age" "$MIXED_OUT" "8d old, STALE"
+    assert_not_contains "fields outside the pointer are not forwarded" "$MIXED_OUT" "legacy-note-body"
+    MIXED_OUT="$(mixed_answer '{"handoffPointer":{"kind":"sibling","capped":false,"notes":[{"path":"/s/.claude/handoff.md","ageHours":3}]}}')"
+    assert_contains "a sibling pointer is announced" "$MIXED_OUT" "/s/.claude/handoff.md (3h old)"
+    SIB_ROOT="$SCRATCH/bridge-siblings"
+    git_fixture_init "$SIB_ROOT/here" 2>/dev/null || git init -q "$SIB_ROOT/here"
+    mkdir -p "$SIB_ROOT/there/.claude"
+    printf 'sibling-note-body\n' > "$SIB_ROOT/there/.claude/handoff.md"
+    MIXED_OUT="$(jq -nc --arg w "$SIB_ROOT/here" '{cwd:$w, hookEventName:"SessionStart"}' \
+        | "${HANDOFF_ENV[@]}" REPO_HANDOFF_SIBLING_ROOT="$SIB_ROOT" bash "$BRIDGE" 2>/dev/null)"
+    assert_contains "the matched hook's sibling scan still reaches agy" "$MIXED_OUT" "there/.claude/handoff.md"
+    assert_not_contains "the sibling announcement carries no note text" "$MIXED_OUT" "sibling-note-body"
 
     # Size does not matter: an oversize note yields the same pointer, with
     # neither its section headers nor the body.
@@ -974,7 +1015,58 @@ assert_eq "preflight fails for a disabled hook definition" "fail" \
 assert_eq "preflight fails when the referenced command is missing" "fail" \
     "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"./missing/guard-agy-bridge.sh"}]}}')"
 : > "$T_PF/.gitignore"
-assert_eq "preflight fails with a reader if the note is not ignored" "fail" "$(preflight "$_wiring")"
+assert_eq "preflight passes with a reader when the note is not ignored (check 4 never blocks, #1602)" "pass" "$(preflight "$_wiring")"
+assert_eq "an unignored note does not mask a missing reader" "fail" "$(preflight '{}')"
+assert_eq "an unignored note does not mask a disabled entry" "fail" \
+    "$(preflight '{"repo-skills-handoff":{"enabled":false,"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}')"
+
+# 6e. check 4 reports and auto-fixes; it never decides the exit status (#1602).
+# install.sh writes no .claude/handoff.md rule, so the block used to exit 1 on
+# every fresh install before reaching its reader check — the only runtime
+# where a missing rule blocked instead of auto-fixing.
+pf_run() { (cd "$1" && bash "$PF_BLOCK" </dev/null 2>&1); }
+T_FRESH="$(new_target agy-preflight-fresh)"
+install_into "$T_FRESH" >/dev/null
+git -C "$T_FRESH" check-ignore -q .claude/handoff.md
+assert_eq "a fresh install leaves .claude/handoff.md unignored" "1" "$?"
+FRESH_OUT="$(pf_run "$T_FRESH")"
+assert_eq "the published block passes on a fresh install with no ignore rule" "0" "$?"
+assert_contains "the block reports the missing ignore rule" "$FRESH_OUT" \
+    "check 4: .claude/handoff.md is not gitignored"
+printf '.claude/handoff.md\n' >> "$T_FRESH/.gitignore"
+git -C "$T_FRESH" check-ignore -q .claude/handoff.md
+assert_eq "the entry the guide's repair adds makes check-ignore succeed" "0" "$?"
+FRESH_OUT="$(pf_run "$T_FRESH")"
+assert_eq "the block still passes after the repair" "0" "$?"
+assert_contains "the block reports the note as gitignored after the repair" "$FRESH_OUT" \
+    "check 4: .claude/handoff.md is gitignored"
+assert_not_contains "a repaired rule is not reported missing again" "$FRESH_OUT" "not gitignored"
+# A tracked note is in the index already: no ignore rule protects it, and the
+# verdict must not call it safe.
+mkdir -p "$T_FRESH/.claude"
+printf '# Handoff\n' > "$T_FRESH/.claude/handoff.md"
+git -C "$T_FRESH" add -f .claude/handoff.md
+FRESH_OUT="$(pf_run "$T_FRESH")"
+assert_eq "a tracked note does not block the reader check" "0" "$?"
+assert_contains "a tracked note is not reported as safe" "$FRESH_OUT" \
+    "check 4: .claude/handoff.md is TRACKED"
+# The step-4 write gate is `git check-ignore -q`: it must stay failing for a
+# tracked note even with the entry present, and for an entry a `!` rule beats.
+git -C "$T_FRESH" check-ignore -q .claude/handoff.md
+assert_eq "the write gate fails for a tracked note despite the entry" "1" "$?"
+git -C "$T_FRESH" rm -q --cached .claude/handoff.md
+printf '!.claude/*.md\n' >> "$T_FRESH/.gitignore"
+FRESH_OUT="$(pf_run "$T_FRESH")"
+assert_contains "an overridden entry is not reported as safe" "$FRESH_OUT" \
+    "check 4: .claude/handoff.md is not gitignored"
+git -C "$T_FRESH" check-ignore -q .claude/handoff.md
+assert_eq "the write gate fails when a later rule overrides the entry" "1" "$?"
+assert_contains "check-ignore -v names the overriding rule" \
+    "$(git -C "$T_FRESH" check-ignore -v .claude/handoff.md)" '!.claude/*.md'
+# The verdict is a report, not a pass: with no reader the block still fails.
+printf '{}\n' > "$T_FRESH/.agents/hooks.json"
+pf_run "$T_FRESH" >/dev/null
+assert_eq "a fresh install with no reader still fails the preflight" "1" "$?"
 
 # Run the exact hook commands from the linked consumer's .agents directory.
 printf '.claude/handoff.md\n' > "$T_L1/.gitignore"
@@ -990,7 +1082,7 @@ run_linked_hook() { # <command> <payload>
     (cd "$T_L1/.agents" && "${HANDOFF_ENV[@]}" sh -c "$1" <<<"$2")
 }
 linked_preflight() {
-    (cd "$T_L1" && bash "$PF_BLOCK")
+    (cd "$T_L1" && bash "$PF_BLOCK" </dev/null)
 }
 LINK_ERR="$SCRATCH/linked-hook.err"
 assert_eq "linked guard dispatches a harmless command as Antigravity JSON" '{"decision":"allow"}' \
@@ -1002,8 +1094,18 @@ assert_contains "linked SessionStart announces the note's path in Antigravity fo
     "$LINK_MSG" "$T_L1/.claude/handoff.md"
 assert_not_contains "linked SessionStart carries no note text (#1606)" \
     "$LINK_MSG" "Next: verify linked dispatch"
-linked_preflight
+LINK_PF_OUT="$(linked_preflight 2>/dev/null)"
 assert_eq "preflight accepts the installed linked dispatcher" "0" "$?"
+assert_contains "preflight reports the linked consumer's ignored note" "$LINK_PF_OUT" \
+    "check 4: .claude/handoff.md is gitignored"
+# A linked install leaves .gitignore alone, so its note is unignored until the
+# operator adds the entry: the reader check must pass regardless.
+: > "$T_L1/.gitignore"
+LINK_PF_OUT="$(linked_preflight 2>/dev/null)"
+assert_eq "preflight accepts a linked consumer whose note is not ignored" "0" "$?"
+assert_contains "preflight reports the linked consumer's unignored note" "$LINK_PF_OUT" \
+    "check 4: .claude/handoff.md is not gitignored"
+printf '.claude/handoff.md\n' > "$T_L1/.gitignore"
 
 LINK_META="$T_L1/.repo/install-metadata.json"
 cp "$LINK_META" "$SCRATCH/link-meta.original"

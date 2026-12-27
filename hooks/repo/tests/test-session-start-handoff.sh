@@ -487,39 +487,24 @@ else
 fi
 LINES=$(printf '%s' "$HOOK_OUT" | grep -c . || true)
 assert_eq        "pointer: exactly one output line"          "1" "$LINES"
-CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
-assert_contains  "pointer: names the note path"              "$CTX" "$FRESH/.claude/handoff.md"
-assert_contains  "pointer: reports age"                      "$CTX" "just now"
-assert_contains  "pointer: says the contents are left out"   "$CTX" "not in this message"
-assert_contains  "pointer: directive present"                "$CTX" "Read the note in full before doing anything else"
-assert_contains  "pointer: conditions deletion on operator session" "$CTX" "If you are the operator's interactive session"
-assert_contains  "pointer: instructs role agents not to delete" "$CTX" "do NOT act on this"
-# Not one byte of the note: title, prose, section header.
-assert_not_contains "pointer: title header never carried"   "$CTX" "Handoff — 2026-07-27"
-assert_not_contains "pointer: body prose never carried"     "$CTX" "PR #41 awaits review"
-assert_not_contains "pointer: section headers never carried" "$CTX" "In-flight — resolve before anything else"
-assert_not_contains "pointer: no inline body markers"       "$CTX" "BEGIN HANDOFF NOTE"
+assert_eq        "pointer: metadata only, in a shape of its own" \
+    "$(jq -nc --arg p "$FRESH/.claude/handoff.md" '{handoffPointer:{kind:"local",path:$p,ageHours:0}}')" \
+    "$(printf '%s' "$HOOK_OUT" | jq -c . 2>/dev/null)"
 
 run_hook_pointer "$FRESH" resume 1
-CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
-assert_contains  "pointer: fires on resume too"             "$CTX" "$FRESH/.claude/handoff.md"
+assert_contains  "pointer: fires on resume too" "$HOOK_OUT" "$FRESH/.claude/handoff.md"
 
-# Size is irrelevant: an oversize note gets the same pointer, with neither
-# the outline nor the oversize warning.
+# Size is irrelevant: an oversize note gets the same pointer.
 run_hook_pointer "$MANY" startup 1
-assert_eq        "pointer oversize: exit 0"                 "0" "$HOOK_EXIT"
-CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
-assert_contains  "pointer oversize: names the note path"    "$CTX" "$MANY/.claude/handoff.md"
-assert_not_contains "pointer oversize: no headers outline"  "$CTX" "Section 1"
-assert_not_contains "pointer oversize: no oversize warning" "$CTX" "OVERSIZE"
-assert_not_contains "pointer oversize: no body"             "$CTX" "body-line-1"
+assert_eq        "pointer oversize: exit 0" "0" "$HOOK_EXIT"
+assert_eq        "pointer oversize: the same three fields" "ageHours,kind,path" \
+    "$(printf '%s' "$HOOK_OUT" | jq -r '.handoffPointer | keys | join(",")' 2>/dev/null)"
 
-# Staleness is part of the pointer.
+# Age is part of the pointer.
 set_mtime_ago "$AGED/.claude/handoff.md" -8d "8 days ago"
 run_hook_pointer "$AGED" startup 1
-CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
-assert_contains  "pointer stale: age label"                 "$CTX" "8d old"
-assert_contains  "pointer stale: flagged STALE"             "$CTX" "STALE"
+assert_eq        "pointer stale: age in hours" "true" \
+    "$(printf '%s' "$HOOK_OUT" | jq '.handoffPointer.ageHours >= 168' 2>/dev/null)"
 
 # A shipped note is not announced in this mode either.
 run_hook_pointer "$TRACKED" startup 1
@@ -539,6 +524,87 @@ assert_empty     "pointer: LOOM_ROLE session gets no output" "$HOOK_OUT"
 run_hook_pointer "$FRESH" startup 0
 CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
 assert_contains  "pointer=0: the ordinary banner inlines the body" "$CTX" "PR #41 awaits review"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- the inlined bytes come from the file that was checked (#1606) --"
+# ---------------------------------------------------------------------------
+# A PATH shim runs a replacement at a chosen point inside the hook: after the
+# Nth call of one command (or, with a .pre file, before it). git ls-files #1 is the check before the open, #2
+# the check after it; head (small note) and grep (oversize) read the note.
+SHIMS="$SCRATCH/race-shims"
+mkdir -p "$SHIMS"
+for _cmd in git head grep; do
+    cat > "$SHIMS/$_cmd" <<SHIM
+#!/usr/bin/env bash
+if [[ -f "\$RACE_DIR/$_cmd.pre" ]]; then . "\$RACE_DIR/$_cmd.pre"; rm -f "\$RACE_DIR/$_cmd.pre"; fi
+"$(command -v "$_cmd")" "\$@"
+rc=\$?
+if [[ "$_cmd" != git || " \$* " == *" ls-files "* ]]; then
+    n=\$(( \$(cat "\$RACE_DIR/$_cmd.count" 2>/dev/null || echo 0) + 1 ))
+    echo "\$n" > "\$RACE_DIR/$_cmd.count"
+    if [[ -f "\$RACE_DIR/$_cmd.\$n" ]]; then . "\$RACE_DIR/$_cmd.\$n"; fi
+fi
+exit \$rc
+SHIM
+    chmod +x "$SHIMS/$_cmd"
+done
+
+RACE_N=0
+race() {  # <label> <note lines> <step> <action> [<step> <action>] ; $R is the repo
+    local label="$1" filler="$2"
+    shift 2
+    RACE_N=$(( RACE_N + 1 ))
+    local R="$(make_repo "race-$RACE_N")" dir="$SCRATCH/race-$RACE_N.ctl" i
+    mkdir -p "$dir" "$R/outside"
+    printf 'race-secret-sentinel\n# race-secret-sentinel\n' > "$R/outside/handoff.md"
+    { printf '# local heading\n'; for (( i = 0; i < filler; i++ )); do
+        printf 'local filler local filler local filler local filler\n'; done
+    } > "$R/.claude/handoff.md"
+    while (( $# )); do
+        printf 'R=%q\n%s\n' "$R" "$2" > "$dir/$1"
+        shift 2
+    done
+    HOOK_OUT=$(jq -nc --arg w "$R" '{cwd:$w, source:"startup"}' \
+        | RACE_DIR="$dir" PATH="$SHIMS:$PATH" LOOM_ROLE= REPO_HANDOFF_SIBLING_ROOT= bash "$HOOK" 2>/dev/null)
+    assert_eq    "$label: exit 0" "0" "$?"
+    assert_empty "$label: silent" "$HOOK_OUT"
+}
+
+# Unreplaced, the shimmed run announces: the silence below is the replacement's.
+R="$(make_repo race-control)"
+printf 'control-note\n' > "$R/.claude/handoff.md"
+mkdir -p "$SCRATCH/race-control.ctl"
+HOOK_OUT=$(jq -nc --arg w "$R" '{cwd:$w, source:"startup"}' \
+    | RACE_DIR="$SCRATCH/race-control.ctl" PATH="$SHIMS:$PATH" LOOM_ROLE= REPO_HANDOFF_SIBLING_ROOT= bash "$HOOK" 2>/dev/null)
+assert_contains "race control: the shimmed hook inlines the note" "$HOOK_OUT" "control-note"
+
+TO_LINK='ln -sf "$R/outside/handoff.md" "$R/.claude/handoff.md"'
+TO_DIRLINK='mv "$R/.claude" "$R/checked" && ln -s "$R/outside" "$R/.claude"'
+TO_FILE='cp "$R/outside/handoff.md" "$R/new" && mv -f "$R/new" "$R/.claude/handoff.md"'
+race "symlink swapped in before the open" 0 git.1 "$TO_LINK"
+race "parent symlinked before the open" 0 git.1 "$TO_DIRLINK"
+race "another file open while the original is checked" 0 \
+    git.1 'mv "$R/.claude/handoff.md" "$R/orig" && ln -s "$R/outside/handoff.md" "$R/.claude/handoff.md"' \
+    git.2 'mv -f "$R/orig" "$R/.claude/handoff.md"'
+race "note replaced after the open" 0 git.2 "$TO_FILE"
+race "note replaced during the read" 0 head.1 "$TO_LINK"
+race "parent replaced during the read" 0 head.1 "$TO_DIRLINK"
+race "oversize note replaced during the read" 300 grep.1 "$TO_FILE"
+
+# Replaced for the read alone and put back: no later check can notice, so the
+# bytes must have come from the descriptor.
+R="$(make_repo race-restored)"
+mkdir -p "$SCRATCH/race-restored.ctl" "$R/outside"
+printf 'race-secret-sentinel\n' > "$R/outside/handoff.md"
+printf 'checked-note\n' > "$R/.claude/handoff.md"
+printf 'mv %q %q && ln -s %q %q\n' "$R/.claude/handoff.md" "$R/orig" \
+    "$R/outside/handoff.md" "$R/.claude/handoff.md" > "$SCRATCH/race-restored.ctl/head.pre"
+printf 'mv -f %q %q\n' "$R/orig" "$R/.claude/handoff.md" > "$SCRATCH/race-restored.ctl/head.1"
+HOOK_OUT=$(jq -nc --arg w "$R" '{cwd:$w, source:"startup"}' \
+    | RACE_DIR="$SCRATCH/race-restored.ctl" PATH="$SHIMS:$PATH" LOOM_ROLE= REPO_HANDOFF_SIBLING_ROOT= bash "$HOOK" 2>/dev/null)
+assert_contains "swap around the read: the checked file is inlined" "$HOOK_OUT" "checked-note"
+assert_not_contains "swap around the read: the other file is not" "$HOOK_OUT" "race-secret-sentinel"
 
 # ---------------------------------------------------------------------------
 echo ""
