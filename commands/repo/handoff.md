@@ -53,7 +53,7 @@ the detected runtime:
   **Read before running this step:** `.claude/skills/repo/references/handoff-runtimes.md`
   (or `.agents/skills/repo/references/handoff-runtimes.md`). Run its
   preflight block; a non-zero exit is a blocking failure, and the guide gives
-  the repair.
+  the repair. Its check-4 line never blocks.
 
 - **Codex CLI:** no `SessionStart` hook runs. Only run check 4 below, and say in
   step 5 that the operator must read the note by hand.

@@ -8,12 +8,23 @@ contains one JSON object, that the entry and its `SessionStart` hook are
 enabled, and that the command reaches the handoff hook from `.agents/`.
 Copy installs use the bridge and its sibling handoff script. Linked
 installs use the recorded channel's dispatcher to verify the bridge,
-handoff script, and minimum version. Check that `.claude/handoff.md` is
-gitignored.
+handoff script, and minimum version. The block also prints a check-4
+verdict on `.claude/handoff.md`; only the reader check decides the block's
+exit status.
 
 ```bash
+# Check 4 — is the note safe from being committed? Non-blocking: it
+# auto-fixes (see below), so it prints its verdict and never the exit status.
+if git check-ignore -q .claude/handoff.md; then
+  echo "check 4: .claude/handoff.md is gitignored"
+elif git ls-files --error-unmatch .claude/handoff.md >/dev/null 2>&1; then
+  echo "check 4: .claude/handoff.md is TRACKED — no ignore rule protects it"
+else
+  echo "check 4: .claude/handoff.md is not gitignored — add the entry"
+fi
+
+# Reader preflight — the blocking half.
 (
-  git check-ignore -q .claude/handoff.md || exit 1
   # Select enabled entries explicitly because jq's // treats false as absent.
   AGY_CMDS="$(jq -sre '
     select(length == 1 and (.[0] | type == "object"))
@@ -62,6 +73,15 @@ configuration, make the copy-installed hook scripts trackable and reinstall.
 For a missing or outdated linked channel, repair the host payload or
 activate a compatible version in the recorded channel. If
 `.agents/hooks.json` fails validation, correct it to contain one JSON object.
+
+The check-4 verdict never blocks; it auto-fixes, exactly as check 4 does in
+the Claude Code path. `install.sh` writes no `.claude/handoff.md` rule, so a
+fresh install reports `not gitignored` until the entry exists: add a
+`.claude/handoff.md` line to `.gitignore`, only if that file does not already
+carry that line, and say that it was added. Under `--dry-run`, report the
+verdict and add nothing. `TRACKED` means the note is already in the index,
+which no ignore rule can protect: do not add one, report it, and leave
+`git rm --cached .claude/handoff.md` to the operator.
 
 ## Version check (step 3)
 

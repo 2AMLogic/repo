@@ -5,6 +5,9 @@
 #   3. AGENTS.md REPO-SKILLS marker block in install.sh / resync / uninstall
 #   4. skills/repo/references/*.md copy/sync/uninstall when present
 #   5. commands/repo/handoff.md ANTIGRAVITY_AGENT=1 awareness
+#   6. skills/repo/references/handoff-runtimes.md step-0 preflight block: the
+#      reader check alone decides its exit status; the .claude/handoff.md
+#      ignore verdict is printed and auto-fixes (#1602)
 #
 # Usage: ./hooks/repo/tests/test-guard-agy-bridge.sh
 # Exit code 0 = all tests pass, 1 = failures detected.
@@ -927,7 +930,45 @@ assert_eq "preflight fails for a disabled hook definition" "fail" \
 assert_eq "preflight fails when the referenced command is missing" "fail" \
     "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"./missing/guard-agy-bridge.sh"}]}}')"
 : > "$T_PF/.gitignore"
-assert_eq "preflight fails with a reader if the note is not ignored" "fail" "$(preflight "$_wiring")"
+assert_eq "preflight passes with a reader when the note is not ignored (check 4 never blocks, #1602)" "pass" "$(preflight "$_wiring")"
+assert_eq "an unignored note does not mask a missing reader" "fail" "$(preflight '{}')"
+assert_eq "an unignored note does not mask a disabled entry" "fail" \
+    "$(preflight '{"repo-skills-handoff":{"enabled":false,"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}')"
+
+# 6e. check 4 reports and auto-fixes; it never decides the exit status (#1602).
+# install.sh writes no .claude/handoff.md rule, so the block used to exit 1 on
+# every fresh install before reaching its reader check — the only runtime
+# where a missing rule blocked instead of auto-fixing.
+pf_run() { (cd "$1" && bash "$PF_BLOCK" </dev/null 2>&1); }
+T_FRESH="$(new_target agy-preflight-fresh)"
+install_into "$T_FRESH" >/dev/null
+git -C "$T_FRESH" check-ignore -q .claude/handoff.md
+assert_eq "a fresh install leaves .claude/handoff.md unignored" "1" "$?"
+FRESH_OUT="$(pf_run "$T_FRESH")"
+assert_eq "the published block passes on a fresh install with no ignore rule" "0" "$?"
+assert_contains "the block reports the missing ignore rule" "$FRESH_OUT" \
+    "check 4: .claude/handoff.md is not gitignored"
+printf '.claude/handoff.md\n' >> "$T_FRESH/.gitignore"
+git -C "$T_FRESH" check-ignore -q .claude/handoff.md
+assert_eq "the entry the guide's repair adds makes check-ignore succeed" "0" "$?"
+FRESH_OUT="$(pf_run "$T_FRESH")"
+assert_eq "the block still passes after the repair" "0" "$?"
+assert_contains "the block reports the note as gitignored after the repair" "$FRESH_OUT" \
+    "check 4: .claude/handoff.md is gitignored"
+assert_not_contains "a repaired rule is not reported missing again" "$FRESH_OUT" "not gitignored"
+# A tracked note is in the index already: no ignore rule protects it, and the
+# verdict must not call it safe.
+mkdir -p "$T_FRESH/.claude"
+printf '# Handoff\n' > "$T_FRESH/.claude/handoff.md"
+git -C "$T_FRESH" add -f .claude/handoff.md
+FRESH_OUT="$(pf_run "$T_FRESH")"
+assert_eq "a tracked note does not block the reader check" "0" "$?"
+assert_contains "a tracked note is not reported as safe" "$FRESH_OUT" \
+    "check 4: .claude/handoff.md is TRACKED"
+# The verdict is a report, not a pass: with no reader the block still fails.
+printf '{}\n' > "$T_FRESH/.agents/hooks.json"
+pf_run "$T_FRESH" >/dev/null
+assert_eq "a fresh install with no reader still fails the preflight" "1" "$?"
 
 # Run the exact hook commands from the linked consumer's .agents directory.
 printf '.claude/handoff.md\n' > "$T_L1/.gitignore"
@@ -943,7 +984,7 @@ run_linked_hook() { # <command> <payload>
     (cd "$T_L1/.agents" && "${HANDOFF_ENV[@]}" sh -c "$1" <<<"$2")
 }
 linked_preflight() {
-    (cd "$T_L1" && bash "$PF_BLOCK")
+    (cd "$T_L1" && bash "$PF_BLOCK" </dev/null)
 }
 LINK_ERR="$SCRATCH/linked-hook.err"
 assert_eq "linked guard dispatches a harmless command as Antigravity JSON" '{"decision":"allow"}' \
@@ -952,8 +993,18 @@ LINK_START="$(run_linked_hook "$START_CMD" "$START_PAYLOAD")"
 assert_eq "linked SessionStart exits 0" "0" "$?"
 assert_contains "linked SessionStart injects the note in Antigravity format" \
     "$(jq -r '.injectSteps[0].systemMessage.systemMessage // empty' <<<"$LINK_START")" "Next: verify linked dispatch"
-linked_preflight
+LINK_PF_OUT="$(linked_preflight 2>/dev/null)"
 assert_eq "preflight accepts the installed linked dispatcher" "0" "$?"
+assert_contains "preflight reports the linked consumer's ignored note" "$LINK_PF_OUT" \
+    "check 4: .claude/handoff.md is gitignored"
+# A linked install leaves .gitignore alone, so its note is unignored until the
+# operator adds the entry: the reader check must pass regardless.
+: > "$T_L1/.gitignore"
+LINK_PF_OUT="$(linked_preflight 2>/dev/null)"
+assert_eq "preflight accepts a linked consumer whose note is not ignored" "0" "$?"
+assert_contains "preflight reports the linked consumer's unignored note" "$LINK_PF_OUT" \
+    "check 4: .claude/handoff.md is not gitignored"
+printf '.claude/handoff.md\n' > "$T_L1/.gitignore"
 
 LINK_META="$T_L1/.repo/install-metadata.json"
 cp "$LINK_META" "$SCRATCH/link-meta.original"

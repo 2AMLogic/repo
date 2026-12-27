@@ -114,6 +114,9 @@
 #   8  --force proceeds but must correct the step-5 restart block
 #   9  the gitignore check and the REPO_HANDOFF_SIBLING_ROOT advisory are
 #      present, and the advisory does not block
+#  9c  the Antigravity branch gets the same check 4: its step-0 block prints
+#      the ignore verdict and only the reader check decides the exit status,
+#      because install.sh writes no such rule (repo#1602)
 #  10  the artifacts handoff.md depends on still exist and still say what it
 #      relies on (the hook, its two matchers, install.sh's wiring function)
 #  11  a linked consumer is recognised from its receipt, 2L accepts only the
@@ -544,6 +547,70 @@ assert_matches "--dry-run suppresses the gitignore auto-fix" "$PRE_FLAT" \
     'add nothing|apply no repair'
 assert_not_contains "the gitignore row is no longer a blocking repair row" \
     "$PRE_SECTION" "| \`.claude/handoff.md\` not gitignored |"
+
+# ---------------------------------------------------------------------------
+# 9c. The Antigravity branch gets the same check 4 (repo#1602)
+#
+# Check 4 above is one line the agent runs and reads the exit status of, and
+# the rule is "auto-fixes rather than blocks". The Antigravity reader preflight
+# lives in handoff-runtimes.md as ONE bash block whose exit status step 0
+# calls a blocking failure, and that block opened with
+# `git check-ignore -q .claude/handoff.md || exit 1`. install.sh writes no
+# such rule, so on every fresh install the block exited 1 before it reached
+# its reader check and /repo:handoff stopped there: the only runtime where a
+# missing rule blocked instead of auto-fixing. The verdict is now printed and
+# only the reader check decides the exit status. These pins keep the prose
+# honest; the block itself is run in hooks/repo/tests/test-guard-agy-bridge.sh
+# (6d and 6e), on a fresh install with no pre-seeded .gitignore.
+# ---------------------------------------------------------------------------
+echo
+echo "-- 9c. the Antigravity branch's check 4 (repo#1602) --"
+RUNTIMES="$REPO_ROOT/skills/repo/references/handoff-runtimes.md"
+if [[ -f "$RUNTIMES" ]]; then
+    ok "handoff-runtimes.md exists"
+    RT_BODY="$(cat "$RUNTIMES")"
+    RT_FLAT="$(printf '%s' "$RT_BODY" | tr '\n' ' ' | tr -s ' ')"
+    AGY_BLOCK="$(awk '/^```bash$/ { block = 1; next } block && /^```$/ { exit } block { print }' "$RUNTIMES")"
+    if [[ -n "$AGY_BLOCK" ]]; then
+        ok "the Antigravity preflight block is extractable"
+    else
+        no "the Antigravity preflight block is extractable" "no bash fence in $RUNTIMES"
+    fi
+    assert_not_contains "the Antigravity block no longer exits on an unignored note" \
+        "$AGY_BLOCK" 'check-ignore -q .claude/handoff.md || exit'
+    assert_contains "the Antigravity block prints a check-4 verdict" "$AGY_BLOCK" \
+        'echo "check 4: .claude/handoff.md is not gitignored'
+    assert_contains "the Antigravity block tells a tracked note from an unignored one" "$AGY_BLOCK" \
+        'git ls-files --error-unmatch .claude/handoff.md'
+    assert_matches "only the reader check decides the block's exit status" "$RT_FLAT" \
+        'only the reader check decides the block.s exit status'
+    assert_matches "the Antigravity check 4 auto-fixes like the Claude Code one" "$RT_FLAT" \
+        'check-4 verdict never blocks; it auto-fixes, exactly as check 4 does in the Claude Code path'
+    assert_matches "the guide records that install.sh writes no such rule" "$RT_FLAT" \
+        'install\.sh` writes no `\.claude/handoff\.md` rule'
+    assert_matches "the repair names the entry to add" "$RT_FLAT" \
+        'add a `\.claude/handoff\.md` line to `\.gitignore`'
+    assert_matches "a repeated run adds no duplicate entry" "$RT_FLAT" \
+        'only if that file does not already carry that line'
+    assert_matches "the Antigravity repair is reported, not silent" "$RT_FLAT" \
+        'say that it was added'
+    assert_matches "--dry-run suppresses the Antigravity auto-fix" "$RT_FLAT" \
+        'Under `--dry-run`, report the verdict and add nothing'
+    assert_matches "a tracked note is not made safe by an ignore rule" "$RT_FLAT" \
+        'TRACKED` means the note is already in the index, which no ignore rule can protect: do not add one, report it'
+    assert_contains "a tracked note is left to the operator" "$RT_BODY" \
+        '`git rm --cached .claude/handoff.md` to the operator'
+else
+    no "handoff-runtimes.md exists" "not found at $RUNTIMES"
+fi
+# The command's own Antigravity bullet calls a non-zero exit a blocking
+# failure; it must also say the printed verdict is not one, or an agent
+# reading only handoff.md stops on "not gitignored" exactly as before. The
+# command sits 13 bytes under Antigravity's /skill preload cap
+# (hooks/repo/tests/test-install-codex-skill.sh), so this is the one sentence
+# that fits; the rule's detail lives in the guide, as that cap requires.
+assert_matches "step 0's Antigravity bullet says its check-4 line never blocks" "$PRE_SECTION" \
+    'the repair\. Its check-4 line never blocks\.'
 
 # ---------------------------------------------------------------------------
 # 9b. Both spellings of the installed command (repo#789, repo#971)
