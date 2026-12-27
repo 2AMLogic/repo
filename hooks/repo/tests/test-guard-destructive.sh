@@ -2386,6 +2386,323 @@ _rm1517_parser "a quoted assignment without env is the command word" \
     '"A=1" rm -rf /opt/x' ""
 rm -rf "$RM1517_DIR"
 
+# =========================================================================
+echo -e "${YELLOW}--- rm-scope: a quoted rm flag, a backslash in the rm word, an env -S payload and a line continuation (#1577) ---${NC}"
+# =========================================================================
+#
+# Four spellings let an out-of-repo rm past this scan while its plain form is
+# denied. bash removes the quotes and the backslashes from a word before the
+# command reads it, so `rm '-rf' /opt/x` and `r\m -rf /opt/x` are `rm -rf
+# /opt/x`; the flag test and the rm word compared the text as written. `env -S
+# 'A=1 rm -rf /opt/x'` hands one shell word to the word splitter inside env,
+# which then runs an rm the scan never saw as a word. And bash joins a
+# backslash and the newline after it, while ml_segment() ended a segment at
+# that newline and the text gate in front of the scan, a line-based grep, never
+# matched `rm \` + newline + `-rf /opt/x`; the rm scan now reads the command
+# through rm_join_continuations(). A comment, single quotes and the body of a
+# heredoc with a quoted delimiter are left as written, because bash joins them
+# nowhere: `# note \` + newline + `rm -rf /opt/x` runs the rm. The scan reads
+# the raw command, so the same text as quoted data is the control. Every deny
+# carries the plain form's verdict and tag. The cwd is a plain scratch repo,
+# so no verdict depends on the checkout hosting this suite.
+
+# ---- Controls: shapes that already deny, and must keep doing so. ----
+assert_deny_tag "rm-scope #1577: rm with a backslash inside the flag denied (control)" \
+    'rm -\rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: an rm after a continued comment line denied (control)" \
+    $'# note \\\nrm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+
+# ---- A flag in quotes or behind a backslash. ----
+assert_deny_tag "rm-scope #1577: single-quoted flag denied outside-repo" \
+    "rm '-rf' /opt/x" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: double-quoted flag denied outside-repo" \
+    'rm "-rf" /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: backslash-escaped flag denied outside-repo" \
+    'rm \-rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: single-quoted long option denied outside-repo" \
+    "rm '--recursive' /opt/x" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: flag quoted around its first letter denied outside-repo" \
+    'rm "-r"f /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: quoted recursive flag before an in-repo and an outside-repo operand denied" \
+    "rm '-rf' build/x /opt/y" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: quoted flag after the operand denied outside-repo" \
+    "rm /opt/x '-rf'" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: quoted flag behind sudo denied outside-repo" \
+    "sudo rm '-rf' /opt/x" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+
+# ---- A backslash inside the rm word, and inside a launcher word. ----
+assert_deny_tag "rm-scope #1577: backslash inside the rm word denied outside-repo" \
+    'r\m -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: backslash inside a path to rm denied outside-repo" \
+    '/bin/\rm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: a backslash before each letter of rm denied outside-repo" \
+    '\r\m -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: backslash inside the sudo word denied outside-repo" \
+    '\sudo rm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: backslash inside the env word denied outside-repo" \
+    '\env A=1 rm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: backslash inside the env word before a split string denied outside-repo" \
+    "\\env -S 'rm -rf /opt/x'" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+
+# ---- env -S / --split-string: the command is inside one shell word. ----
+assert_deny_tag "rm-scope #1577: env -S payload denied outside-repo" \
+    "env -S 'A=1 rm -rf /opt/x'" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: env -S payload without an assignment denied outside-repo" \
+    "env -S 'rm -rf /opt/x'" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: env -iS payload denied outside-repo" \
+    "env -iS 'rm -rf /opt/x'" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: env -S with the payload glued to the option denied outside-repo" \
+    "env -S'rm -rf /opt/x'" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: env --split-string= payload denied outside-repo" \
+    "env --split-string='A=1 rm -rf /opt/x'" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: env --split-string payload denied outside-repo" \
+    "env --split-string 'rm -rf /opt/x'" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: operand after an env -S payload denied outside-repo" \
+    "env -S 'rm -rf' /opt/x" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: second operand after an env -S payload denied outside-repo" \
+    "env -S 'A=1 rm -rf build/x' /opt/y" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: double-quoted env -S payload denied outside-repo" \
+    'env -S "rm -rf /opt/x"' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: quoted operand inside an env -S payload denied outside-repo" \
+    "env -S \"rm -rf '/opt/x'\"" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: env -S payload behind sudo denied outside-repo" \
+    "sudo env -S 'rm -rf /opt/x'" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: env -S payload after an option with an argument denied outside-repo" \
+    "env -u X -S 'rm -rf /opt/x'" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: env -S payload with an option after it denied outside-repo" \
+    "env -i -S 'rm -rf /opt/x' --debug" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: rm as the argument of env -S denied outside-repo" \
+    'env -S rm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: option terminator inside an env -S payload denied outside-repo" \
+    'env -S "-- rm -rf" /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: an unmodelled sudo option before an env -S payload denied outside-repo" \
+    "sudo -h env -S 'rm -rf /opt/x'" "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+
+# ---- A backslash and a newline: bash joins the lines. ----
+assert_deny_tag "rm-scope #1577: operand on a continued line denied outside-repo" \
+    $'rm -rf \\\n/opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: flag on a continued line denied outside-repo" \
+    $'rm \\\n-rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: second operand on a continued line denied outside-repo" \
+    $'rm -rf build/x \\\n/opt/y' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: rm word split by a continuation denied outside-repo" \
+    $'r\\\nm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: flag split by a continuation denied outside-repo" \
+    $'rm -r\\\nf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: three continued lines denied outside-repo" \
+    $'rm -rf \\\n\\\n\\\n/opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: operand of a sudo rm on a continued line denied outside-repo" \
+    $'sudo rm -rf \\\n/opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: quoted flag before a continuation denied outside-repo" \
+    $'rm \'-rf\' \\\n/opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: operand of an env -S payload on a continued line denied outside-repo" \
+    $'env -S \'A=1 rm -rf\' \\\n/opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: operand inside a double-quoted word joined by a continuation denied outside-repo" \
+    $'rm -rf "/opt\\\n/x"' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: an rm after a continued comment word denied outside-repo" \
+    $'echo x\\\n# word; rm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: an rm after a comment on a continued line denied outside-repo" \
+    $'echo a\\\\\n# note \\\nrm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: an rm after a comment holding a heredoc opener denied outside-repo" \
+    $'echo hi # <<EOF\nrm -rf \\\n/opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: an rm after a command continued into a pipe denied outside-repo" \
+    $'cat <<EOF \\\n| rm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: an rm after the terminator of a quoted heredoc denied outside-repo" \
+    $'cat <<\'EOF\'\na \\\nEOF\nrm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: an rm after the terminator of a double-quoted heredoc denied outside-repo" \
+    $'cat <<"EOF"\na \\\nEOF\nrm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: an rm after the terminator of an escaped-delimiter heredoc denied outside-repo" \
+    $'cat <<\\EOF\na \\\nEOF\nrm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: an rm after a heredoc body line ending in an escaped blank denied outside-repo" \
+    $'cat <<EOF\na \\ \nEOF\nrm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: an rm after a heredoc body line ending in an escaped backslash denied outside-repo" \
+    $'cat <<EOF\na \\\\\nEOF\nrm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: an rm after a terminated heredoc body denied outside-repo" \
+    $'cat <<EOF\nrm -rf \\\n/opt/x\nEOF\nrm -rf /opt/y' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: an rm in the body of a heredoc a shell reads denied outside-repo" \
+    $'bash <<EOF\nrm -rf \\\n/opt/x\nEOF' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1577: an rm after an unterminated single-quoted word joined by nothing denied outside-repo" \
+    $'echo \'a\\\nrm -rf /opt/x' "$GUARD_PLAIN_REPO" rm-scope-outside-repo
+
+# ---- The same shapes with an in-repo target stay allowed. ----
+assert_allow "rm-scope #1577: single-quoted flag with an in-repo target allowed" \
+    "rm '-rf' build/x" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: backslash-escaped flag with an in-repo target allowed" \
+    'rm \-rf build/x' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: single-quoted long option with an in-repo target allowed" \
+    "rm '--recursive' build/x" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: backslash inside the rm word with an in-repo target allowed" \
+    'r\m -rf build/x' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: backslash inside the sudo word with an in-repo target allowed" \
+    '\sudo rm -rf build/x' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: env -S payload with an in-repo target allowed" \
+    "env -S 'A=1 rm -rf build/x'" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: in-repo operands around an env -S payload allowed" \
+    "env -S 'rm -rf build/x' build/y" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: operand on a continued line with an in-repo target allowed" \
+    $'rm -rf \\\nbuild/x' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: two in-repo operands on continued lines allowed" \
+    $'rm -rf build/x \\\nbuild/y' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: double-quoted in-repo word joined by a continuation allowed" \
+    $'rm -rf "build/a\\\nb"' "$GUARD_PLAIN_REPO"
+
+# ---- What stays out of the rule. ----
+assert_allow "rm-scope #1577: a quoted option that is neither recursive nor force is a plain rm" \
+    "rm '--verbose' /opt/x" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: a quoted short option holding no r or f is a plain rm" \
+    "rm '-v' /opt/x" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: a flag-shaped word behind the option terminator is an operand" \
+    "rm /opt/x -- '-rf'" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: a backslash inside single quotes names a different command" \
+    "'\\rm' -rf /opt/x" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: a backslash-escaped launcher inside single quotes is the command word" \
+    "'\\sudo' rm -rf /opt/x" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: the payload of env -S is the command when it is echo" \
+    "env -S 'echo rm -rf /opt/x'" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: env reads no option after an assignment" \
+    "env FOO=bar -S 'rm -rf /opt/x'" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: env -S whose payload names no rm" \
+    "env -S 'rm -v /opt/x'" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: a continuation inside the rm word makes another word" \
+    $'rm\\\n-rf /opt/x' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: an escaped blank before a newline continues nothing" \
+    $'rm -rf build/x\\ \n/opt/y' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: single-quoted data across a backslash and a newline allowed" \
+    $'echo \'rm -rf \\\n/opt/x\'' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: double-quoted data across a continuation allowed" \
+    $'echo "rm -rf \\\n/opt/x"' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: a heredoc body with a quoted delimiter is data" \
+    $'cat <<\'EOF\'\nrm -rf \\\n/opt/x\nEOF' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: a heredoc body with a bare delimiter is data" \
+    $'cat <<EOF\nrm -rf \\\n/opt/x\nEOF' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: an rm after an unterminated single-quoted word stays quoted" \
+    $'echo \'a\\\n\' rm -rf /opt/x' "$GUARD_PLAIN_REPO"
+
+# ---- Quoted data stays allowed. ----
+assert_allow "rm-scope #1577: a quoted flag as echo data allowed" \
+    'echo "rm '"'"'-rf'"'"' /opt/x"' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: an env -S payload as echo data allowed" \
+    'echo "env -S '"'"'rm -rf /opt/x'"'"'"' "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: an env -S payload as an echo argument allowed" \
+    "echo env -S 'rm -rf /opt/x'" "$GUARD_PLAIN_REPO"
+assert_allow "rm-scope #1577: an rm word with a backslash as echo data allowed" \
+    'echo "r\m -rf /opt/x"' "$GUARD_PLAIN_REPO"
+
+# ---- What rm_join_continuations() itself emits, so a join bash makes is told
+# ---- apart from one it does not. Same lift of the production awk sources as
+# ---- the #1517 block above.
+RM1577_DIR="$(scratch_dir)"
+RM1577_LIB="$RM1577_DIR/rm-scan.sh"
+for _v1577 in _ESCAPE_AWK _HASLIVESUBST_AWK _ML_QSPLIT_AWK _CDWORD_AWK _CMDWORD_AWK; do
+    sed -n "/^${_v1577}='/,/^'\$/p" "$GUARD"
+done > "$RM1577_LIB"
+sed -n '/^rm_join_continuations() {$/,/^}$/p' "$GUARD" >> "$RM1577_LIB"
+sed -n '/^extract_rm_targets() {$/,/^}$/p' "$GUARD" >> "$RM1577_LIB"
+
+# _rm1577_join DESCRIPTION COMMAND EXPECTED -- the joined text, compared as is.
+_rm1577_join() {
+    local got
+    got="$( (
+        # shellcheck disable=SC1090
+        source "$RM1577_LIB"
+        rm_join_continuations "$2" ) 2>&1 )" || got="<rm_join_continuations failed>"
+    if [[ "$got" == "$3" ]]; then
+        gi_assert "#1577 join: $1" 0
+    else
+        gi_assert "#1577 join: $1" 1 "expected [${3//$_NL1517/ | }], got [${got//$_NL1517/ | }], for: ${2//$_NL1517/<newline>}"
+    fi
+}
+_rm1577_join "an operand on the next line is joined" \
+    $'rm -rf \\\n/opt/x' 'rm -rf /opt/x'
+_rm1577_join "a flag on the next line is joined" \
+    $'rm \\\n-rf /opt/x' 'rm -rf /opt/x'
+_rm1577_join "several continued lines are joined" \
+    $'rm -rf \\\n\\\n/opt/x' 'rm -rf /opt/x'
+_rm1577_join "a double-quoted word is joined as bash joins it" \
+    $'echo "a\\\nb" rm' 'echo "ab" rm'
+_rm1577_join "a comment line is not joined" \
+    $'# note \\\nrm -rf /opt/x' $'# note \\\nrm -rf /opt/x'
+_rm1577_join "a single-quoted word is not joined" \
+    $'echo \'a\\\nb\'' $'echo \'a\\\nb\''
+_rm1577_join "a hash after a continued word is part of the word" \
+    $'echo x\\\n# y rm -rf \\\n/opt/x' 'echo x# y rm -rf /opt/x'
+_rm1577_join "a hash after a real newline opens a comment" \
+    $'echo a\\\\\n# note \\\nrm -rf /opt/x' $'echo a\\\\\n# note \\\nrm -rf /opt/x'
+_rm1577_join "a heredoc body with a quoted delimiter is not joined, the command after it is" \
+    $'cat <<\'EOF\'\na \\\nEOF\nrm -rf \\\n/opt/x' $'cat <<\'EOF\'\na \\\nEOF\nrm -rf /opt/x'
+_rm1577_join "a heredoc body with a bare delimiter is joined, so its terminator moves" \
+    $'cat <<EOF\na \\\nEOF\nrm -rf \\\n/opt/x\nEOF' $'cat <<EOF\na EOF\nrm -rf /opt/x\nEOF'
+_rm1577_join "a heredoc body line ending in an escaped blank is not continued" \
+    $'cat <<EOF\na \\ \nEOF\nrm -rf \\\n/opt/x' $'cat <<EOF\na \\ \nEOF\nrm -rf /opt/x'
+_rm1577_join "a heredoc opener continued into the next line keeps its body there" \
+    $'cat <<EOF \\\n&& rm -rf \\\n/opt/x' 'cat <<EOF && rm -rf /opt/x'
+_rm1577_join "a heredoc opener inside a comment opens nothing, so the next line is joined" \
+    $'echo hi # <<EOF\nrm -rf \\\n/opt/x' $'echo hi # <<EOF\nrm -rf /opt/x'
+_rm1577_join "a left shift inside an arithmetic expansion is no heredoc" \
+    $'echo $((1 << 3)) rm -rf \\\n/opt/x' 'echo $((1 << 3)) rm -rf /opt/x'
+
+# _rm1577_parser DESCRIPTION COMMAND EXPECTED -- EXPECTED is the target list,
+# one target per line, from the extractor as the rm scan feeds it.
+_rm1577_parser() {
+    local got
+    got="$( (
+        # shellcheck disable=SC1090
+        source "$RM1577_LIB"
+        extract_rm_targets "$(rm_join_continuations "$2")" ) 2>&1 | tr '\000' '\n' )" || got="<extract_rm_targets failed>"
+    if [[ "$got" == "$3" ]]; then
+        gi_assert "#1577 parser: $1" 0
+    else
+        gi_assert "#1577 parser: $1" 1 "expected [${3//$_NL1517/ | }], got [${got//$_NL1517/ | }], for: ${2//$_NL1517/<newline>}"
+    fi
+}
+_rm1577_parser "a quoted flag is a flag, and not an operand" \
+    "rm '-rf' build/x" 'build/x'
+_rm1577_parser "a backslash-escaped flag is a flag" \
+    'rm \-rf build/x' 'build/x'
+_rm1577_parser "a quoted long option is a flag" \
+    "rm '--recursive' build/x" 'build/x'
+_rm1577_parser "a quoted option that is neither recursive nor force is no flag" \
+    "rm '--verbose' /opt/x" ""
+_rm1577_parser "a word behind the option terminator is an operand, flag-shaped or not" \
+    'rm -rf -- "-x" build/y' $'"-x"\nbuild/y'
+_rm1577_parser "a backslash inside the rm word still names rm" \
+    'r\m -rf build/x' 'build/x'
+_rm1577_parser "a backslash inside a path to rm still names rm" \
+    '/bin/\rm -rf build/x' 'build/x'
+_rm1577_parser "a backslash inside a launcher word is stepped over" \
+    '\sudo rm -rf build/x' 'build/x'
+_rm1577_parser "an env -S payload is split into the words env runs" \
+    "env -S 'A=1 rm -rf build/x'" 'build/x'
+_rm1577_parser "an env -S payload glued to the option is split" \
+    "env -S'rm -rf build/x'" 'build/x'
+_rm1577_parser "an env -iS payload is split" \
+    "env -iS 'rm -rf build/x'" 'build/x'
+_rm1577_parser "an env --split-string= payload is split" \
+    "env --split-string='A=1 rm -rf build/x'" 'build/x'
+_rm1577_parser "the operands after an env -S payload follow its words" \
+    "env -S 'A=1 rm -rf build/x' build/y" $'build/x\nbuild/y'
+_rm1577_parser "env options around an -S payload stay" \
+    "env -u X -S 'rm -rf build/x'" 'build/x'
+_rm1577_parser "an env -S payload that names echo is not rm" \
+    "env -S 'echo rm -rf /opt/x'" ""
+_rm1577_parser "an option after an env assignment is not an option" \
+    "env FOO=bar -S 'rm -rf /opt/x'" ""
+_rm1577_parser "env without -S is read as before" \
+    "env -i A=1 rm -rf build/x" 'build/x'
+_rm1577_parser "an operand on a continued line is an operand" \
+    $'rm -rf \\\nbuild/x' 'build/x'
+_rm1577_parser "a flag on a continued line is a flag" \
+    $'rm \\\n-rf build/x' 'build/x'
+_rm1577_parser "operands on both sides of a continuation are kept" \
+    $'rm -rf build/x \\\nbuild/y' $'build/x\nbuild/y'
+_rm1577_parser "an rm after a continued comment line is its own segment" \
+    $'# note \\\nrm -rf build/x' 'build/x'
+_rm1577_parser "a single-quoted word across a continuation is data" \
+    $'echo \'rm -rf \\\nbuild/x\'' ""
+_rm1577_parser "a continuation inside the rm word makes another word" \
+    $'rm\\\n-rf build/x' ""
+rm -rf "$RM1577_DIR"
+
 echo ""
 
 # =========================================================================

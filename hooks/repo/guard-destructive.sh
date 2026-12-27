@@ -7542,7 +7542,129 @@ fi
 #     /usr, /home, /opt, /bin, …) are blocked. A scoped subpath such as
 #     `rm -rf /tmp/whatever` or `rm -rf /var/foo` is allowed — the guard stops
 #     obliteration of a whole system/root directory, not cleanup of a subpath.
+#
+# The text gate and extract_rm_targets() both read rm_join_continuations()
+# output, never $COMMAND as written (repo#1577).
 # =============================================================================
+
+# rm_join_continuations() -- the command with the line continuations bash
+# removes removed (repo#1577). bash deletes a backslash and the newline after
+# it wherever the two are not quoted: outside quotes, inside double quotes and
+# in the body of a heredoc whose delimiter is unquoted. ml_segment() ends a
+# segment at that newline all the same, so `rm -rf \` + newline + `/opt/x`
+# reached the scan as an rm without an operand and then a path of its own,
+# and the text gate in front of the scan, a line-based grep, never matched
+# `rm \` + newline + `-rf /opt/x`. Only the rm scan reads the joined text.
+#
+# Left as written, because bash leaves both bytes in place there:
+#   - inside single quotes;
+#   - inside a comment, which ends at the newline: `# note \` + newline +
+#     `rm -rf /opt/x` runs the rm and must keep denying;
+#   - inside the body of a heredoc with a quoted delimiter, where a join
+#     would move the terminator line and hide a real command after it.
+# A body with a bare delimiter is joined as bash joins it, so the terminator
+# is found where bash finds it.
+#
+# This walk shares nothing with ml_segment() and only ever deletes a
+# `\<newline>` pair, so for a shape it misreads the rm scan sees the command
+# as it does today: one more segment boundary, never one fewer.
+rm_join_continuations() {
+    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK"'
+    function rm_join_cont(s,   n, out, i, c, nx, pc, q, SQ, DQ, incmt, arith, hdc, b, k,
+                          delim, strip, quoted, hdo, eol, ln, line, t, nb, cont) {
+        SQ = sprintf("%c", 39)
+        DQ = sprintf("%c", 34)
+        n = length(s)
+        out = ""
+        q = ""
+        incmt = 0
+        arith = 0
+        hdc = 0
+        i = 1
+        while (i <= n) {
+            c = substr(s, i, 1)
+            nx = (i < n) ? substr(s, i + 1, 1) : ""
+            # A comment runs to the end of its line, backslash or not.
+            if (incmt) {
+                if (c == "\n") incmt = 0
+                out = out c; i++
+                continue
+            }
+            # Between single quotes a backslash is an ordinary byte.
+            if (q == SQ) {
+                if (c == SQ) q = ""
+                out = out c; i++
+                continue
+            }
+            if (q == DQ) {
+                if (c == "\\" && nx == "\n") { i += 2; continue }
+                if (c == "\\") { out = out c nx; i += 2; continue }
+                if (c == DQ) q = ""
+                out = out c; i++
+                continue
+            }
+            # Unquoted: first the continuation itself, then an escaped byte,
+            # which opens no quote and is no operator.
+            if (c == "\\" && nx == "\n") { i += 2; continue }
+            if (c == "\\") { out = out c nx; i += 2; continue }
+            if (c == SQ || c == DQ) { q = c; out = out c; i++; continue }
+            # A word-initial hash opens a comment. The byte before it is read
+            # from the joined text, so `x\<newline>#y` stays one word.
+            if (c == "#") {
+                pc = (out == "") ? "\n" : substr(out, length(out), 1)
+                if (pc ~ /[ \t\n;&|()<>]/) { incmt = 1; out = out c; i++; continue }
+            }
+            if (c == "\n") {
+                arith = 0
+                out = out c; i++
+                if (hdc == 0) continue
+                # The bodies of every heredoc opened on the line that just
+                # ended, in opener order. A body line is copied through its
+                # terminator; only an unquoted delimiter continues a line, and
+                # the terminator is then the whole logical line.
+                for (b = 1; b <= hdc; b++) {
+                    t = ""
+                    while (i <= n) {
+                        eol = index(substr(s, i), "\n")
+                        ln = (eol == 0) ? n - i + 1 : eol - 1
+                        line = substr(s, i, ln)
+                        nb = 0
+                        if (!quoted[b] && eol > 0) while (nb < ln && substr(line, ln - nb, 1) == "\\") nb++
+                        cont = (nb % 2)
+                        if (cont) line = substr(line, 1, ln - 1)
+                        out = out line (cont || eol == 0 ? "" : "\n")
+                        i += ln + (eol > 0 ? 1 : 0)
+                        if (t == "" && strip[b]) sub(/^\t+/, "", line)
+                        t = t line
+                        if (cont) continue
+                        if (t == delim[b]) break
+                        t = ""
+                    }
+                }
+                hdc = 0
+                continue
+            }
+            # A `<<` inside `$((` / `((` is a shift, as in ml_segment().
+            if (c ~ /[;&|]/) arith = 0
+            if (c == "(" && nx == "(") arith++
+            if (c == ")" && substr(out, length(out), 1) == ")") arith--
+            if (c == "<" && nx == "<" && arith <= 0) {
+                k = hd_opener(s, n, i, hdo)
+                if (k > 0) {
+                    hdc++
+                    delim[hdc] = hdo["delim"]; strip[hdc] = hdo["strip"]; quoted[hdc] = hdo["quoted"]
+                    out = out substr(s, i, k - i)
+                    i = k
+                    continue
+                }
+            }
+            out = out c; i++
+        }
+        return out
+    }
+    { buf = buf (NR > 1 ? "\n" : "") $0 }
+    END { printf "%s", rm_join_cont(buf) }'
+}
 
 extract_rm_targets() {
     # Emit NUL-delimited raw operands for local rm -r/-f invocations.
@@ -7551,12 +7673,12 @@ extract_rm_targets() {
     # unquoted group delimiters, even when they touch a word. Redirections are
     # taken out of the words before the command word is resolved.
     printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDWORD_AWK$_CMDWORD_AWK"'
-    # Whether a word names rm. To bash a backslash at the start of a word
-    # escapes the next character, so it is not part of the name; one inside
-    # quotes is.
+    # Whether a word names rm once bash has removed its quotes and the
+    # backslashes it removes (cw_decode): \rm, "rm", r\m and /bin/\rm all run
+    # rm, while the backslash in S\rmS (S = single quote) names a command of
+    # its own. The caller passes the text with line continuations joined.
     function rm_is_word(t) {
-        if (substr(t, 1, 1) == "\\") t = substr(t, 2)
-        return cw_base(cw_unq(t)) == "rm"
+        return cw_base(cw_decode(t)) == "rm"
     }
     # Without a resolved command position, any word can be the rm command.
     function rm_ambiguous_word(rt, n,    p) {
@@ -7580,12 +7702,89 @@ extract_rm_targets() {
     # cluster holding r, R, f or F, or the long --recursive / --force, which
     # GNU getopt lets be abbreviated. The other options of rm hold an r or an
     # f too (--verbose, --interactive) and make a plain rm of their own.
+    # bash removes quotes and backslashes before rm reads the word, so the
+    # test reads the decoded word: S-rfS, "-rf" and \-rf are that flag too.
+    # The words are only read; operands are still emitted as written.
     function rm_rf_flag(t,    p) {
+        t = cw_decode(t)
         if (substr(t, 1, 2) == "--") {
             p = substr(t, 3)
             return p != "" && (index("recursive", p) == 1 || index("force", p) == 1)
         }
         return substr(t, 1, 1) == "-" && t ~ /[rRfF]/
+    }
+    # env -S STRING, env --split-string=STRING and env --split-string STRING
+    # hand STRING to the word splitter inside env, so the command env runs is
+    # written inside ONE shell word (repo#1577). rm_env_split(toks, m) rewrites
+    # toks in place and returns its new length: STRING is split on blanks and
+    # its words put in front of the operands that follow, which is the list
+    # env runs; the options before it stay. env reads no option past STRING, so
+    # the walk stops at the first one. env reads STRING after the shell removed
+    # its quotes, so the words are decoded. Only blank splitting is modelled: a
+    # quote or a backslash env would read inside STRING stays in its word. An
+    # option this grammar does not know ends the walk where the option list
+    # could not be proved to end; the words read so far are kept and
+    # cw_resolve() reports the rest ambiguous as before.
+    function rm_env_split(toks, m,   out, n, k, nj, stop, j, t, eq, name, rest, ch, drop, argnext,
+                          payload, w, nw, opts, dt) {
+        n = 0
+        for (k = 1; k <= m; k++) {
+            if (cw_base(cw_decode(toks[k])) != "env") { out[++n] = toks[k]; continue }
+            split("", opts)
+            for (j = k + 1; j <= m; j++) dt[j] = cw_decode(toks[j])
+            nj = cw_skip_opts(dt, m, k + 1, "0iv", "uCPS",
+                " --ignore-environment --null --debug --default-signal --ignore-signal --block-signal --list-signal-handling ",
+                " --unset --chdir --split-string ", opts)
+            stop = (nj < 0) ? opts["unknown"] : nj
+            out[++n] = toks[k]
+            payload = ""
+            for (j = k + 1; j < stop; j++) {
+                t = dt[j]
+                if (substr(t, 1, 2) == "--") {
+                    eq = index(t, "=")
+                    name = (eq > 0) ? substr(t, 1, eq - 1) : t
+                    if (name == "--split-string") {
+                        if (eq > 0) payload = substr(t, eq + 1)
+                        else { j++; payload = dt[j] }
+                        break
+                    }
+                    out[++n] = toks[j]
+                    # --unset and --chdir take their argument in the next word.
+                    if (eq == 0 && (name == "--unset" || name == "--chdir")) { j++; out[++n] = toks[j] }
+                    continue
+                }
+                # A short option cluster. 0, i and v are flags; S, u, C and P
+                # take an argument, the rest of this word or the next one.
+                rest = substr(t, 2)
+                drop = 0
+                argnext = 0
+                while (rest != "") {
+                    ch = substr(rest, 1, 1)
+                    rest = substr(rest, 2)
+                    if (index("0iv", ch)) continue
+                    drop = (ch == "S")
+                    argnext = (rest == "")
+                    break
+                }
+                if (drop) {
+                    payload = rest
+                    if (argnext) { j++; payload = dt[j] }
+                    break
+                }
+                out[++n] = toks[j]
+                if (argnext) { j++; out[++n] = toks[j] }
+            }
+            if (j < stop) stop = j + 1
+            if (payload != "") {
+                nw = split(payload, w, /[ \t\n]+/)
+                for (j = 1; j <= nw; j++)
+                    if (w[j] != "") out[++n] = w[j]
+            }
+            k = stop - 1
+        }
+        split("", toks)
+        for (k = 1; k <= n; k++) toks[k] = out[k]
+        return n
     }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
@@ -7606,6 +7805,7 @@ extract_rm_targets() {
             m = shell_words(seg, stoks, 0, kinds, 1)
             m = rm_drop_redirs(stoks, m)
             n = cw_rm_body_words(stoks, m, rt)
+            n = rm_env_split(rt, n)
             c = cw_resolve(rt, n, 1)
             if (c < 0) c = rm_ambiguous_word(rt, n)
             if (c <= 0) continue
@@ -7623,8 +7823,14 @@ extract_rm_targets() {
                 else if (!no_flags && rm_rf_flag(rt[last])) has_rf = 1
             }
             if (!has_rf) continue
-            for (j = c + 1; j < last; j++)
+            # Operands are emitted as written. A word that is an option once
+            # decoded (S-rfS, "-rf") is not one; a word behind -- is.
+            no_flags = 0
+            for (j = c + 1; j < last; j++) {
+                if (rt[j] == "--") no_flags = 1
+                else if (!no_flags && substr(cw_decode(rt[j]), 1, 1) == "-") continue
                 if (rt[j] !~ /^-/) printf "%s%c", rt[j], 0
+            }
         }
     }'
 }
@@ -11422,6 +11628,47 @@ mask_scan_heredocs() {
 # =============================================================================
 _CMDWORD_AWK='
 function cw_unq(t) { gsub(/[\047\042]/, "", t); return t }
+# cw_decode(t) -- the word as bash hands it to the command (repo#1577). Quote
+# characters are removed; outside single quotes a backslash before a newline
+# goes with the newline and a backslash before another byte drops that
+# backslash; inside double quotes a backslash stays unless it precedes a
+# dollar, a backtick, a double quote, a backslash or a newline. So \rm, "r"m,
+# r\m and /bin/\rm all read rm, while the backslash in S\rmS is an ordinary
+# byte and names a command of its own (S stands for the single quote this
+# source cannot hold). The rm scan reads it to tell a flag and the rm word
+# after bash quote removal; the other scans keep cw_unq().
+function cw_decode(t,   out, n, i, c, nc, q, SQ, DQ, BQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BQ = sprintf("%c", 96)
+    out = ""
+    n = length(t)
+    q = ""
+    for (i = 1; i <= n; i++) {
+        c = substr(t, i, 1)
+        if (q == SQ) {
+            if (c == SQ) q = ""
+            else out = out c
+            continue
+        }
+        if (c == "\\") {
+            nc = (i < n) ? substr(t, i + 1, 1) : ""
+            if (nc == "\n") { i++; continue }
+            if (nc == "" || (q == DQ && nc != "$" && nc != BQ && nc != DQ && nc != "\\")) { out = out c; continue }
+            out = out nc
+            i++
+            continue
+        }
+        if (q == DQ) {
+            if (c == DQ) q = ""
+            else out = out c
+            continue
+        }
+        if (c == SQ || c == DQ) { q = c; continue }
+        out = out c
+    }
+    return out
+}
 function cw_assignment(t) { return t ~ /^[A-Za-z_][A-Za-z0-9_]*=/ }
 function cw_base(w,   k) {
     k = index(w, "/")
@@ -11584,7 +11831,12 @@ function cw_resolve_raw(toks, m, rm_scan, literal_placeholder,   j, t, b, nj, k,
         t = toks[j]
         if (t == "") { j++; continue }
         if (cw_assignment(t)) { j++; continue }
-        b = cw_base(words[j])
+        # The rm scan names a launcher after backslash removal too (repo#1577):
+        # bash runs sudo for \sudo, so its options are stepped over and the
+        # walk goes on to the command behind them. The backslash then makes the
+        # segment ambiguous all the same (cw_rm_unstable, below), so every
+        # word is still read as a candidate rm.
+        b = cw_base(rm_scan ? cw_decode(t) : words[j])
         if (cw_shell_opener(b)) {
             j++; continue
         }
@@ -15830,8 +16082,29 @@ expand_leading_tilde() {
 # recursive/force flag, as in `$(which ls) -rf /`. This gate is only an
 # optimization: a false match here is harmless because extract_rm_targets()
 # emits a target only for a real rm-flavored (substitution/rm command word +
-# recursive-force flag) segment.
-if echo "$COMMAND" | grep -qE '[)`][[:space:]]+-[a-zA-Z]*[rf]|(^|[^A-Za-z0-9_])["'"'"'\\]*r["'"'"'\\]*m[^A-Za-z0-9_](-[^[:space:]]*[rRfF]|.*[^A-Za-z0-9_]-[^[:space:]]*[rRfF])'; then
+# recursive-force flag) segment. bash removes a backslash and the newline after
+# it before it reads the command, and the grep is line-based, so `rm \` +
+# newline + `-rf /opt/x` never reached the extractor at all (repo#1577). A
+# command with the pair is therefore grepped twice: as written, and with every
+# pair removed. The second spelling is a pre-filter only: a pair bash keeps (in
+# a comment, in single quotes, in a quoted heredoc body) can only cost a false
+# match, which the gate is allowed, and the first spelling is kept because a
+# removed pair can glue a word onto rm (`#note\` + newline + `rm -rf /opt/x`).
+# The extractor reads the command joined where bash joins it
+# (rm_join_continuations()), and only once the gate has matched, so a command
+# without the shape runs no awk.
+_RM_CONT=$'\\\n'
+_RM_SCAN="$COMMAND"
+if [[ "$_RM_SCAN" == *"$_RM_CONT"* ]]; then
+    _RM_GATE="$COMMAND"$'\n'"${_RM_SCAN//"$_RM_CONT"/}"
+else
+    _RM_GATE="$_RM_SCAN"
+fi
+if echo "$_RM_GATE" | grep -qE '[)`][[:space:]]+-[a-zA-Z]*[rf]|(^|[^A-Za-z0-9_])["'"'"'\\]*r["'"'"'\\]*m[^A-Za-z0-9_](-[^[:space:]]*[rRfF]|.*[^A-Za-z0-9_]-[^[:space:]]*[rRfF])'; then
+    _RM_JOINED="$COMMAND"
+    if [[ "$_RM_GATE" != "$COMMAND" ]]; then
+        _RM_JOINED=$(rm_join_continuations "$COMMAND") || _RM_JOINED="$COMMAND"
+    fi
     # Keep whitespace and glob characters within the operand the lexer found.
     while IFS= read -r -d '' target; do
         # Skip empty targets
@@ -16060,7 +16333,7 @@ if echo "$COMMAND" | grep -qE '[)`][[:space:]]+-[a-zA-Z]*[rf]|(^|[^A-Za-z0-9_])[
                 fi
             fi
         fi
-    done < <(extract_rm_targets "$COMMAND")
+    done < <(extract_rm_targets "$_RM_JOINED")
 fi
 
 # =============================================================================
