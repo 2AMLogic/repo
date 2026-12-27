@@ -56,6 +56,7 @@ MIGRATED_SUITES=(
     commands/repo/tests/test-verify-fix-persistence.sh
     commands/repo/tests/test-version-script.sh
     hooks/repo/tests/test-guard-engine.sh
+    hooks/repo/tests/test-guard-engine-heredoc-confinement.sh
     hooks/repo/tests/test-install-claude-md-markers.sh
     hooks/repo/tests/test-install-codex-skill.sh
     hooks/repo/tests/test-install-guard-coexistence.sh
