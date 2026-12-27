@@ -539,6 +539,11 @@ add_suite "test-guard-engine.sh" \
     "bash" 21 "guard engine switch" \
     "-- guard engine switch (delegated suite) --"
 
+add_suite "test-guard-engine-heredoc-confinement.sh" \
+    "$TESTS_DIR/test-guard-engine-heredoc-confinement.sh" \
+    "bash" 10 "heredoc confinement via the pinned loom-guard" \
+    "-- heredoc confinement through the pinned loom-guard (delegated suite) --"
+
 add_suite "test-guard-agy-bridge.sh" \
     "$TESTS_DIR/test-guard-agy-bridge.sh" \
     "bash" 10 "Antigravity CLI (agy) bridge & wiring" \
