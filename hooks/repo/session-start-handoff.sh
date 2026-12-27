@@ -55,7 +55,8 @@
 #             repository whose index git cannot read, the note is not
 #             announced either.
 #           - a note that is a symlink, wherever it points;
-#           - a note reached through a symlinked .claude/.
+#           - a note inside a .claude/ directory that is a symlink or a
+#             nested checkout (including an initialized submodule).
 #         Each is treated like no note at all: silence, or the sibling scan.
 #
 # SOURCE GATING: only "startup" and "resume" are acted on. install.sh wires
@@ -280,18 +281,23 @@ age_label() {  # <hours>
     fi
 }
 
-# note_is_not_local -> returns 0 when the note cannot pass for the operator's
-# own untracked file, so it is not announced at all (see WHOSE NOTE above).
-# The index decides tracking, whatever the ignore rules say; inside a git
-# repository any answer but "not in the index" keeps the note unannounced,
-# because one whose status git cannot establish is not the operator's either.
-note_is_not_local() {
-    [[ -L "$NOTE" || -L "$REPO_ROOT/.claude" ]] && return 0
-    [[ "$NOTE_IN_GIT_REPO" == true ]] || return 1
-    local rc=0
-    git -C "$REPO_ROOT" ls-files --error-unmatch -- .claude/handoff.md >/dev/null 2>&1 || rc=$?
-    [[ "$rc" != 1 ]]
-}
+# The containing worktree's index can vouch only for a note in that same
+# worktree. A .git directory or gitfile in .claude marks a separate checkout.
+note_is_pending() (
+    local dir="$REPO_ROOT/.claude" tracked
+    [[ -f "$NOTE" && -r "$NOTE" && ! -L "$NOTE" && ! -L "$dir" ]] || return 1
+    [[ ! -e "$dir/.git" && ! -L "$dir/.git" ]] || return 1
+    [[ "$NOTE_IN_GIT_REPO" == true ]] || return 0
+
+    # Git's literal index lookup can miss either component on a case-folding
+    # volume. Ask for all case variants, then let the filesystem decide which
+    # names resolve to the note. A failed index read must also suppress it.
+    set -o pipefail
+    git -C "$REPO_ROOT" --icase-pathspecs ls-files -z -- .claude/handoff.md 2>/dev/null |
+        while IFS= read -r -d '' tracked; do
+            [[ ! "$REPO_ROOT/$tracked" -ef "$NOTE" ]] || return 1
+        done
+)
 
 # emit_context <text> -> the ONE JSON object this hook is allowed to print.
 # Every emitting path funnels through here so the output contract (exactly one
@@ -427,20 +433,29 @@ if [[ -n "${LOOM_ROLE:-}" ]]; then
     exit 0
 fi
 
-# Resolve the repo root from cwd (handles worktrees). Fall back to cwd itself
-# when it is not a git repo, mirroring the original proposal's
-# `root=$(git rev-parse --show-toplevel) || root=$PWD`.
+# Git uses the same exit status for an ordinary non-repository directory and
+# discovery errors such as refused ownership. Only fall back to cwd when Git
+# reports no repository and there is no inaccessible or damaged checkout.
 [[ -n "$CWD" && -d "$CWD" ]] || exit 0
-REPO_ROOT=$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null) || REPO_ROOT=""
-NOTE_IN_GIT_REPO=false
-if [[ -z "$REPO_ROOT" ]]; then
+NOTE_IN_GIT_REPO=true
+if ! REPO_ROOT=$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null); then
+    # Both the normal and mount-boundary forms start with this diagnostic.
+    diagnostic=$(LC_ALL=C git -C "$CWD" rev-parse --git-dir 2>&1) && exit 0
+    [[ "$diagnostic" == 'fatal: not a git repository (or any '* ]] || exit 0
+    # A missing HEAD can make Git skip a .git directory during discovery.
+    ancestor=$(CDPATH='' cd -- "$CWD" && pwd -P) || exit 0
+    while :; do
+        [[ -x "$ancestor" && ! -e "$ancestor/.git" && ! -L "$ancestor/.git" ]] || exit 0
+        [[ "$ancestor" != / ]] || break
+        ancestor=${ancestor%/*}
+        ancestor=${ancestor:-/}
+    done
     REPO_ROOT="$CWD"
-else
-    NOTE_IN_GIT_REPO=true
+    NOTE_IN_GIT_REPO=false
 fi
 
 NOTE="$REPO_ROOT/.claude/handoff.md"
-if [[ ! -f "$NOTE" || ! -r "$NOTE" ]] || note_is_not_local; then
+if ! note_is_pending; then
     # No note HERE. Before going silent, the opt-in sibling scan (issue #257)
     # gets a chance to say whether there is one somewhere else - path and age
     # only. Unset root => sibling_context prints nothing => unchanged silence.

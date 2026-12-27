@@ -35,6 +35,7 @@ UNINSTALL_SH="$REPO_ROOT/uninstall.sh"
 # shared across the repo test suites — see commands/repo/tests/lib/assert.sh
 # (repo#307).
 source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/assert.sh"
+source "$REPO_ROOT/commands/repo/tests/lib/git-fixture.sh"
 
 if [[ ! -f "$HOOK" ]]; then
     echo "FATAL: hook not found at $HOOK" >&2
@@ -365,6 +366,67 @@ git -C "$TRACKED" add .claude/handoff.md
 run_hook "$TRACKED" startup
 assert_eq        "tracked note: exit 0"                      "0" "$HOOK_EXIT"
 assert_empty     "tracked note: no output"                   "$HOOK_OUT"
+
+# Discovery and index reads can fail independently. Both hooks must stay
+# silent about the file when Git cannot establish its tracking status.
+BROKEN="$(make_repo broken)"
+printf 'note in a damaged checkout\n' > "$BROKEN/.claude/handoff.md"
+git -C "$BROKEN" add .claude/handoff.md || exit 1
+printf 'bad index\n' > "$BROKEN/.git/index"
+run_hook "$BROKEN" startup
+assert_empty "unreadable index: no announcement" "$HOOK_OUT"
+printf '[invalid\n' >> "$BROKEN/.git/config"
+run_hook "$BROKEN" startup
+assert_eq "failed discovery: exit 0" "0" "$HOOK_EXIT"
+assert_empty "failed discovery: no inline announcement" "$HOOK_OUT"
+run_hook_pointer "$BROKEN" startup 1
+assert_empty "failed discovery: no pointer" "$HOOK_OUT"
+
+# Missing HEAD makes discovery report "not a git repository" even though the
+# index and working tree still exist. Start below it to check the ancestry.
+DAMAGED="$(make_repo damaged)"
+mkdir -p "$DAMAGED/project/.claude"
+printf 'note under damaged git metadata\n' > "$DAMAGED/project/.claude/handoff.md"
+git -C "$DAMAGED" add project/.claude/handoff.md || exit 1
+mv "$DAMAGED/.git/HEAD" "$DAMAGED/.git/HEAD.saved" || exit 1
+run_hook "$DAMAGED/project" startup
+assert_empty "damaged ancestor checkout: no cwd fallback" "$HOOK_OUT"
+
+# The parent index records the submodule itself. Its handoff.md belongs to
+# the initialized submodule's index.
+SUBMODULE="$SCRATCH/submodule"
+SOURCE_REPO="$SCRATCH/note-source"
+git_fixture_init "$SUBMODULE" || exit 1
+git_fixture_init "$SOURCE_REPO" || exit 1
+printf 'submodule note\n' > "$SOURCE_REPO/handoff.md"
+git -C "$SOURCE_REPO" add handoff.md || exit 1
+git -C "$SOURCE_REPO" -c user.name=Test -c user.email=test@example.com commit --no-gpg-sign -qm note || exit 1
+git -C "$SUBMODULE" -c protocol.file.allow=always submodule add -q "$SOURCE_REPO" .claude || exit 1
+run_hook "$SUBMODULE" startup
+assert_empty "tracked inside .claude submodule: no inline announcement" "$HOOK_OUT"
+run_hook_pointer "$SUBMODULE" startup 1
+assert_empty "tracked inside .claude submodule: no pointer" "$HOOK_OUT"
+
+# Use the volume's actual name matching even when core.ignoreCase disagrees.
+# On a case-sensitive volume the lowercase path can be a separate local note.
+CASE_REPO="$SCRATCH/mixed-case"
+git_fixture_init "$CASE_REPO" || exit 1
+mkdir "$CASE_REPO/.Claude"
+printf 'indexed mixed-case note\n' > "$CASE_REPO/.Claude/HandOff.md"
+git -C "$CASE_REPO" add .Claude/HandOff.md || exit 1
+if [[ -f "$CASE_REPO/.claude/handoff.md" ]]; then
+    git -C "$CASE_REPO" config core.ignoreCase false || exit 1
+    run_hook "$CASE_REPO" startup
+    assert_empty "case-insensitive volume: mixed-case tracked note stays silent" "$HOOK_OUT"
+    run_hook_pointer "$CASE_REPO" startup 1
+    assert_empty "case-insensitive volume: mixed-case tracked note gets no pointer" "$HOOK_OUT"
+else
+    git -C "$CASE_REPO" config core.ignoreCase true || exit 1
+    mkdir -p "$CASE_REPO/.claude"
+    printf 'distinct local note\n' > "$CASE_REPO/.claude/handoff.md"
+    run_hook "$CASE_REPO" startup
+    assert_contains "case-sensitive volume: distinct untracked note is inlined" "$HOOK_OUT" "distinct local note"
+fi
 
 # The index decides, whatever the ignore rules say: `git add -f` past an
 # ignore rule still tracks.
@@ -765,6 +827,8 @@ run_hook "$NOGIT" startup
 assert_eq        "non-git cwd: exit 0"                    "0" "$HOOK_EXIT"
 CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
 assert_contains  "non-git cwd: falls back to cwd as root" "$CTX" "$NOGIT/.claude/handoff.md"
+run_hook_pointer "$NOGIT" startup 1
+assert_contains  "non-git cwd: pointer still names the local note" "$HOOK_OUT" "$NOGIT/.claude/handoff.md"
 
 # ---------------------------------------------------------------------------
 echo ""
