@@ -11,6 +11,11 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-27
+
+- **PR #1603**: test: check heredoc worktree confinement through the pinned loom-guard
+- **Issue #1208** (closed): Verify structured heredoc worktree confinement in the Rust guard
+
 ### 2026-12-26
 
 - **PR #1592**: chore(loom): resync installed Loom to v0.20.184
