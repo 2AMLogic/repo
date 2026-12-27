@@ -78,10 +78,15 @@ The check-4 verdict never blocks; it auto-fixes, exactly as check 4 does in
 the Claude Code path. `install.sh` writes no `.claude/handoff.md` rule, so a
 fresh install reports `not gitignored` until the entry exists: add a
 `.claude/handoff.md` line to `.gitignore`, only if that file does not already
-carry that line, and say that it was added. Under `--dry-run`, report the
-verdict and add nothing. `TRACKED` means the note is already in the index,
-which no ignore rule can protect: do not add one, report it, and leave
-`git rm --cached .claude/handoff.md` to the operator.
+carry that line, and say that it was added. Then rerun
+`git check-ignore -q .claude/handoff.md`: an existing or new line can lose to
+a later `!` rule. If it still fails, name the winning rule to the operator
+(`git check-ignore -v .claude/handoff.md`) and do not write the note to disk.
+Under `--dry-run`, report the verdict and add nothing. `TRACKED` means the
+note is already in the index, which no ignore rule can protect: do not add
+one, report it, and leave
+`git rm --cached .claude/handoff.md` to the operator. Until then step 4 leaves
+the file as it is and gives the note in the conversation.
 
 ## Version check (step 3)
 

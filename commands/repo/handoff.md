@@ -324,9 +324,10 @@ reset actually did — any earlier and it is speculative.
 
 **Where it lives (both halves required):**
 
-1. `.claude/handoff.md` in this repo — repo-scoped and discoverable. Ensure
-   it is gitignored (step 0 already checked this; add a `.claude/handoff.md`
-   entry if not already covered) — the note is session state, never a commit.
+1. `.claude/handoff.md`, never committed. Just before writing, run
+   `git check-ignore -q` on it, adding the `.gitignore` entry if missing. If
+   it fails (tracked, or a `!` rule wins), write neither half: say why and give
+   the note in chat.
 2. **Claude Code only:** a pointer in the agent's auto-memory index
    (`MEMORY.md` in the memory directory, when one exists): a single line —
    `- Handoff note at .claude/handoff.md — READ FIRST, then delete note + this line.`

@@ -600,9 +600,23 @@ if [[ -f "$RUNTIMES" ]]; then
         'TRACKED` means the note is already in the index, which no ignore rule can protect: do not add one, report it'
     assert_contains "a tracked note is left to the operator" "$RT_BODY" \
         '`git rm --cached .claude/handoff.md` to the operator'
+    assert_matches "the guide rechecks the effective rule after the repair" "$RT_FLAT" \
+        'Then rerun `git check-ignore -q \.claude/handoff\.md`'
+    assert_matches "an overriding rule is named and the disk write withheld" "$RT_FLAT" \
+        'name the winning rule to the operator \(`git check-ignore -v \.claude/handoff\.md`\) and do not write the note to disk'
+    assert_matches "a tracked note is preserved at the write step" "$RT_FLAT" \
+        'step 4 leaves the file as it is and gives the note in the conversation'
 else
     no "handoff-runtimes.md exists" "not found at $RUNTIMES"
 fi
+# The write decision itself, shared by every runtime: a line in .gitignore is
+# not proof (a later `!` rule can win, and a tracked file ignores no rule), so
+# step 4 asks git immediately before writing and withholds both halves.
+STEP4_FLAT="$(awk '/^### 4\. / { s = 1 } s && /^\*\*What goes in/ { exit } s' "$HANDOFF" | tr '\n' ' ' | tr -s ' ')"
+assert_matches "step 4 checks the effective ignore rule just before writing" "$STEP4_FLAT" \
+    'Just before writing, run `git check-ignore -q` on it'
+assert_matches "step 4 withholds the write for a tracked or overridden note" "$STEP4_FLAT" \
+    'If it fails \(tracked, or a `!` rule wins\), write neither half: say why and give the note in chat'
 # The command's own Antigravity bullet calls a non-zero exit a blocking
 # failure; it must also say the printed verdict is not one, or an agent
 # reading only handoff.md stops on "not gitignored" exactly as before. The

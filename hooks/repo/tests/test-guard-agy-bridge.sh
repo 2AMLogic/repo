@@ -965,6 +965,19 @@ FRESH_OUT="$(pf_run "$T_FRESH")"
 assert_eq "a tracked note does not block the reader check" "0" "$?"
 assert_contains "a tracked note is not reported as safe" "$FRESH_OUT" \
     "check 4: .claude/handoff.md is TRACKED"
+# The step-4 write gate is `git check-ignore -q`: it must stay failing for a
+# tracked note even with the entry present, and for an entry a `!` rule beats.
+git -C "$T_FRESH" check-ignore -q .claude/handoff.md
+assert_eq "the write gate fails for a tracked note despite the entry" "1" "$?"
+git -C "$T_FRESH" rm -q --cached .claude/handoff.md
+printf '!.claude/*.md\n' >> "$T_FRESH/.gitignore"
+FRESH_OUT="$(pf_run "$T_FRESH")"
+assert_contains "an overridden entry is not reported as safe" "$FRESH_OUT" \
+    "check 4: .claude/handoff.md is not gitignored"
+git -C "$T_FRESH" check-ignore -q .claude/handoff.md
+assert_eq "the write gate fails when a later rule overrides the entry" "1" "$?"
+assert_contains "check-ignore -v names the overriding rule" \
+    "$(git -C "$T_FRESH" check-ignore -v .claude/handoff.md)" '!.claude/*.md'
 # The verdict is a report, not a pass: with no reader the block still fails.
 printf '{}\n' > "$T_FRESH/.agents/hooks.json"
 pf_run "$T_FRESH" >/dev/null
