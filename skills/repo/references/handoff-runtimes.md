@@ -100,7 +100,11 @@ npm view @openai/codex version 2>/dev/null   # latest Codex, if npm is available
 
 ## Restart block (step 5)
 
+Use these rows only after step 4 writes the new note to disk. For a note
+delivered in chat, copy it before quitting and paste it into the next session,
+even under `--force`.
+
 | Runtime | Quit | Update | Relaunch | Note |
 |---|---|---|---|---|
-| Antigravity CLI | `Ctrl+D Ctrl+D` or `/exit` | `agy update` | `cd <repo-root> && agy` (`agy -c` resumes) | announced by the `.agents/hooks.json` SessionStart hook |
+| Antigravity CLI | `Ctrl+D Ctrl+D` or `/exit` | `agy update` | `cd <repo-root> && agy` (`agy -c` resumes) | announced by the `.agents/hooks.json` SessionStart hook when the reader preflight passes. After a forced reader failure, run `cat .claude/handoff.md`. |
 | Codex CLI | `Ctrl+C` or `/exit` | `npm update -g @openai/codex` | `cd <repo-root> && codex` | not announced: `cat .claude/handoff.md` |

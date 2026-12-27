@@ -111,7 +111,7 @@
 #      routed to it, the jq-WRITE-failure terminal state is named, and the
 #      stale-script repair row -- which had no check behind it -- is out of
 #      the "Failing check" table
-#   8  --force proceeds but must correct the step-5 restart block
+#   8  step 5 uses the note delivered in step 4, including under --force
 #   9  the gitignore check and the REPO_HANDOFF_SIBLING_ROOT advisory are
 #      present, and the advisory does not block
 #  9c  the Antigravity branch gets the same check 4: its step-0 block prints
@@ -132,6 +132,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/git-fixture.sh"
 git_fixture_scrub_env
 
 HANDOFF="$REPO_ROOT/commands/repo/handoff.md"
+RUNTIMES="$REPO_ROOT/skills/repo/references/handoff-runtimes.md"
 HOOK="$REPO_ROOT/hooks/repo/session-start-handoff.sh"
 INSTALL="$REPO_ROOT/install.sh"
 
@@ -504,13 +505,26 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 8. --force keeps the restart block honest
+# 8. Restart instructions distinguish the new note from any older file.
 # ---------------------------------------------------------------------------
 echo
-echo "-- 8. --force --"
+echo "-- 8. restart instructions --"
 assert_contains "--force is described in step 0" "$PRE_SECTION" '`--force`'
 RESTART_SECTION="$(awk '/^### 5\. Emit the restart block/{f=1} /^## Principles/{f=0} f' "$HANDOFF")"
-assert_contains "step 5 handles the --force case" "$RESTART_SECTION" '--force'
+# The decision must precede the first restart example, including in the
+# guide an Antigravity or Codex operator can read directly.
+RESTART_INTRO="$(awk '/^```/{exit} {print}' <<<"$RESTART_SECTION" | tr '\n' ' ')"
+assert_contains "a chat-only handoff ends before any restart block, even under --force" \
+    "$RESTART_INTRO" 'If step 4 gave the note only in chat, even under `--force`, end with'
+assert_contains "the operator can carry the chat note across sessions" \
+    "$RESTART_INTRO" 'Copy the note above before quitting and paste it into your next session.'
+assert_contains "the restart block requires a successful write of the new note" \
+    "$RESTART_INTRO" 'Only print a restart block after step 4 writes the new note to disk.'
+RUNTIME_RESTART_INTRO="$(awk '/^## Restart block /{f=1} f && /^\|/{exit} f' "$RUNTIMES" | tr '\n' ' ')"
+assert_contains "the Antigravity and Codex restart rows require the new note on disk" \
+    "$RUNTIME_RESTART_INTRO" 'Use these rows only after step 4 writes the new note to disk.'
+assert_contains "step 5 handles a saved note after a forced reader failure" "$RESTART_SECTION" \
+    'Under `--force` past a failed step-0 preflight'
 assert_matches "step 5 says the note will NOT be announced" "$RESTART_SECTION" \
     'NOT be announced|not be announced'
 assert_contains "step 5 tells the operator to read it by hand" "$RESTART_SECTION" \
@@ -565,7 +579,6 @@ assert_not_contains "the gitignore row is no longer a blocking repair row" \
 # ---------------------------------------------------------------------------
 echo
 echo "-- 9c. the Antigravity branch's check 4 (repo#1602) --"
-RUNTIMES="$REPO_ROOT/skills/repo/references/handoff-runtimes.md"
 if [[ -f "$RUNTIMES" ]]; then
     ok "handoff-runtimes.md exists"
     RT_BODY="$(cat "$RUNTIMES")"
@@ -620,9 +633,8 @@ assert_matches "step 4 withholds the write for a tracked or overridden note" "$S
 # The command's own Antigravity bullet calls a non-zero exit a blocking
 # failure; it must also say the printed verdict is not one, or an agent
 # reading only handoff.md stops on "not gitignored" exactly as before. The
-# command sits 13 bytes under Antigravity's /skill preload cap
-# (hooks/repo/tests/test-install-codex-skill.sh), so this is the one sentence
-# that fits; the rule's detail lives in the guide, as that cap requires.
+# command must fit Antigravity's /skill preload cap
+# (hooks/repo/tests/test-install-codex-skill.sh), so its detail lives in the guide.
 assert_matches "step 0's Antigravity bullet says its check-4 line never blocks" "$PRE_SECTION" \
     'the repair\. Its check-4 line never blocks\.'
 
