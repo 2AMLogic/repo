@@ -3,6 +3,31 @@
 `/repo:branches --prune` and `/repo:reset --prune` use this block to delete
 branches that passed the permanent-loss check.
 
+## Establish exclusive worktree access
+
+A switch can release its index lock, run `post-index-change`, and only then
+publish its new `HEAD`. During the hook an idle and a switching worktree can
+have identical refs, index and files. Git has no checkout lock that prune can
+take for this whole interval.
+
+Establish who can change **any** worktree of this clone as part of the existing
+prune confirmation. In a private checkout, the owner must have drained worktree
+writers and keep them stopped through pruning. A shared runner can instead
+serialize its writers. Each takes the directory lock
+`$common/repo-worktree-write.lock` with `mkdir` **before starting Git**, and
+removes it with `rmdir` after Git exits. This includes checkout, rebase, bisect
+and adding or removing worktrees. An existing maintenance lease covering all
+such writers for the whole prune also suffices.
+
+Only inside that window or runner, supply `REPO_PRUNE_WORKTREE_SCOPE` as the
+physical, absolute Git common directory of this clone to the deletion call.
+Resolve it with `git rev-parse --git-common-dir` followed by `pwd -P` from
+that directory. Keep the assignment local to the invocation. An ordinary Git client ignores the directory
+lock. If an editor, shell, agent or another host can still start an
+uncoordinated writer, leave the scope unset and report KEEP. A branch-deletion
+confirmation, a worktree listing or an idle process snapshot alone cannot
+establish this scope.
+
 ## The block
 
 Run this in one call per SAFE record, with its step 1 branch assignment, its
@@ -16,6 +41,10 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
     exit 1
   }
 
+  has_line() {
+    [[ $'\n'"$1"$'\n' == *$'\n'"$2"$'\n'* ]]
+  }
+
   ref="refs/heads/$branch"
   if ! current_tip=$(git show-ref --verify --hash "$ref") ||
      [ "$current_tip" != "<branch-sha>" ]; then
@@ -25,9 +54,13 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
      ! common=$(CDPATH= cd "$common" && pwd -P); then
     keep_branch 'unverifiable: cannot locate the common git dir'
   fi
+  [ "${REPO_PRUNE_WORKTREE_SCOPE:-}" = "$common" ] ||
+    keep_branch 'unverifiable: exclusive access to all worktrees is not established'
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/repo-branch-prune.XXXXXX") ||
     keep_branch 'unverifiable: cannot create a temporary directory'
   lock_token=${scratch##*/}
+  writer_lock="$common/repo-worktree-write.lock"
+  owns_writer_lock=false
   index_locks=()
   release_prune_locks() {
     for lock in ${index_locks[@]+"${index_locks[@]}"}; do
@@ -36,11 +69,16 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
         rm -f -- "$lock"
       fi
     done
+    if [ "$owns_writer_lock" = true ]; then rmdir "$writer_lock"; fi
     rm -f -- "$scratch/ref-lock"
     rmdir "$scratch"
   }
   trap release_prune_locks EXIT
   trap 'exit 1' HUP INT TERM
+
+  mkdir "$writer_lock" 2>/dev/null ||
+    keep_branch 'unverifiable: worktree writer active or writer lock unavailable'
+  owns_writer_lock=true
 
   # A switch can hold the index lock before it publishes the new HEAD.
   gitdirs=("$common" "$common"/worktrees/*)
@@ -55,9 +93,7 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
   done
   worktrees=$(git worktree list --porcelain) ||
     keep_branch 'unverifiable: git worktree list failed'
-  if grep -qxF "branch $ref" <<< "$worktrees"; then
-    keep_branch 'checked out in a worktree'
-  fi
+  if has_line "$worktrees" "branch $ref"; then keep_branch 'checked out in a worktree'; fi
   for gitdir in "${gitdirs[@]}"; do
     for state in rebase-merge/head-name rebase-apply/head-name rebase-merge/update-refs BISECT_START; do
       file="$gitdir/$state"
@@ -65,7 +101,7 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
       contents=$(cat "$file") || keep_branch "unverifiable: cannot read worktree state ($state)"
       case "$state" in
         rebase-merge/update-refs)
-          if grep -qxF "$ref" <<< "$contents"; then
+          if has_line "$contents" "$ref"; then
             keep_branch 'a rebase will update it in a worktree'
           fi ;;
         BISECT_START)
@@ -81,29 +117,48 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
   if [ '<delete-flag>' = -d ]; then
     upstream=$(git for-each-ref --format='%(upstream)' -- "$ref") ||
       keep_branch 'unverifiable: upstream lookup failed'
-    merged_into=
+    merge_ref=HEAD
     if [ -n "$upstream" ]; then
-      merged_into=$(git rev-parse --verify --quiet "$upstream^{commit}") || merged_into=
+      # for-each-ref can include descendants of a missing ref.
+      refs=$(git for-each-ref --format='%(refname)' -- "$upstream") ||
+        keep_branch 'unverifiable: upstream lookup failed'
+      if has_line "$refs" "$upstream"; then merge_ref=$upstream; fi
     fi
-    if [ -z "$merged_into" ]; then
-      merged_into=$(git rev-parse --verify --quiet 'HEAD^{commit}') ||
-        keep_branch 'unverifiable: -d compares against the upstream or HEAD, and neither resolves to a commit'
-    fi
-    git merge-base --is-ancestor "<branch-sha>" "$merged_into" ||
-      keep_branch "not merged into ${upstream:-HEAD}, which -d requires"
+    merged_into=$(git show-ref --head --verify --hash -- "$merge_ref") ||
+      keep_branch 'unverifiable: cannot resolve the exact merge target'
+    git merge-base --is-ancestor "<branch-sha>" "$merged_into" || {
+      [ "$?" -eq 1 ] || keep_branch 'unverifiable: merge check failed'
+      keep_branch "not merged into $merge_ref, which -d requires"
+    }
   fi
   if ! delete_error=$(git update-ref --no-deref -d "$ref" '<branch-sha>' 2>&1); then
     keep_branch "unverifiable: could not delete the reviewed branch tip ($delete_error)"
   fi
 
-  remove_branch_section() {
+  remove_and_check_branch_config() {
     config_keys=$(git config --local --no-includes --name-only --list) || return 1
     while IFS= read -r key; do
       if [ "${key%.*}" = "branch.$branch" ]; then
-        git config --local --remove-section "branch.$branch"
-        return $?
+        git config --local --remove-section "branch.$branch" || return 1
+        break
       fi
     done <<< "$config_keys"
+
+    # A later branch of the same name would inherit repository settings from
+    # includes and config.worktree files, even in other linked worktrees.
+    for gitdir in "${gitdirs[@]}"; do
+      [ -d "$gitdir" ] || continue
+      config_keys=$(git --git-dir="$gitdir" config --includes --show-scope --name-only --list) || return 1
+      while IFS=$'\t' read -r scope key; do
+        case "$scope" in
+          local|worktree)
+            if [ "${key%.*}" = "branch.$branch" ]; then
+              printf 'Branch settings remain in %s (%s scope).\n' "$gitdir" "$scope" >&2
+              return 1
+            fi ;;
+        esac
+      done <<< "$config_keys"
+    done
   }
 
   clean_deleted_branch_config() (
@@ -116,7 +171,7 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
       IFS= read -r response <&4 && [ "$response" = 'prepare: ok' ] || return 1
 
     cleanup_status=0
-    remove_branch_section || cleanup_status=$?
+    remove_and_check_branch_config || cleanup_status=$?
     printf 'abort\n' >&3 && IFS= read -r response <&4 && [ "$response" = 'abort: ok' ] || return 1
     return "$cleanup_status"
   )
@@ -138,7 +193,9 @@ and its ref in place.
 
 ## Worktree, merge and config checks
 
-- The block holds the existing worktrees' index locks through the worktree scan
+- The repository-wide writer lock covers the occupancy checks, ref deletion and
+  config cleanup. A busy or stale lock returns KEEP. Only its owner releases it.
+  The block also holds the existing worktrees' index locks through the scan
   and ref deletion. A busy index keeps the branch, including when `git switch`
   is paused in a checkout filter and has yet to update `HEAD`.
 - The worktree inventory identifies checked-out branches. Each worktree's Git
@@ -154,10 +211,9 @@ and its ref in place.
   (exit 2) so the operator sees that the reviewed ref was deleted and cleanup
   could not finish safely.
 
-Run pruning while other worktree operations are idle. A command that has
-resolved the branch but is paused outside the index-lock phase, or a worktree
-created during the scan, can still race the deletion and leave a `HEAD`
-pointing at the missing branch.
+Cleanup checks effective repository-local and worktree settings in the main
+and linked worktrees, including active config includes. Settings left in those
+scopes produce `PARTIAL` and remain available for inspection.
 
 ## Reading a `-d` refusal
 

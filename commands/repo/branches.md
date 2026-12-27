@@ -421,9 +421,10 @@ the deletion guide: `git branch -d`/`-D -- <name>` deletes by name, so a
 commit added since the tip read would go with the branch.
 
 **Read before running this step:** `.claude/skills/repo/references/branches-deletion.md`
-(or `.agents/skills/repo/references/branches-deletion.md`). After confirmation,
-run its block in one call per SAFE record, with its step 1 branch assignment,
-its original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
+(or `.agents/skills/repo/references/branches-deletion.md`). At confirmation,
+establish exclusive access to all worktree writers as described there. If
+access cannot be established, report KEEP. Inside that scope, run its block in
+one call per SAFE record, with its step 1 branch assignment, its original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
 `no unique commits`, `-D` for a `landed` tag). The block removes the ref only
 while it still holds `<branch-sha>`, and keeps a branch that is checked out in
 a worktree, under a rebase or bisect, or — for `-d` — not merged.
