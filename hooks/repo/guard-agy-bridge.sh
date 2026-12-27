@@ -7,6 +7,10 @@
 # (PreToolUse) and hooks/repo/session-start-handoff.sh (SessionStart), and
 # translates their responses back into Antigravity's JSON wire format.
 #
+# A SessionStart systemMessage is not a place for text from the checkout
+# (repo#1606): the handoff hook runs in its pointer-only mode here, so the
+# message names a pending note's path and age and never carries its contents.
+#
 # A run_command the guard cannot judge is denied: missing jq, a missing or
 # non-executable guard, a failed guard run, or a guard answer that is not a
 # decision. Everything else (other events and tools, malformed inputs, and any
@@ -45,7 +49,7 @@ if [[ "$EVENT" == "SessionStart" ]]; then
   fi
   HANDOFF_OUT="$(jq -cn --arg cwd "$CWD" \
     '{cwd:$cwd, hook_event_name:"SessionStart", source:"startup"}' \
-    | "$SCRIPT_DIR/session-start-handoff.sh" 2>/dev/null)" || HANDOFF_OUT=""
+    | REPO_HANDOFF_POINTER_ONLY=1 "$SCRIPT_DIR/session-start-handoff.sh" 2>/dev/null)" || HANDOFF_OUT=""
   CTX="$(printf '%s' "$HANDOFF_OUT" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null)" || CTX=""
   if [[ -n "$CTX" ]]; then
     jq -cn --arg ctx "$CTX" '{injectSteps:[{systemMessage:{systemMessage:$ctx}}]}'

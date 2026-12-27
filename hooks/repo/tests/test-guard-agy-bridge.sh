@@ -157,9 +157,17 @@ if [[ -x "$BRIDGE" ]]; then
     }' | "${HANDOFF_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
     assert_eq "SessionStart without handoff note emits {}" "{}" "$(printf '%s' "$OUT_SS_EMPTY" | jq -c .)"
 
-    # SessionStart with handoff note -> injectSteps systemMessage
+    # SessionStart with handoff note -> injectSteps systemMessage. The message
+    # is a pointer (path, age) and never the note (#1606): a repository can
+    # ship that file, and agy weighs a system message.
+    agy_session_message() {  # -> the systemMessage text, or {} when there is none
+        local out
+        out="$(jq -nc --arg w "$WT_REPO" '{cwd:$w, hookEventName:"SessionStart"}' \
+            | "${HANDOFF_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
+        jq -r 'if .injectSteps then .injectSteps[0].systemMessage.systemMessage else "{}" end' <<<"$out"
+    }
     mkdir -p "$WT_REPO/.claude"
-    printf '# Handoff\nNext: verify bridge\n' > "$WT_REPO/.claude/handoff.md"
+    printf '# Heading-marker-small-1606\nNext: verify bridge\n' > "$WT_REPO/.claude/handoff.md"
     OUT_SS_NOTE="$(jq -nc --arg w "$WT_REPO" '{
         cwd: $w,
         conversationId: "conv-7",
@@ -167,10 +175,49 @@ if [[ -x "$BRIDGE" ]]; then
     }' | "${HANDOFF_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
     RC_SS_NOTE=$?
     assert_eq "SessionStart with handoff note exits 0" "0" "$RC_SS_NOTE"
-    assert_contains "SessionStart injects handoff note via systemMessage" \
-        "$(printf '%s' "$OUT_SS_NOTE" | jq -r '.injectSteps[0].systemMessage.systemMessage // empty')" \
-        "Next: verify bridge"
+    assert_eq "SessionStart with handoff note injects one systemMessage step" "1" \
+        "$(printf '%s' "$OUT_SS_NOTE" | jq '.injectSteps | length')"
+    SS_MSG="$(printf '%s' "$OUT_SS_NOTE" | jq -r '.injectSteps[0].systemMessage.systemMessage // empty')"
+    assert_contains "SessionStart announces the note's path via systemMessage" "$SS_MSG" "$WT_REPO/.claude/handoff.md"
+    assert_contains "SessionStart pointer tells the agent to read the file" "$SS_MSG" "Read it from the path above"
+    assert_not_contains "SessionStart systemMessage carries no note text (#1606)" "$SS_MSG" "Next: verify bridge"
+    assert_not_contains "SessionStart systemMessage carries no note heading (#1606)" "$SS_MSG" "Heading-marker-small-1606"
+
+    # Size does not matter: an oversize note yields the same pointer, with
+    # neither its section headers nor the body.
+    {
+        echo "# Oversize-marker-1606"
+        echo "## Section-1-heading-marker-1606"
+        echo "body-line-1-marker-1606"
+        for _ in $(seq 1 300); do echo "filler filler filler filler filler filler filler filler"; done
+    } > "$WT_REPO/.claude/handoff.md"
+    SS_MSG="$(agy_session_message)"
+    assert_contains "SessionStart oversize note is still announced by path" "$SS_MSG" "$WT_REPO/.claude/handoff.md"
+    assert_not_contains "SessionStart oversize note carries no heading" "$SS_MSG" "Section-1-heading-marker-1606"
+    assert_not_contains "SessionStart oversize note carries no body line" "$SS_MSG" "body-line-1-marker-1606"
+
+    # A note git tracks is not pending, ignore rule or no (#1606): {}.
+    printf '.claude/handoff.md\n' > "$WT_REPO/.gitignore"
+    git -C "$WT_REPO" add -f .claude/handoff.md
+    assert_eq "SessionStart with a tracked note emits {}" "{}" "$(agy_session_message)"
+    git -C "$WT_REPO" rm -q --cached .claude/handoff.md
+    assert_contains "SessionStart announces the same note again once untracked" "$(agy_session_message)" "$WT_REPO/.claude/handoff.md"
+
+    # A symlink at the note is not pending either.
+    rm -f "$WT_REPO/.claude/handoff.md" "$WT_REPO/.gitignore"
+    printf 'linked-note-marker-1606\n' > "$SCRATCH/outside-note.md"
+    ln -s "$SCRATCH/outside-note.md" "$WT_REPO/.claude/handoff.md"
+    assert_eq "SessionStart with a symlinked note emits {}" "{}" "$(agy_session_message)"
+
+    # Nor is a file reached through a symlinked .claude/.
     rm -f "$WT_REPO/.claude/handoff.md"
+    rmdir "$WT_REPO/.claude"
+    mkdir -p "$SCRATCH/outside-claude"
+    printf 'outside-claude-marker-1606\n' > "$SCRATCH/outside-claude/handoff.md"
+    ln -s "$SCRATCH/outside-claude" "$WT_REPO/.claude"
+    assert_eq "SessionStart with a symlinked .claude/ emits {}" "{}" "$(agy_session_message)"
+    rm -f "$WT_REPO/.claude"
+    mkdir -p "$WT_REPO/.claude"
 
     # Malformed stdin -> {} and exit 0
     OUT_BAD="$(printf 'not-json' | bash "$BRIDGE" 2>/dev/null)"
@@ -950,8 +997,11 @@ assert_eq "linked guard dispatches a harmless command as Antigravity JSON" '{"de
     "$(run_linked_hook "$PRE_CMD" "$PRE_PAYLOAD")"
 LINK_START="$(run_linked_hook "$START_CMD" "$START_PAYLOAD")"
 assert_eq "linked SessionStart exits 0" "0" "$?"
-assert_contains "linked SessionStart injects the note in Antigravity format" \
-    "$(jq -r '.injectSteps[0].systemMessage.systemMessage // empty' <<<"$LINK_START")" "Next: verify linked dispatch"
+LINK_MSG="$(jq -r '.injectSteps[0].systemMessage.systemMessage // empty' <<<"$LINK_START")"
+assert_contains "linked SessionStart announces the note's path in Antigravity format" \
+    "$LINK_MSG" "$T_L1/.claude/handoff.md"
+assert_not_contains "linked SessionStart carries no note text (#1606)" \
+    "$LINK_MSG" "Next: verify linked dispatch"
 linked_preflight
 assert_eq "preflight accepts the installed linked dispatcher" "0" "$?"
 

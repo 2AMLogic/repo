@@ -16,6 +16,10 @@
 #     additionalContext describing .claude/handoff.md (path, age, staleness) and
 #     the note payload: the full body inlined at/under the size cap, a
 #     headers-only outline plus an oversize warning above it (issue #33)
+#   - announces only the operator's own untracked, regular-file note: one git
+#     tracks, or one reached through a symlink, is not pending (issue #1606)
+#   - with REPO_HANDOFF_POINTER_ONLY=1 (the Antigravity bridge, issue #1606)
+#     announces the path and age and carries no byte of the note
 #   - never exits non-zero, never emits malformed JSON, never writes the note
 
 set -uo pipefail
@@ -93,6 +97,15 @@ run_hook_sibling() {  # <cwd> <source> <sibling-root>
 run_hook_sibling_as_role() {  # <cwd> <source> <sibling-root> <role>
     HOOK_OUT=$(jq -nc --arg w "$1" --arg s "$2" '{cwd:$w, source:$s}' \
         | LOOM_ROLE="$4" REPO_HANDOFF_SIBLING_ROOT="$3" bash "$HOOK" 2>/dev/null)
+    HOOK_EXIT=$?
+}
+
+# run_hook_pointer <cwd> <source> <REPO_HANDOFF_POINTER_ONLY value> -> like
+# run_hook, but with the pointer-only mode guard-agy-bridge.sh selects for
+# Antigravity (issue #1606).
+run_hook_pointer() {  # <cwd> <source> <pointer-only value>
+    HOOK_OUT=$(jq -nc --arg w "$1" --arg s "$2" '{cwd:$w, source:$s}' \
+        | LOOM_ROLE= REPO_HANDOFF_SIBLING_ROOT= REPO_HANDOFF_POINTER_ONLY="$3" bash "$HOOK" 2>/dev/null)
     HOOK_EXIT=$?
 }
 
@@ -336,6 +349,134 @@ run_hook "$OVER1" startup
 CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
 assert_contains  "boundary+1: one byte over falls back"   "$CTX" "OVERSIZE"
 assert_not_contains "boundary+1: body omitted over cap"   "$CTX" "unique-over-sentinel"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- a shipped note is not pending: tracked, or reached through a symlink (#1606) --"
+# ---------------------------------------------------------------------------
+# The note is the operator's session state, never a commit, and the hook
+# inlines its body - so a file a repository can ship at that path is not
+# announced at all. It reads as "no note here".
+
+# Tracked, the ordinary way.
+TRACKED="$(make_repo tracked)"
+printf 'tracked-note-sentinel\n' > "$TRACKED/.claude/handoff.md"
+git -C "$TRACKED" add .claude/handoff.md
+run_hook "$TRACKED" startup
+assert_eq        "tracked note: exit 0"                      "0" "$HOOK_EXIT"
+assert_empty     "tracked note: no output"                   "$HOOK_OUT"
+
+# The index decides, whatever the ignore rules say: `git add -f` past an
+# ignore rule still tracks.
+FORCED="$(make_repo forced)"
+printf '.claude/handoff.md\n' > "$FORCED/.gitignore"
+printf 'forced-note-sentinel\n' > "$FORCED/.claude/handoff.md"
+git -C "$FORCED" add -f .claude/handoff.md
+run_hook "$FORCED" startup
+assert_eq        "tracked despite an ignore rule: exit 0"   "0" "$HOOK_EXIT"
+assert_empty     "tracked despite an ignore rule: no output" "$HOOK_OUT"
+
+# Removing it from the index releases the very same file. A tracked sibling
+# under .claude/ does not rub off on the note: the index is asked about the
+# note alone.
+printf '{}\n' > "$FORCED/.claude/settings.json"
+git -C "$FORCED" add .claude/settings.json
+git -C "$FORCED" rm -q --cached .claude/handoff.md
+run_hook "$FORCED" startup
+CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
+assert_contains  "untracked again (git rm --cached): note is pending" "$CTX" "$FORCED/.claude/handoff.md"
+assert_contains  "untracked again (git rm --cached): body is inlined" "$CTX" "forced-note-sentinel"
+
+# A symlink at the note, pointing outside the repository.
+SLNOTE="$(make_repo symlink-note)"
+printf 'outside-note-sentinel\n' > "$SCRATCH/outside-note.md"
+ln -s "$SCRATCH/outside-note.md" "$SLNOTE/.claude/handoff.md"
+run_hook "$SLNOTE" startup
+assert_eq        "symlinked note: exit 0"                    "0" "$HOOK_EXIT"
+assert_empty     "symlinked note: no output"                 "$HOOK_OUT"
+
+# A regular file reached through a symlinked .claude/. Here the target is a
+# TRACKED file under its real name, which the index would not know as
+# .claude/handoff.md: the symlink check is what keeps it out.
+SLDIR="$(make_repo symlink-dir)"
+mkdir -p "$SLDIR/docs"
+printf 'tracked-through-symlink-sentinel\n' > "$SLDIR/docs/handoff.md"
+git -C "$SLDIR" add docs/handoff.md
+rmdir "$SLDIR/.claude"
+ln -s docs "$SLDIR/.claude"
+run_hook "$SLDIR" startup
+assert_eq        "symlinked .claude/: exit 0"                "0" "$HOOK_EXIT"
+assert_empty     "symlinked .claude/: no output"             "$HOOK_OUT"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- pointer-only mode: REPO_HANDOFF_POINTER_ONLY=1, the Antigravity bridge (#1606) --"
+# ---------------------------------------------------------------------------
+# guard-agy-bridge.sh forwards this hook's context as a systemMessage, which a
+# repository could fill by shipping a note. In this mode the hook still
+# announces a pending note - path, age, the one-shot directive - and carries
+# none of its bytes: not the body, not the headers, at any size.
+run_hook_pointer "$FRESH" startup 1
+assert_eq        "pointer: exit 0"                           "0" "$HOOK_EXIT"
+if printf '%s' "$HOOK_OUT" | jq -e . >/dev/null 2>&1; then
+    ok "pointer: stdout is well-formed JSON"
+else
+    no "pointer: stdout is well-formed JSON" "got [$HOOK_OUT]"
+fi
+LINES=$(printf '%s' "$HOOK_OUT" | grep -c . || true)
+assert_eq        "pointer: exactly one output line"          "1" "$LINES"
+CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
+assert_contains  "pointer: names the note path"              "$CTX" "$FRESH/.claude/handoff.md"
+assert_contains  "pointer: reports age"                      "$CTX" "just now"
+assert_contains  "pointer: says the contents are left out"   "$CTX" "not in this message"
+assert_contains  "pointer: directive present"                "$CTX" "Read the note in full before doing anything else"
+assert_contains  "pointer: conditions deletion on operator session" "$CTX" "If you are the operator's interactive session"
+assert_contains  "pointer: instructs role agents not to delete" "$CTX" "do NOT act on this"
+# Not one byte of the note: title, prose, section header.
+assert_not_contains "pointer: title header never carried"   "$CTX" "Handoff — 2026-07-27"
+assert_not_contains "pointer: body prose never carried"     "$CTX" "PR #41 awaits review"
+assert_not_contains "pointer: section headers never carried" "$CTX" "In-flight — resolve before anything else"
+assert_not_contains "pointer: no inline body markers"       "$CTX" "BEGIN HANDOFF NOTE"
+
+run_hook_pointer "$FRESH" resume 1
+CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
+assert_contains  "pointer: fires on resume too"             "$CTX" "$FRESH/.claude/handoff.md"
+
+# Size is irrelevant: an oversize note gets the same pointer, with neither
+# the outline nor the oversize warning.
+run_hook_pointer "$MANY" startup 1
+assert_eq        "pointer oversize: exit 0"                 "0" "$HOOK_EXIT"
+CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
+assert_contains  "pointer oversize: names the note path"    "$CTX" "$MANY/.claude/handoff.md"
+assert_not_contains "pointer oversize: no headers outline"  "$CTX" "Section 1"
+assert_not_contains "pointer oversize: no oversize warning" "$CTX" "OVERSIZE"
+assert_not_contains "pointer oversize: no body"             "$CTX" "body-line-1"
+
+# Staleness is part of the pointer.
+set_mtime_ago "$AGED/.claude/handoff.md" -8d "8 days ago"
+run_hook_pointer "$AGED" startup 1
+CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
+assert_contains  "pointer stale: age label"                 "$CTX" "8d old"
+assert_contains  "pointer stale: flagged STALE"             "$CTX" "STALE"
+
+# A shipped note is not announced in this mode either.
+run_hook_pointer "$TRACKED" startup 1
+assert_empty     "pointer: tracked note gets no output"     "$HOOK_OUT"
+run_hook_pointer "$SLNOTE" startup 1
+assert_empty     "pointer: symlinked note gets no output"   "$HOOK_OUT"
+run_hook_pointer "$SLDIR" startup 1
+assert_empty     "pointer: symlinked .claude/ gets no output" "$HOOK_OUT"
+
+# Audience gating is unchanged: a role session is told nothing.
+HOOK_OUT=$(jq -nc --arg w "$FRESH" '{cwd:$w, source:"startup"}' \
+    | LOOM_ROLE=builder REPO_HANDOFF_SIBLING_ROOT= REPO_HANDOFF_POINTER_ONLY=1 bash "$HOOK" 2>/dev/null)
+assert_eq        "pointer: LOOM_ROLE session exits 0"        "0" "$?"
+assert_empty     "pointer: LOOM_ROLE session gets no output" "$HOOK_OUT"
+
+# Only the exact value selects the mode; anything else is the ordinary banner.
+run_hook_pointer "$FRESH" startup 0
+CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
+assert_contains  "pointer=0: the ordinary banner inlines the body" "$CTX" "PR #41 awaits review"
 
 # ---------------------------------------------------------------------------
 echo ""
