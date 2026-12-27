@@ -41,6 +41,10 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
     exit 1
   }
 
+  can_inspect_dir() {
+    [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]
+  }
+
   has_line() {
     [[ $'\n'"$1"$'\n' == *$'\n'"$2"$'\n'* ]]
   }
@@ -50,6 +54,11 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
      [ "$current_tip" != "<branch-sha>" ]; then
     keep_branch 'unverifiable: branch tip changed or could not be read'
   fi
+  # git worktree list reports a symbolic HEAD by its final target only.
+  symref_status=0
+  git symbolic-ref -q "$ref" >/dev/null || symref_status=$?
+  [ "$symref_status" -eq 1 ] ||
+    keep_branch 'unverifiable: a symbolic ref, or could not tell whether it is one'
   if ! common=$(git rev-parse --git-common-dir) || [ -z "$common" ] ||
      ! common=$(CDPATH= cd "$common" && pwd -P); then
     keep_branch 'unverifiable: cannot locate the common git dir'
@@ -80,8 +89,29 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
     keep_branch 'unverifiable: worktree writer active or writer lock unavailable'
   owns_writer_lock=true
 
+  # git worktree list can exit 0 while omitting what it cannot read.
+  shopt -s nullglob dotglob
+  gitdirs=("$common")
+  if [ -e "$common/worktrees" ] || [ -L "$common/worktrees" ]; then
+    can_inspect_dir "$common/worktrees" ||
+      keep_branch 'unverifiable: cannot read the linked worktree directory'
+    gitdirs+=("$common"/worktrees/*)
+  fi
+  for gitdir in "${gitdirs[@]}"; do
+    can_inspect_dir "$gitdir" ||
+      keep_branch 'unverifiable: cannot inspect a worktree git dir'
+    head=$(cat "$gitdir/HEAD") || keep_branch 'unverifiable: cannot read a worktree HEAD'
+    [[ $head == 'ref: refs/'* || $head =~ ^[0-9a-f]{40,}$ ]] ||
+      keep_branch 'unverifiable: unrecognized worktree HEAD'
+    for state in rebase-merge rebase-apply; do
+      dir="$gitdir/$state"
+      [ -e "$dir" ] || [ -L "$dir" ] || continue
+      can_inspect_dir "$dir" ||
+        keep_branch "unverifiable: cannot inspect worktree state ($state)"
+    done
+  done
+
   # A switch can hold the index lock before it publishes the new HEAD.
-  gitdirs=("$common" "$common"/worktrees/*)
   for gitdir in "${gitdirs[@]}"; do
     [ -d "$gitdir" ] || continue
     lock="$gitdir/index.lock"
@@ -94,6 +124,16 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
   worktrees=$(git worktree list --porcelain) ||
     keep_branch 'unverifiable: git worktree list failed'
   if has_line "$worktrees" "branch $ref"; then keep_branch 'checked out in a worktree'; fi
+  listed=0
+  described=0
+  while IFS= read -r line; do
+    case "$line" in
+      'worktree '*) listed=$((listed + 1)) ;;
+      'branch '*|detached|bare) described=$((described + 1)) ;;
+    esac
+  done <<< "$worktrees"
+  [ "$listed" -eq "${#gitdirs[@]}" ] && [ "$described" -eq "$listed" ] ||
+    keep_branch 'unverifiable: incomplete worktree inventory (see git worktree prune)'
   for gitdir in "${gitdirs[@]}"; do
     for state in rebase-merge/head-name rebase-apply/head-name rebase-merge/update-refs BISECT_START; do
       file="$gitdir/$state"
@@ -198,6 +238,12 @@ and its ref in place.
   The block also holds the existing worktrees' index locks through the scan
   and ref deletion. A busy index keeps the branch, including when `git switch`
   is paused in a checkout filter and has yet to update `HEAD`.
+- The inventory must be complete. Every Git directory and rebase state
+  directory must be readable, each `HEAD` must be readable and recognizable,
+  and `git worktree list` must describe exactly one worktree per Git directory,
+  each with a branch, `detached` or `bare`. Anything else returns KEEP.
+- A symbolic branch ref is always kept: the listing names only the final target
+  of a worktree's `HEAD`, so a checkout through that ref is not visible.
 - The worktree inventory identifies checked-out branches. Each worktree's Git
   directory records its rebase branch (`rebase-merge/head-name` or
   `rebase-apply/head-name`), pending `rebase --update-refs` targets

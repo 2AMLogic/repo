@@ -1543,6 +1543,70 @@ assert_prune_keeps "$RACE" race-bs-main "$(doc_resolve "$RACE" race-bs-main main
     "a branch under an in-progress bisect in the main worktree is kept"
 git -C "$RACE" bisect reset >/dev/null 2>&1 || exit 1
 git -C "$RACE" checkout -q main || exit 1
+# (j) an inventory that cannot be completed. git worktree list exits 0 while
+#     leaving out, or not describing, what it cannot read.
+git -C "$RACE" worktree add -q -b race-hidden "$SCRATCH/race-hidden" main >/dev/null 2>&1 || exit 1
+git -C "$RACE" branch race-spare main || exit 1
+hidden_ids=$(doc_resolve "$RACE" race-hidden main) || exit 1
+spare_ids=$(doc_resolve "$RACE" race-spare main) || exit 1
+hidden_gitdir=$(git -C "$SCRATCH/race-hidden" rev-parse --absolute-git-dir) || exit 1
+if [ "$(id -u)" -ne 0 ]; then
+    for case_ in "${hidden_gitdir%/*}|111|cannot read the linked worktree directory" \
+        "$hidden_gitdir|000|cannot inspect a worktree git dir" \
+        "$hidden_gitdir/HEAD|000|cannot read a worktree HEAD" \
+        "$hidden_gitdir/gitdir|000|incomplete worktree inventory"; do
+        IFS='|' read -r path mode reason <<< "$case_"
+        chmod "$mode" "$path" || exit 1
+        assert_prune_keeps "$RACE" race-hidden "$hidden_ids" -d "KEEP race-hidden: unverifiable: $reason" \
+            "keeps a checked-out branch: $reason"
+        chmod u+rwx "$path" || exit 1
+    done
+    assert_eq 'the hidden worktree still resolves HEAD' "${hidden_ids%% *}" \
+        "$(git -C "$SCRATCH/race-hidden" rev-parse --verify HEAD 2>/dev/null)"
+
+    git -C "$SCRATCH/race-hidden" switch -q --detach || exit 1
+    mkdir "$hidden_gitdir/rebase-merge" &&
+        echo refs/heads/race-spare > "$hidden_gitdir/rebase-merge/head-name" &&
+        chmod 600 "$hidden_gitdir/rebase-merge" || exit 1
+    assert_prune_keeps "$RACE" race-spare "$spare_ids" -d \
+        'KEEP race-spare: unverifiable: cannot inspect worktree state (rebase-merge)' \
+        'an inaccessible rebase state directory keeps the branch'
+    chmod 700 "$hidden_gitdir/rebase-merge" && rm -r "$hidden_gitdir/rebase-merge" || exit 1
+fi
+
+# A listing that succeeds but omits a worktree, independent of permissions.
+mkdir "$SCRATCH/short-list" || exit 1
+cat > "$SCRATCH/short-list/git" <<SHIM
+#!/bin/sh
+if [ "\$1 \$2" = 'worktree list' ]; then
+    printf 'worktree /elsewhere\nHEAD 0\ndetached\n\n'
+    exit 0
+fi
+exec "$SCRATCH/doc-bin/git" "\$@"
+SHIM
+chmod +x "$SCRATCH/short-list/git"
+block=$(doc_block_after 'Then delete the branches') || exit 1
+common=$(cd "$RACE/.git" && pwd -P) || exit 1
+short_block="PATH=\"$SCRATCH/short-list:\$PATH\"
+${block//<delete-flag>/-d}"
+if result=$(REPO_PRUNE_WORKTREE_SCOPE="$common" doc_probe "$RACE" race-spare "$spare_ids" "$short_block" 2>&1); then
+    no 'a successful but incomplete listing keeps the branch' "$result"
+else
+    assert_contains 'a successful but incomplete listing keeps the branch' "$result" \
+        'KEEP race-spare: unverifiable: incomplete worktree inventory'
+fi
+
+# (k) a checkout through a symbolic branch is listed under its target.
+git -C "$RACE" symbolic-ref refs/heads/race-alias refs/heads/race-spare || exit 1
+git -C "$SCRATCH/race-hidden" switch -q race-alias || exit 1
+alias_ids=$(doc_resolve "$RACE" race-alias main) || exit 1
+assert_prune_keeps "$RACE" race-alias "$alias_ids" -d 'KEEP race-alias: unverifiable: a symbolic ref' \
+    'a checked-out symbolic branch is kept'
+assert_eq 'the worktree on the symbolic branch still resolves HEAD' "${alias_ids%% *}" \
+    "$(git -C "$SCRATCH/race-hidden" rev-parse --verify HEAD 2>/dev/null)"
+git -C "$RACE" worktree remove --force "$SCRATCH/race-hidden" || exit 1
+git -C "$RACE" symbolic-ref -d refs/heads/race-alias || exit 1
+
 git -C "$RACE" worktree remove --force "$SCRATCH/race-rb" >/dev/null 2>&1 || true
 git -C "$RACE" worktree remove --force "$SCRATCH/race-wt" >/dev/null 2>&1 || true
 
