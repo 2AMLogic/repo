@@ -23,6 +23,8 @@
 #   - never exits non-zero, never emits malformed JSON, never writes the note
 
 set -uo pipefail
+# Default fixtures model Claude Code. The Antigravity case opts in explicitly.
+unset ANTIGRAVITY_AGENT
 
 SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -520,7 +522,14 @@ HOOK_OUT=$(jq -nc --arg w "$FRESH" '{cwd:$w, source:"startup"}' \
 assert_eq        "pointer: LOOM_ROLE session exits 0"        "0" "$?"
 assert_empty     "pointer: LOOM_ROLE session gets no output" "$HOOK_OUT"
 
-# Only the exact value selects the mode; anything else is the ordinary banner.
+# A legacy bridge under the Antigravity runtime may omit the pointer flag.
+HOOK_OUT=$(ANTIGRAVITY_AGENT=1; export ANTIGRAVITY_AGENT
+    run_hook_pointer "$FRESH" startup 0
+    printf '%s' "$HOOK_OUT")
+assert_eq "Antigravity identifies a pointer-only caller even with older wiring" "$FRESH/.claude/handoff.md" \
+    "$(jq -r '.handoffPointer.path' <<<"$HOOK_OUT")"
+
+# Outside Antigravity, only the exact flag selects the mode.
 run_hook_pointer "$FRESH" startup 0
 CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
 assert_contains  "pointer=0: the ordinary banner inlines the body" "$CTX" "PR #41 awaits review"
@@ -530,8 +539,8 @@ echo ""
 echo "-- the inlined bytes come from the file that was checked (#1606) --"
 # ---------------------------------------------------------------------------
 # A PATH shim runs a replacement at a chosen point inside the hook: after the
-# Nth call of one command (or, with a .pre file, before it). git ls-files #1 is the check before the open, #2
-# the check after it; head (small note) and grep (oversize) read the note.
+# Nth call of one command (or, with a .pre file, before it). Git checks the
+# index before the open; head (small note) and grep (oversize) read the descriptor.
 SHIMS="$SCRATCH/race-shims"
 mkdir -p "$SHIMS"
 for _cmd in git head grep; do
@@ -575,19 +584,23 @@ race() {  # <label> <note lines> <step> <action> [<step> <action>] ; $R is the r
 R="$(make_repo race-control)"
 printf 'control-note\n' > "$R/.claude/handoff.md"
 mkdir -p "$SCRATCH/race-control.ctl"
+# Observe the real open flags on a normal note, without a timing-dependent
+# special-file fixture. The head shim inherits the reader's descriptor.
+cat > "$SCRATCH/race-control.ctl/head.pre" <<'CHECK_FLAGS'
+python3 -I -S -c 'import fcntl, os; print(bool(fcntl.fcntl(0, fcntl.F_GETFL) & os.O_NONBLOCK))' > "$RACE_DIR/nonblocking"
+CHECK_FLAGS
 HOOK_OUT=$(jq -nc --arg w "$R" '{cwd:$w, source:"startup"}' \
     | RACE_DIR="$SCRATCH/race-control.ctl" PATH="$SHIMS:$PATH" LOOM_ROLE= REPO_HANDOFF_SIBLING_ROOT= bash "$HOOK" 2>/dev/null)
 assert_contains "race control: the shimmed hook inlines the note" "$HOOK_OUT" "control-note"
+assert_eq "the inline reader opens the note in nonblocking mode" True "$(cat "$SCRATCH/race-control.ctl/nonblocking")"
 
 TO_LINK='ln -sf "$R/outside/handoff.md" "$R/.claude/handoff.md"'
 TO_DIRLINK='mv "$R/.claude" "$R/checked" && ln -s "$R/outside" "$R/.claude"'
 TO_FILE='cp "$R/outside/handoff.md" "$R/new" && mv -f "$R/new" "$R/.claude/handoff.md"'
 race "symlink swapped in before the open" 0 git.1 "$TO_LINK"
 race "parent symlinked before the open" 0 git.1 "$TO_DIRLINK"
-race "another file open while the original is checked" 0 \
-    git.1 'mv "$R/.claude/handoff.md" "$R/orig" && ln -s "$R/outside/handoff.md" "$R/.claude/handoff.md"' \
-    git.2 'mv -f "$R/orig" "$R/.claude/handoff.md"'
-race "note replaced after the open" 0 git.2 "$TO_FILE"
+race "regular file replaced before the open" 0 git.1 "$TO_FILE"
+race "note replaced after the open" 0 head.pre "$TO_FILE"
 race "note replaced during the read" 0 head.1 "$TO_LINK"
 race "parent replaced during the read" 0 head.1 "$TO_DIRLINK"
 race "oversize note replaced during the read" 300 grep.1 "$TO_FILE"

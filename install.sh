@@ -289,6 +289,7 @@ linked_payload_specs() {
   printf 'skills/repo/SKILL.md\tskills/repo/SKILL.md\t0\n'
   printf 'hooks/repo/guard-destructive.sh\tskills/repo/hooks/guard-destructive.sh\t1\n'
   printf 'hooks/repo/session-start-handoff.sh\tskills/repo/hooks/session-start-handoff.sh\t1\n'
+  printf 'hooks/repo/agy-handoff.sh\tskills/repo/hooks/agy-handoff.sh\t1\n'
   printf 'hooks/repo/guard-agy-bridge.sh\tskills/repo/hooks/guard-agy-bridge.sh\t1\n'
   printf 'hooks/repo/dispatch.sh\thooks/dispatch.sh\t1\n'
   printf 'scripts/repo/repo-scrub-forks.sh\tskills/repo/scripts/repo-scrub-forks.sh\t1\n'
@@ -718,7 +719,7 @@ linked_cmd() {
       printf 'd=%s; if [ -x "$d" ] && out=$("$d" agy:PreToolUse); then printf "%%s\\n" "$out"; else printf "%%s\\n" %s; fi' \
         "$quoted_path" "$(jq -nr --arg json "$denial" '$json | @sh')"
     else
-      printf 'd=%s; if [ -x "$d" ]; then "$d" agy:SessionStart && exit 0; fi; printf "%%s\\n" %s >&2; exit 2' \
+      printf 'd=%s; if [ -x "$d" ]; then "$d" agy:HandoffPointer && exit 0; fi; printf "%%s\\n" %s >&2; exit 2' \
         "$quoted_path" "$(jq -nr --arg msg "$message" '$msg | @sh')"
     fi
     return
@@ -859,7 +860,7 @@ linked_foreign_files() {
           [[ "$f" != */* && "$f" == *.md && -f "$SOURCE_ROOT/commands/repo/$f" ]] && continue ;;
         .claude/skills/repo)
           case "$f" in
-            SKILL.md|hooks/guard-destructive.sh|hooks/session-start-handoff.sh|hooks/guard-agy-bridge.sh|scripts/repo-scrub-forks.sh|scripts/repo-org-policy.py|scripts/repo-optimize-ci.py|scripts/resync-installed.sh|install-metadata.json|.install-local.json|config.json|resync-ignore|logs/*) continue ;;
+            SKILL.md|hooks/guard-destructive.sh|hooks/session-start-handoff.sh|hooks/guard-agy-bridge.sh|hooks/agy-handoff.sh|scripts/repo-scrub-forks.sh|scripts/repo-org-policy.py|scripts/repo-optimize-ci.py|scripts/resync-installed.sh|install-metadata.json|.install-local.json|config.json|resync-ignore|logs/*) continue ;;
             references/*.md)
               [[ "${f#references/}" != */* && -f "$SOURCE_ROOT/skills/repo/references/${f#references/}" ]] && continue ;;
           esac ;;
@@ -1132,7 +1133,7 @@ linked_apply() {
     remove_agents_local_ignore "$TARGET"
     merge_agents_hooks_json true "$agy_guard" shareable \
       "$(linked_cmd agy:PreToolUse "the destructive-command guard")" \
-      "$(linked_cmd agy:SessionStart "the session-start handoff hook")"
+      "$(linked_cmd agy:HandoffPointer "the session-start handoff hook")"
     linked_write_agents_md_block "$agy_discovery"
   else
     clear_agents_wiring
@@ -1184,7 +1185,7 @@ link_mode() {
     error "channel '$LINK_CHANNEL' at $LINKED_CHANNEL_HOME predates linked mode (no executable hooks/dispatch.sh and hooks) — re-host it from a source that carries linked mode: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL"
   fi
   if [[ "$CODEX" == true ]] &&
-     ! "$LINKED_DISPATCH_PATH" agy:SessionStart --check-channel </dev/null; then
+     ! "$LINKED_DISPATCH_PATH" agy:HandoffPointer --check-channel </dev/null; then
     error "channel '$LINK_CHANNEL' at $LINKED_CHANNEL_HOME cannot run the Antigravity hooks. Re-host it from a release with Antigravity support: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL"
   fi
 
@@ -1466,6 +1467,7 @@ SESSIONSTART_SOURCES=(startup resume)
 # with working directory `.agents/`, so the command path is relative to `.agents/`.
 AGY_BRIDGE_INSTALL_REL=".claude/skills/repo/hooks/guard-agy-bridge.sh"
 AGY_HOOK_CMD="../${AGY_BRIDGE_INSTALL_REL}"
+AGY_HANDOFF_INSTALL_REL=".claude/skills/repo/hooks/agy-handoff.sh"
 
 # Idempotently wire repo-skills-handoff (SessionStart) and, when our guard is
 # installed, repo-skills-guard (PreToolUse) into <target>/.agents/hooks.json
@@ -1480,7 +1482,7 @@ AGY_HOOK_CMD="../${AGY_BRIDGE_INSTALL_REL}"
 # Defined before link_mode runs, which also calls it.
 merge_agents_hooks_json() {
   local want_handoff="$1" want_guard="$2" sharing="${3:-local}"
-  local guard_cmd="${4:-$AGY_HOOK_CMD}" handoff_cmd="${5:-$AGY_HOOK_CMD}"
+  local guard_cmd="${4:-$AGY_HOOK_CMD}" handoff_cmd="${5:-../$AGY_HANDOFF_INSTALL_REL}"
   local hooks_json="$TARGET/.agents/hooks.json" hooks='{}' tmp
   if agents_hooks_skip_symlink "$hooks_json"; then return 0; fi
   if ! command -v jq >/dev/null 2>&1; then
@@ -1576,7 +1578,7 @@ prepare_local_agents_hooks() {
 configure_copy_agents_hooks() {
   local guard="$1" hooks="$TARGET/.agents/hooks.json" sharing=shareable
   if agents_hooks_skip_symlink "$hooks"; then return 0; fi
-  local -a scripts=("$AGY_BRIDGE_INSTALL_REL" "$SESSIONSTART_HOOK_INSTALL_REL")
+  local -a scripts=("$AGY_HANDOFF_INSTALL_REL" "$AGY_BRIDGE_INSTALL_REL" "$SESSIONSTART_HOOK_INSTALL_REL")
   if [[ "$guard" == true ]]; then scripts+=("$HOOK_INSTALL_REL"); fi
   if [[ "$DEV" == true ]] || git -C "$TARGET" check-ignore -- "${scripts[@]}" >/dev/null 2>&1; then
     sharing=local
@@ -1887,6 +1889,7 @@ if [[ "$DRY_RUN" == true ]]; then
   fi
   echo "  $TARGET/.claude/skills/repo/hooks/session-start-handoff.sh"
   echo "  $TARGET/.claude/skills/repo/hooks/guard-agy-bridge.sh"
+  echo "  $TARGET/$AGY_HANDOFF_INSTALL_REL"
   if [[ -d "$SOURCE_ROOT/skills/repo/references" ]]; then
     for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
       [[ -f "$_ref" ]] || continue
@@ -2498,16 +2501,15 @@ fi
 # both the script and its settings entry live entirely inside the target repo,
 # so there is nothing to gate behind a confirm and behaviour is identical with
 # and without --yes.
-install_file "$SOURCE_ROOT/hooks/repo/session-start-handoff.sh" \
-  "$TARGET/.claude/skills/repo/hooks/session-start-handoff.sh" "hooks/repo/session-start-handoff.sh" =rwx
-chmod +x "$TARGET/.claude/skills/repo/hooks/session-start-handoff.sh" 2>/dev/null || true
-success_installed ".claude/skills/repo/hooks/session-start-handoff.sh"
+for hook_rel in "$SESSIONSTART_HOOK_INSTALL_REL" "$AGY_BRIDGE_INSTALL_REL" "$AGY_HANDOFF_INSTALL_REL"; do
+  hook_src="hooks/repo/${hook_rel##*/}"
+  install_file "$SOURCE_ROOT/$hook_src" "$TARGET/$hook_rel" "$hook_src" =rwx
+  if [[ "$INSTALL_FILE_SKIPPED" != true ]]; then
+    chmod +x "$TARGET/$hook_rel" 2>/dev/null || true
+    success_installed "$hook_rel"
+  fi
+done
 merge_settings_sessionstart_hook
-
-install_file "$SOURCE_ROOT/hooks/repo/guard-agy-bridge.sh" \
-  "$TARGET/$AGY_BRIDGE_INSTALL_REL" "hooks/repo/guard-agy-bridge.sh" =rwx
-chmod +x "$TARGET/$AGY_BRIDGE_INSTALL_REL" 2>/dev/null || true
-success_installed "$AGY_BRIDGE_INSTALL_REL"
 
 mkdir -p "$TARGET/.claude/skills/repo/scripts"
 

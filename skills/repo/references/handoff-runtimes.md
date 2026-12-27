@@ -6,9 +6,9 @@ For `ANTIGRAVITY_AGENT=1`. The reader of the note is
 the `"repo-skills-handoff"` entry in `.agents/hooks.json`. Verify that the file
 contains one JSON object, that the entry and its `SessionStart` hook are
 enabled, and that the command reaches the handoff hook from `.agents/`.
-Copy installs use the bridge and its sibling handoff script. Linked
-installs use the recorded channel's dispatcher to verify the bridge,
-handoff script, and minimum version. The block also prints a check-4
+The copy-installed entry checks that both the bridge and the handoff hook
+support pointer announcements. Linked installs check the same pair through
+the recorded channel's dispatcher and enforce the minimum version. The block also prints a check-4
 verdict on `.claude/handoff.md`; only the reader check decides the block's
 exit status.
 
@@ -45,19 +45,19 @@ fi
   if [ -n "$AGY_DISPATCH" ]; then
     AGY_QUOTED="$(jq -nr --arg p "$AGY_DISPATCH" '$p | @sh')" || exit 1
     # Match the installed dispatcher invocation without evaluating hook commands.
-    AGY_PREFIX="d=$AGY_QUOTED"'; if [ -x "$d" ]; then "$d" agy:SessionStart && exit 0; fi; '
+    AGY_PREFIX="d=$AGY_QUOTED"'; if [ -x "$d" ]; then "$d" agy:HandoffPointer && exit 0; fi; '
     while IFS= read -r c; do
       case "$c" in
         "$AGY_PREFIX"*)
-          (cd .agents && "$AGY_DISPATCH" agy:SessionStart --check </dev/null) && exit 0
+          (cd .agents && "$AGY_DISPATCH" agy:HandoffPointer --check </dev/null) && exit 0
           ;;
       esac
     done <<<"$AGY_CMDS"
   else
     while IFS= read -r c; do
       case "$c" in
-        */guard-agy-bridge.sh)
-          (cd .agents && test -x "$c" && test -x "${c%/*}/session-start-handoff.sh") && exit 0
+        ../.claude/skills/repo/hooks/agy-handoff.sh)
+          (cd .agents && "$c" --check </dev/null) && exit 0
           ;;
       esac
     done <<<"$AGY_CMDS"
@@ -70,6 +70,9 @@ If the entry or its command is missing, disabled, or stale, re-run the
 installer in the consumer's copy or linked mode with `--no-codex` omitted.
 If the installer skipped local hooks because the workspace shares its hook
 configuration, make the copy-installed hook scripts trackable and reinstall.
+The reader requires Git, jq and Python 3 on PATH. If a copy-installed hook
+is pinned at an incompatible version, update the pinned copy or remove its
+pin and reinstall.
 For a missing or outdated linked channel, repair the host payload or
 activate a compatible version in the recorded channel. If
 `.agents/hooks.json` fails validation, correct it to contain one JSON object.

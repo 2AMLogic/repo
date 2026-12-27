@@ -224,6 +224,12 @@ if [[ -x "$BRIDGE" ]]; then
     assert_contains "the matched hook's sibling scan still reaches agy" "$MIXED_OUT" "there/.claude/handoff.md"
     assert_not_contains "the sibling announcement carries no note text" "$MIXED_OUT" "sibling-note-body"
 
+    mkdir -p "$SIB_ROOT/here/.agents"
+    REL_OUT="$(cd "$SIB_ROOT/here/.agents" && jq -nc --arg w "$PWD" '{cwd:$w, hookEventName:"SessionStart"}' \
+        | "${HANDOFF_ENV[@]}" REPO_HANDOFF_SIBLING_ROOT=../.. "$BRIDGE")"
+    assert_eq "relative sibling root from .agents yields the same pointer as the absolute root" \
+        "$MIXED_OUT" "$REL_OUT"
+
     # Size does not matter: an oversize note yields the same pointer, with
     # neither its section headers nor the body.
     {
@@ -338,7 +344,7 @@ assert_contains "pre-existing user hook key is preserved" \
     "$(jq -r '."custom-user-hook".PostToolUse[0].hooks[0].command // empty' "$T_HOOKS/.agents/hooks.json")" \
     "./custom.sh"
 assert_eq "repo-skills-handoff SessionStart command points relative to .agents/" \
-    "../.claude/skills/repo/hooks/guard-agy-bridge.sh" \
+    "../.claude/skills/repo/hooks/agy-handoff.sh" \
     "$(jq -r '."repo-skills-handoff".SessionStart[0].command // empty' "$T_HOOKS/.agents/hooks.json")"
 assert_eq "repo-skills-guard PreToolUse matcher is run_command" \
     "run_command" \
@@ -988,14 +994,14 @@ awk '/^```bash$/ { block = 1; next } block && /^```$/ { exit } block { print }' 
 T_PF="$(new_target agy-preflight)"
 mkdir -p "$T_PF/.agents" "$T_PF/.claude/skills/repo/hooks"
 printf '.claude/handoff.md\n' > "$T_PF/.gitignore"
-for _f in guard-agy-bridge.sh session-start-handoff.sh; do
-    printf '#!/bin/sh\n' > "$T_PF/.claude/skills/repo/hooks/$_f"; chmod +x "$T_PF/.claude/skills/repo/hooks/$_f"
+for _f in agy-handoff.sh guard-agy-bridge.sh session-start-handoff.sh; do
+    cp "$REPO_ROOT/hooks/repo/$_f" "$T_PF/.claude/skills/repo/hooks/$_f"
 done
 preflight() {  # <hooks.json body> -> pass|fail
     printf '%s\n' "$1" > "$T_PF/.agents/hooks.json"
     if (cd "$T_PF" && bash "$PF_BLOCK") >/dev/null 2>&1; then echo pass; else echo fail; fi
 }
-_cmd='../.claude/skills/repo/hooks/guard-agy-bridge.sh'
+_cmd='../.claude/skills/repo/hooks/agy-handoff.sh'
 _wiring='{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}'
 assert_eq "preflight passes for the installer's normal entry" "pass" \
     "$(preflight "$_wiring")"
@@ -1012,8 +1018,11 @@ assert_eq "preflight fails for a disabled entry" "fail" \
     "$(preflight '{"repo-skills-handoff":{"enabled":false,"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}')"
 assert_eq "preflight fails for a disabled hook definition" "fail" \
     "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","enabled":false,"command":"'"$_cmd"'"}]}}')"
-assert_eq "preflight fails when the referenced command is missing" "fail" \
-    "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"./missing/guard-agy-bridge.sh"}]}}')"
+assert_eq "preflight rejects legacy direct-bridge wiring" "fail" \
+    "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"../.claude/skills/repo/hooks/guard-agy-bridge.sh"}]}}')"
+mv "$T_PF/.claude/skills/repo/hooks/agy-handoff.sh" "$SCRATCH/preflight-entry"
+assert_eq "preflight rejects a missing managed SessionStart entry" fail "$(preflight "$_wiring")"
+mv "$SCRATCH/preflight-entry" "$T_PF/.claude/skills/repo/hooks/agy-handoff.sh"
 : > "$T_PF/.gitignore"
 assert_eq "preflight passes with a reader when the note is not ignored (check 4 never blocks, #1602)" "pass" "$(preflight "$_wiring")"
 assert_eq "an unignored note does not mask a missing reader" "fail" "$(preflight '{}')"
@@ -1025,6 +1034,39 @@ assert_eq "an unignored note does not mask a disabled entry" "fail" \
 # every fresh install before reaching its reader check — the only runtime
 # where a missing rule blocked instead of auto-fixing.
 pf_run() { (cd "$1" && bash "$PF_BLOCK" </dev/null 2>&1); }
+# Exercise the copy installer and its published preflight with each sibling
+# pinned in turn. The legacy protocol accepts an empty probe and returns no
+# version token. Log stdin separately so a request reaching it is observable.
+for pinned in guard-agy-bridge.sh session-start-handoff.sh; do
+    target="$(new_target "pin-$pinned")"
+    rel=".claude/skills/repo/hooks/$pinned"
+    mkdir -p "$target/.repo" "$target/.claude/skills/repo/hooks"
+    printf '%s\n' "$rel" > "$target/.repo/resync-ignore"
+    cat > "$target/$rel" <<'LEGACY'
+#!/usr/bin/env bash
+input=$(cat)
+[[ -z "$input" ]] || echo received >> "$EVENT_LOG"
+echo '{}'
+LEGACY
+    chmod +x "$target/$rel"
+    cp "$target/$rel" "$SCRATCH/pinned-original"
+    install_into "$target" >/dev/null
+    assert_eq "copy install succeeds with pinned $pinned" 0 "$?"
+    cmp -s "$SCRATCH/pinned-original" "$target/$rel"
+    assert_eq "copy install preserves the pinned $pinned" 0 "$?"
+    pf_run "$target" >/dev/null
+    assert_eq "preflight reports an incompatible $pinned" 1 "$?"
+    : > "$target/.claude/handoff.md"
+    command_text=$(jq -er '."repo-skills-handoff".SessionStart[0].command' "$target/.agents/hooks.json")
+    result="$(cd "$target/.agents" && jq -cn --arg cwd "$PWD" '{cwd:$cwd,hookEventName:"SessionStart"}' \
+        | "${HANDOFF_ENV[@]}" EVENT_LOG="$target/events" sh -c "$command_text")"
+    assert_eq "installed command emits an empty response with pinned $pinned" '{}' "$result"
+    assert_absent "the legacy $pinned receives no event" "$target/events"
+    chmod 0644 "$target/$rel"
+    install_into "$target" >/dev/null
+    assert_eq "reinstall preserves the mode of pinned $pinned" 644 "$(file_mode "$target/$rel")"
+done
+
 T_FRESH="$(new_target agy-preflight-fresh)"
 install_into "$T_FRESH" >/dev/null
 git -C "$T_FRESH" check-ignore -q .claude/handoff.md
@@ -1045,6 +1087,11 @@ assert_not_contains "a repaired rule is not reported missing again" "$FRESH_OUT"
 # verdict must not call it safe.
 mkdir -p "$T_FRESH/.claude"
 printf '# Handoff\n' > "$T_FRESH/.claude/handoff.md"
+START_CMD_COPY=$(jq -er '."repo-skills-handoff".SessionStart[0].command' "$T_FRESH/.agents/hooks.json")
+COPY_OUT="$(cd "$T_FRESH/.agents" && jq -cn --arg cwd "$PWD" '{cwd:$cwd,hookEventName:"SessionStart"}' \
+    | "${HANDOFF_ENV[@]}" sh -c "$START_CMD_COPY")"
+assert_contains "the preflighted copy emits a pointer for a local note" \
+    "$(jq -r '.injectSteps[0].systemMessage.systemMessage' <<<"$COPY_OUT")" "$T_FRESH/.claude/handoff.md"
 git -C "$T_FRESH" add -f .claude/handoff.md
 FRESH_OUT="$(pf_run "$T_FRESH")"
 assert_eq "a tracked note does not block the reader check" "0" "$?"

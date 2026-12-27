@@ -47,8 +47,7 @@
 #
 # WHOSE NOTE (issue #1606): only the operator's own untracked file is a
 #         pending note. The hook reads no other, because its body is inlined
-#         below and, through hooks/repo/guard-agy-bridge.sh, forwarded as a
-#         system message - and a repository can ship a file at that path. Not
+#         on the Claude Code path and a repository can ship a file at that path. Not
 #         announced, on any path:
 #           - a note git tracks. The index decides, whatever the ignore rules
 #             say: `git add -f` tracks, `git rm --cached` releases. In a
@@ -113,6 +112,16 @@
 #         note, audience, source gating) is unchanged. Any other value, or
 #         unset: the ordinary payload policy below.
 # =============================================================================
+
+# Probe with empty stdin. An older hook ignores the argument and prints nothing.
+if [[ "${1:-}" == --handoff-protocol ]]; then
+    echo handoff-pointer-v1
+    exit 0
+fi
+
+# Older managed wiring may still call the bridge directly after a payload-only
+# resync. Antigravity identifies itself even if that bridge predates pointer mode.
+if [[ "${ANTIGRAVITY_AGENT:-}" == 1 ]]; then REPO_HANDOFF_POINTER_ONLY=1; fi
 
 # Age thresholds (hours). STALE_HOURS is the ">7d" line handoff.md warns about.
 RECENT_HOURS=48
@@ -289,46 +298,88 @@ age_label() {  # <hours>
     fi
 }
 
-# The containing worktree's index can vouch only for a note in that same
-# worktree. A .git directory or gitfile in .claude marks a separate checkout.
-note_is_pending() (
-    local dir="$REPO_ROOT/.claude" tracked
-    [[ -f "$NOTE" && -r "$NOTE" && ! -L "$NOTE" && ! -L "$dir" ]] || return 1
-    [[ ! -e "$dir/.git" && ! -L "$dir/.git" ]] || return 1
-    [[ "$NOTE_IN_GIT_REPO" == true ]] || return 0
+# Bind the eligibility checks, age, size and content to one directory and
+# file identity. Bash redirections cannot request O_NOFOLLOW or O_NONBLOCK.
+# Pointer mode uses only metadata and never opens the note.
+local_note() {
+    python3 -I -S - "$REPO_ROOT" "$NOTE_IN_GIT_REPO" "${REPO_HANDOFF_POINTER_ONLY:-}" \
+        "$MAX_BODY_BYTES" "$MAX_HEADERS" <<'PYTHON'
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
 
-    # Git's literal index lookup can miss either component on a case-folding
-    # volume. Ask for all case variants, then let the filesystem decide which
-    # names resolve to the note. A failed index read must also suppress it.
-    set -o pipefail
-    git -C "$REPO_ROOT" --icase-pathspecs ls-files -z -- .claude/handoff.md 2>/dev/null |
-        while IFS= read -r -d '' tracked; do
-            [[ ! "$REPO_ROOT/$tracked" -ef "$NOTE" ]] || return 1
-        done
-)
+root, in_git, pointer_only, body_cap, max_headers = sys.argv[1:]
+directory = os.path.join(root, ".claude")
+name = "handoff.md"
 
-# The next two bind the inlined text to the file that was checked. Paths are
-# re-resolved by every command that takes one; an open descriptor is not.
 
-# open_note_id -> "dev:inode:size" of the file open on fd 3, or nothing.
-open_note_id() {
-    local out re='^[0-9]+:[0-9]+:[0-9]+$'
-    out=$(stat -c '%d:%i:%s' - <&3 2>/dev/null) || out=""
-    [[ "$out" =~ $re ]] || { out=$(stat -L -c '%d:%i:%s' /dev/fd/3 2>/dev/null) || out=""; }
-    # BSD stat with no operand reports its standard input.
-    [[ "$out" =~ $re ]] || { out=$(stat -f '%d:%i:%z' <&3 2>/dev/null) || out=""; }
-    [[ "$out" =~ $re ]] || return 1
-    printf '%s' "$out"
-}
+def pending_note():
+    # This short-lived process owns both descriptors until it exits.
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    parent_stat = os.fstat(parent)
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or not os.access(name, os.R_OK, dir_fd=parent):
+        return
 
-# note_is_open_file <dev:inode> -> true while $NOTE still names that file, with
-# no symlink at the note or at .claude/. stat does not follow a final symlink.
-note_is_open_file() {
-    local now re='^[0-9]+:[0-9]+$'
-    [[ ! -L "$NOTE" && ! -L "$REPO_ROOT/.claude" ]] || return 1
-    now=$(stat -c '%d:%i' "$NOTE" 2>/dev/null) || now=""
-    [[ "$now" =~ $re ]] || { now=$(stat -f '%d:%i' "$NOTE" 2>/dev/null) || now=""; }
-    [[ "$now" =~ $re && "$now" == "$1" ]]
+    def same_local_note():
+        # A nested checkout has its own index, outside the parent index check.
+        try:
+            os.stat(".git", dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            return os.path.samestat(parent_stat, os.lstat(directory)) and os.path.samestat(info, current)
+        return False
+
+    if not same_local_note():
+        return
+    if in_git == "true":
+        # Git may record either component with different case on a folding
+        # volume. Compare each indexed spelling to the original file identity.
+        tracked = subprocess.check_output(
+            ["git", "--icase-pathspecs", "ls-files", "-z", "--", ".claude/handoff.md"], cwd=root)
+        for path in tracked.split(b"\0")[:-1]:
+            if path == b".claude/handoff.md":
+                return
+            try:
+                indexed = os.stat(os.path.join(os.fsencode(root), path))
+            except FileNotFoundError:
+                continue
+            if os.path.samestat(info, indexed):
+                return
+
+    result = {"ageHours": max(0, (int(time.time()) - int(info.st_mtime)) // 3600)}
+    if pointer_only == "1":
+        return result if same_local_note() else None
+
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    opened = os.fstat(fd)
+    if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened) or not same_local_note():
+        return
+    result["size"] = opened.st_size
+    if opened.st_size <= int(body_cap):
+        content = subprocess.check_output(["head", "-c", body_cap], stdin=fd)
+    else:
+        # grep returns 1 for a valid note without headings.
+        headings = subprocess.run(["grep", "-m", max_headers, "-E", "^#{1,2} "],
+                                  stdin=fd, stdout=subprocess.PIPE)
+        if headings.returncode not in (0, 1):
+            return
+        content = b"\n".join(line.lstrip(b"#").lstrip(b" ") for line in headings.stdout.split(b"\n"))
+    result["text"] = content.decode("utf-8", "replace").rstrip("\n")
+    if same_local_note():
+        return result
+
+
+try:
+    result = pending_note()
+    if result is not None:
+        print(json.dumps(result))
+except (OSError, subprocess.CalledProcessError):
+    pass
+PYTHON
 }
 
 # emit_pointer <handoffPointer JSON> -> the pointer-only mode's one object.
@@ -374,15 +425,19 @@ sibling_context() {
         return 0
     fi
 
+    if [[ "$root" != /* ]]; then
+        root=$(CDPATH='' cd -- "$root" && pwd -P) || return 0
+    fi
+
     local dir note examined=0 capped=0 found=0 lines="" hours label notes='[]'
-    for dir in "$root"/*/; do
+    for dir in "${root%/}"/*/; do
         # An unmatched glob comes back as the literal pattern; -d rejects it.
         [[ -d "$dir" ]] || continue
         if (( examined >= MAX_SIBLING_DIRS )); then capped=1; break; fi
         examined=$(( examined + 1 ))
 
         # Never report the repo the session is already in.
-        [[ "${dir%/}" != "$REPO_ROOT" ]] || continue
+        [[ ! "$dir" -ef "$REPO_ROOT" ]] || continue
 
         note="${dir}.claude/handoff.md"
         [[ -f "$note" && -r "$note" ]] || continue
@@ -493,19 +548,24 @@ if ! REPO_ROOT=$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null); then
     diagnostic=$(LC_ALL=C git -C "$CWD" rev-parse --git-dir 2>&1) && exit 0
     [[ "$diagnostic" == 'fatal: not a git repository (or any '* ]] || exit 0
     # A missing HEAD can make Git skip a .git directory during discovery.
-    ancestor=$(CDPATH='' cd -- "$CWD" && pwd -P) || exit 0
+    REPO_ROOT=$(CDPATH='' cd -- "$CWD" && pwd -P) || exit 0
+    ancestor="$REPO_ROOT"
     while :; do
         [[ -x "$ancestor" && ! -e "$ancestor/.git" && ! -L "$ancestor/.git" ]] || exit 0
         [[ "$ancestor" != / ]] || break
         ancestor=${ancestor%/*}
         ancestor=${ancestor:-/}
     done
-    REPO_ROOT="$CWD"
     NOTE_IN_GIT_REPO=false
 fi
 
 NOTE="$REPO_ROOT/.claude/handoff.md"
-if ! note_is_pending; then
+LOCAL_NOTE=""
+if [[ ! -L "$REPO_ROOT/.claude" && ! -L "$NOTE" && -f "$NOTE" ]]; then
+    command -v python3 >/dev/null || { log_hook_error "python3 is required to verify a handoff note"; exit 0; }
+    LOCAL_NOTE=$(local_note 2>/dev/null) || exit 0
+fi
+if [[ -z "$LOCAL_NOTE" ]]; then
     # No note HERE. Before going silent, the opt-in sibling scan (issue #257)
     # gets a chance to say whether there is one somewhere else - path and age
     # only. Unset root => sibling_context prints nothing => unchanged silence.
@@ -519,7 +579,7 @@ if ! note_is_pending; then
     exit 0
 fi
 
-AGE_H=$(note_age_hours "$NOTE") || AGE_H=""
+AGE_H=$(jq -er '.ageHours' <<<"$LOCAL_NOTE") || exit 0
 [[ "$AGE_H" =~ ^[0-9]+$ ]] || { log_hook_error "could not stat mtime of $NOTE - emitting no context"; exit 0; }
 AGE_LABEL=$(age_label "$AGE_H")
 
@@ -531,14 +591,8 @@ if [[ "${REPO_HANDOFF_POINTER_ONLY:-}" == 1 ]]; then
     exit 0
 fi
 
-# Open once, then check again: what is read below comes from this descriptor,
-# and it must be the file the checks see.
-{ exec 3<"$NOTE"; } 2>/dev/null || exit 0
-OPEN_ID=$(open_note_id) || exit 0
-NOTE_BYTES=${OPEN_ID##*:}
-OPEN_ID=${OPEN_ID%:*}
-note_is_pending || exit 0
-note_is_open_file "$OPEN_ID" || exit 0
+NOTE_BYTES=$(jq -er '.size' <<<"$LOCAL_NOTE") || exit 0
+NOTE_TEXT=$(jq -r '.text' <<<"$LOCAL_NOTE") || exit 0
 
 CONTEXT="A /repo:handoff note is pending in this repository.
 
@@ -558,36 +612,26 @@ fi
 # pathological note cannot bloat every launch. The read-in-full / one-shot
 # directive below is appended in EVERY branch.
 if (( NOTE_BYTES <= MAX_BODY_BYTES )); then
-    # Full body inline. `|| BODY=""` keeps a read failure on the fail-open path.
-    BODY=$(head -c "$MAX_BODY_BYTES" <&3 2>/dev/null) || BODY=""
     CONTEXT="$CONTEXT
 
 The full note follows between the markers - read it now:
 
 ----- BEGIN HANDOFF NOTE -----
-$BODY
+$NOTE_TEXT
 ----- END HANDOFF NOTE -----"
 else
-    # Oversize fallback: headers only. `|| true` because grep exits 1 when the
-    # note has no headers at all (a valid, non-error state) and head closing the
-    # pipe early can surface as a non-zero status.
-    HEADERS=$(grep -E '^#{1,2} ' <&3 2>/dev/null | head -n "$MAX_HEADERS" | sed 's/^#* *//' || true)
     CONTEXT="$CONTEXT
   OVERSIZE: this note is ${NOTE_BYTES} bytes, above the ${MAX_BODY_BYTES}-byte
         inline cap, so only its section headers are shown below. Open the
         note and read it in full now - the actionable detail is in the body,
         not these headers."
-    if [[ -n "$HEADERS" ]]; then
+    if [[ -n "$NOTE_TEXT" ]]; then
         CONTEXT="$CONTEXT
 
 Sections:
-$(printf '%s\n' "$HEADERS" | sed 's/^/  - /')"
+$(printf '%s\n' "$NOTE_TEXT" | sed 's/^/  - /')"
     fi
 fi
-
-# The note was replaced while it was being read: say nothing.
-note_is_open_file "$OPEN_ID" || exit 0
-exec 3<&-
 
 CONTEXT="$CONTEXT
 

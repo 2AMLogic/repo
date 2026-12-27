@@ -142,6 +142,8 @@ test -x .claude/skills/repo/hooks/session-start-handoff.sh
 #     3: expand ${CLAUDE_PROJECT_DIR} to the repo root, THEN test it.
 test -x "$D" && test -x "$(dirname "$(dirname "$D")")/skills/repo/hooks/session-start-handoff.sh"
 
+command -v python3  # Shipped reader only. If missing, install Python 3 on this host.
+
 # 4. Is the note safe from being committed?
 git check-ignore -q .claude/handoff.md
 ```
