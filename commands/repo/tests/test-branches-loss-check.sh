@@ -748,7 +748,7 @@ SHIM
 chmod +x "$SHIM_DIR/git"
 
 # A second writer on the ref (repo#1604). The published deletion block ends in
-# a deleting command; the moment this `git` sees it — `update-ref -d`, or the
+# a deleting command; the moment this `git` sees it — `update-ref -d`/`-m`, or the
 # by-name `git branch -d/-D` the block used to end in — it moves
 # refs/heads/$ADVANCE_REF to $ADVANCE_SHA and only then runs the real git with
 # the block's own arguments. The same shim can recreate a branch just after
@@ -757,7 +757,7 @@ cat > "$SCRATCH/doc-bin/git" <<SHIM
 #!/usr/bin/env bash
 deleting=
 case "\$1" in
-    update-ref) for arg in "\$@"; do [ "\$arg" = -d ] && deleting=1; done ;;
+    update-ref) for arg in "\$@"; do case "\$arg" in -d|-m) deleting=1 ;; esac; done ;;
     branch) for arg in "\$@"; do case "\$arg" in -d|-D) deleting=1 ;; --) break ;; esac; done ;;
 esac
 if [ "\$1" = worktree ] && [ "\$2" = list ] && [ -n "\${FAIL_WORKTREE_LIST:-}" ]; then
@@ -1278,8 +1278,8 @@ echo "-- deletion: compare-and-delete, with the checks git branch made (repo#160
 # ---------------------------------------------------------------------------
 # The block used to end in `git branch <delete-flag> -- <name>`, which deletes
 # by NAME: a commit added between its tip read and that command went with the
-# branch, under the verdict the earlier commit earned. It now ends in
-# `git update-ref --no-deref -d refs/heads/<name> <reviewed sha>`, which
+# branch, under the verdict the earlier commit earned. It now ends in a
+# `git update-ref --stdin` delete of refs/heads/<name> at <reviewed sha>, which
 # refuses unless the ref still holds that commit, and makes the checks
 # `git branch` ran on its own. The block and its prose live in
 # branches-deletion.md, named from the step and spliced into $BRANCHES_MD.
@@ -1362,6 +1362,39 @@ else
 fi
 assert_not_contains "a deleted branch leaves no branch.<name> config behind" \
     "$(git -C "$RACE" config --get-regexp '^branch\.race-d\.' 2>/dev/null)" "race-d"
+
+# (c2) -d: the merge target moves after the merge check, right before the
+#      delete (a fetch rewinding the upstream, or HEAD moving under the
+#      fallback). The candidate is unchanged but must be kept.
+git -C "$RACE" branch race-rewound "$UPSTREAM_TIP" || exit 1
+git -C "$RACE" update-ref refs/remotes/origin/race-rewound "$UPSTREAM_TIP" || exit 1
+git -C "$RACE" config branch.race-rewound.remote origin &&
+    git -C "$RACE" config branch.race-rewound.merge refs/heads/race-rewound || exit 1
+rewound_ids=$(doc_resolve "$RACE" race-rewound main) || exit 1
+ADVANCE_REF=refs/remotes/origin/race-rewound ADVANCE_SHA="$RACE_MAIN_SHA" \
+    assert_stale_prune_keeps "$RACE" race-rewound "$rewound_ids" -d \
+    '-d: an upstream rewound just before the delete keeps the branch'
+assert_eq 'rewound upstream: the branch survives' "$UPSTREAM_TIP" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-rewound)"
+assert_eq 'rewound upstream: the branch config survives' origin \
+    "$(git -C "$RACE" config branch.race-rewound.remote)"
+git -C "$RACE" config --remove-section branch.race-rewound || exit 1
+git -C "$RACE" checkout -q --detach "$UPSTREAM_TIP" || exit 1
+ADVANCE_REF=HEAD ADVANCE_SHA="$RACE_MAIN_SHA" \
+    assert_stale_prune_keeps "$RACE" race-rewound "$rewound_ids" -d \
+    '-d: HEAD moved just before the delete keeps the branch'
+assert_eq 'moved HEAD: the branch survives' "$UPSTREAM_TIP" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-rewound)"
+git -C "$RACE" checkout -q main || exit 1
+
+# (c3) an unfilled or unknown delete mode is not force.
+for mode in '<delete-flag>' -f; do
+    assert_prune_keeps "$RACE" race-rewound "$rewound_ids" "$mode" \
+        'KEEP race-rewound: unverifiable: the delete mode' "delete mode $mode keeps the branch"
+done
+assert_eq 'bad delete mode: the branch survives' "$UPSTREAM_TIP" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-rewound)"
+git -C "$RACE" update-ref -d refs/remotes/origin/race-rewound || exit 1
 
 # (d) -d keeps what git branch -d refuses: not merged into HEAD, no upstream.
 git -C "$RACE" branch race-unmerged "$UPSTREAM_TIP" || exit 1

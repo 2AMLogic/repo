@@ -49,6 +49,10 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
     [[ $'\n'"$1"$'\n' == *$'\n'"$2"$'\n'* ]]
   }
 
+  case '<delete-flag>' in
+    -d|-D) ;;
+    *) keep_branch 'unverifiable: the delete mode must be -d or -D' ;;
+  esac
   ref="refs/heads/$branch"
   if ! current_tip=$(git show-ref --verify --hash "$ref") ||
      [ "$current_tip" != "<branch-sha>" ]; then
@@ -154,6 +158,7 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
     done
   done
 
+  merge_check=
   if [ '<delete-flag>' = -d ]; then
     upstream=$(git for-each-ref --format='%(upstream)' -- "$ref") ||
       keep_branch 'unverifiable: upstream lookup failed'
@@ -170,9 +175,12 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
       [ "$?" -eq 1 ] || keep_branch 'unverifiable: merge check failed'
       keep_branch "not merged into $merge_ref, which -d requires"
     }
+    merge_check="verify $merge_ref $merged_into"$'\n'
   fi
-  if ! delete_error=$(git update-ref --no-deref -d "$ref" '<branch-sha>' 2>&1); then
-    keep_branch "unverifiable: could not delete the reviewed branch tip ($delete_error)"
+  # One transaction: the delete happens only if the merge target is unmoved.
+  if ! delete_error=$(printf '%soption no-deref\ndelete %s %s\n' "$merge_check" "$ref" '<branch-sha>' |
+       git update-ref -m 'repo: prune branch' --stdin 2>&1); then
+    keep_branch "unverifiable: could not delete the reviewed tip, or the merge target moved ($delete_error)"
   fi
 
   remove_and_check_branch_config() {
@@ -226,10 +234,10 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
 ```
 
 A changed or missing ref invalidates the verdict. Report KEEP and rerun the
-loss check from the resolver before any later attempt. `git update-ref
---no-deref -d` compares the ref with `<branch-sha>` under the same lock it uses
-to delete it. A move to a different commit before deletion leaves that commit
-and its ref in place.
+loss check from the resolver before any later attempt. The `git update-ref
+--stdin` transaction compares the ref with `<branch-sha>` under the same lock it
+uses to delete it. A move to a different commit before deletion leaves that
+commit and its ref in place.
 
 ## Worktree, merge and config checks
 
@@ -251,6 +259,10 @@ and its ref in place.
   reserve their branches.
 - For `-d`, the tip must be reachable from the configured upstream, or from
   `HEAD` when no upstream resolves. A failed upstream query keeps the branch.
+  The deleting transaction also verifies that target at the commit just judged,
+  so a fetch or other ref update in between keeps the branch.
+- A delete mode other than `-d` or `-D`, including an unfilled placeholder,
+  keeps the branch.
 - After deletion, a prepared `git update-ref` verification locks the ref name
   while it is absent. The block removes local `branch.<name>.*` settings under
   that lock. If the name has been reused or cleanup fails, report `PARTIAL`

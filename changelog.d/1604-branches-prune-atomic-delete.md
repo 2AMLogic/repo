@@ -6,7 +6,9 @@
   state cannot be fully inspected. Pruning requires exclusive
   worktree access through ref deletion, including while a switch runs its
   post-index hook. Ordinary deletion checks the exact upstream ref and falls
-  back to HEAD when that ref is missing. After deleting the reviewed ref,
+  back to HEAD when that ref is missing. It deletes only if that merge
+  target is still unmoved, and it keeps the branch if the delete mode is not
+  `-d` or `-D`. After deleting the reviewed ref,
   prune locks the vacant branch name during local config cleanup to protect
   a replacement branch's settings. If cleanup
   cannot finish safely or branch settings survive in a worktree, it reports
