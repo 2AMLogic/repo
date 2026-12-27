@@ -15,8 +15,9 @@ prune confirmation. In a private checkout, the owner must have drained worktree
 writers and keep them stopped through pruning. A shared runner can instead
 serialize its writers. Each takes the directory lock
 `$common/repo-worktree-write.lock` with `mkdir` **before starting Git**, and
-removes it with `rmdir` after Git exits. This includes checkout, rebase, bisect
-and adding or removing worktrees. An existing maintenance lease covering all
+removes it with `rmdir` after Git exits. This includes checkout, rebase, bisect,
+adding or removing worktrees, and changing a branch's upstream or a remote's
+fetch refspecs. An existing maintenance lease covering all
 such writers for the whole prune also suffices.
 
 Only inside that window or runner, supply `REPO_PRUNE_WORKTREE_SCOPE` as the
@@ -49,13 +50,16 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
     [[ $'\n'"$1"$'\n' == *$'\n'"$2"$'\n'* ]]
   }
 
-  case '<delete-flag>' in
+  # Fill each placeholder here, once. Everything below reads the variables.
+  delete_flag='<delete-flag>'
+  branch_sha='<branch-sha>'
+  case $delete_flag in
     -d|-D) ;;
     *) keep_branch 'unverifiable: the delete mode must be -d or -D' ;;
   esac
   ref="refs/heads/$branch"
   if ! current_tip=$(git show-ref --verify --hash "$ref") ||
-     [ "$current_tip" != "<branch-sha>" ]; then
+     [ "$current_tip" != "$branch_sha" ]; then
     keep_branch 'unverifiable: branch tip changed or could not be read'
   fi
   # git worktree list reports a symbolic HEAD by its final target only.
@@ -74,9 +78,9 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
   lock_token=${scratch##*/}
   writer_lock="$common/repo-worktree-write.lock"
   owns_writer_lock=false
-  index_locks=()
+  held_locks=()
   release_prune_locks() {
-    for lock in ${index_locks[@]+"${index_locks[@]}"}; do
+    for lock in ${held_locks[@]+"${held_locks[@]}"}; do
       if [ -f "$lock" ] && [ ! -L "$lock" ] &&
          IFS= read -r lock_owner < "$lock" && [ "$lock_owner" = "$lock_token" ]; then
         rm -f -- "$lock"
@@ -123,7 +127,7 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
        ! (set -o noclobber; printf '%s\n' "$lock_token" > "$lock") 2>/dev/null; then
       keep_branch 'unverifiable: a worktree index is locked or could not be locked'
     fi
-    index_locks+=("$lock")
+    held_locks+=("$lock")
   done
   worktrees=$(git worktree list --porcelain) ||
     keep_branch 'unverifiable: git worktree list failed'
@@ -158,30 +162,74 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
     done
   done
 
+  # Absent means no loose ref file, seen through directories we can inspect.
+  ref_file_is_absent() {
+    local path=$common rest=$1
+    while [[ $rest == */* ]]; do
+      can_inspect_dir "$path" || return 1
+      path=$path/${rest%%/*}
+      rest=${rest#*/}
+      [ -e "$path" ] || [ -L "$path" ] || return 0
+    done
+    can_inspect_dir "$path" || return 1
+    path=$path/$rest
+    [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -d "$path" ]; }
+  }
+
   merge_check=
-  if [ '<delete-flag>' = -d ]; then
-    upstream=$(git for-each-ref --format='%(upstream)' -- "$ref") ||
+  config_lock=
+  if [ "$delete_flag" = -d ]; then
+    # git branch --set-upstream-to and git config honor this lock, so the
+    # upstream setting cannot change between this read and the delete.
+    if [ -L "$common/config" ] ||
+       ! (set -o noclobber; printf '%s\n' "$lock_token" > "$common/config.lock") 2>/dev/null; then
+      keep_branch 'unverifiable: the repository config is locked or could not be locked'
+    fi
+    config_lock="$common/config.lock"
+    held_locks+=("$config_lock")
+
+    rows=$(git for-each-ref --format='%(refname)%09%(upstream)' -- "$ref") ||
       keep_branch 'unverifiable: upstream lookup failed'
+    listed_candidate=false
+    upstream=
+    while IFS=$'\t' read -r name target; do
+      if [ "$name" = "$ref" ]; then
+        listed_candidate=true
+        upstream=$target
+      fi
+    done <<< "$rows"
+    [ "$listed_candidate" = true ] ||
+      keep_branch 'unverifiable: upstream lookup did not list the branch'
     merge_ref=HEAD
     if [ -n "$upstream" ]; then
-      # for-each-ref can include descendants of a missing ref.
-      refs=$(git for-each-ref --format='%(refname)' -- "$upstream") ||
-        keep_branch 'unverifiable: upstream lookup failed'
-      if has_line "$refs" "$upstream"; then merge_ref=$upstream; fi
+      upstream_status=0
+      git show-ref --verify --quiet -- "$upstream" || upstream_status=$?
+      case $upstream_status in
+        0) merge_ref=$upstream ;;
+        1)
+          ref_file_is_absent "$upstream" ||
+            keep_branch 'unverifiable: cannot tell whether the upstream exists'
+          # With no old value, verify requires that the ref still not exist.
+          merge_check="verify $upstream"$'\n' ;;
+        *) keep_branch 'unverifiable: upstream lookup failed' ;;
+      esac
     fi
     merged_into=$(git show-ref --head --verify --hash -- "$merge_ref") ||
       keep_branch 'unverifiable: cannot resolve the exact merge target'
-    git merge-base --is-ancestor "<branch-sha>" "$merged_into" || {
+    git merge-base --is-ancestor "$branch_sha" "$merged_into" || {
       [ "$?" -eq 1 ] || keep_branch 'unverifiable: merge check failed'
       keep_branch "not merged into $merge_ref, which -d requires"
     }
-    merge_check="verify $merge_ref $merged_into"$'\n'
+    merge_check+="verify $merge_ref $merged_into"$'\n'
   fi
-  # One transaction: the delete happens only if the merge target is unmoved.
-  if ! delete_error=$(printf '%soption no-deref\ndelete %s %s\n' "$merge_check" "$ref" '<branch-sha>' |
+  # One transaction: the delete happens only if the merge target is unmoved
+  # and a missing upstream is still missing.
+  if ! delete_error=$(printf '%soption no-deref\ndelete %s %s\n' "$merge_check" "$ref" "$branch_sha" |
        git update-ref -m 'repo: prune branch' --stdin 2>&1); then
-    keep_branch "unverifiable: could not delete the reviewed tip, or the merge target moved ($delete_error)"
+    keep_branch "unverifiable: could not delete the reviewed tip, or the merge target changed ($delete_error)"
   fi
+  # Config cleanup below needs git to take this lock itself.
+  [ -z "$config_lock" ] || rm -f -- "$config_lock"
 
   remove_and_check_branch_config() {
     config_keys=$(git config --local --no-includes --name-only --list) || return 1
@@ -226,10 +274,10 @@ original `<branch-sha>`, and the `<delete-flag>` for its tag (`-d` for
 
   if ! clean_deleted_branch_config; then
     printf 'PARTIAL %s: deleted reviewed ref (was %s). Branch config cleanup could not finish safely.\n' \
-      "$branch" '<branch-sha>' >&2
+      "$branch" "$branch_sha" >&2
     exit 2
   fi
-  printf 'DELETED %s (was %s)\n' "$branch" '<branch-sha>'
+  printf 'DELETED %s (was %s)\n' "$branch" "$branch_sha"
 )
 ```
 
@@ -258,9 +306,15 @@ commit and its ref in place.
   (`rebase-merge/update-refs`), and bisect branch (`BISECT_START`). All of these
   reserve their branches.
 - For `-d`, the tip must be reachable from the configured upstream, or from
-  `HEAD` when no upstream resolves. A failed upstream query keeps the branch.
-  The deleting transaction also verifies that target at the commit just judged,
-  so a fetch or other ref update in between keeps the branch.
+  `HEAD` when the upstream is established to be absent. A failed query, a
+  listing without the candidate, or a ref path that cannot be inspected keeps
+  the branch. The deleting transaction verifies the target at the commit just
+  judged, and on the `HEAD` fallback that the upstream still does not exist, so
+  a fetch or other ref update in between keeps the branch.
+- For `-d`, the block holds the repository's `config.lock` from the upstream
+  query through deletion. `git branch --set-upstream-to` is refused meanwhile;
+  an existing lock keeps the branch. Settings in included or worktree config
+  files are not covered by that lock, only by the writer exclusion above.
 - A delete mode other than `-d` or `-D`, including an unfilled placeholder,
   keeps the branch.
 - After deletion, a prepared `git update-ref` verification locks the ref name

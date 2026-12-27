@@ -771,6 +771,10 @@ if [ -n "\$deleting" ]; then
         "$REAL_GIT" -C "\$SWITCH_WORKTREE" switch "\$SWITCH_BEFORE_DELETE" >/dev/null 2>&1
         printf '%s\n' "\$?" > "\$SWITCH_STATUS"
     fi
+    if [ -n "\${SET_UPSTREAM_BRANCH:-}" ]; then
+        "$REAL_GIT" branch --set-upstream-to="\$SET_UPSTREAM_TO" "\$SET_UPSTREAM_BRANCH" >/dev/null 2>&1
+        printf '%s\n' "\$?" > "\$SET_UPSTREAM_STATUS"
+    fi
     if [ -n "\${RECREATE_AFTER_DELETE:-}" ]; then
         "$REAL_GIT" "\$@" || exit \$?
         exec "$REAL_GIT" branch --track "\$RECREATE_AFTER_DELETE" main
@@ -1395,6 +1399,78 @@ done
 assert_eq 'bad delete mode: the branch survives' "$UPSTREAM_TIP" \
     "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-rewound)"
 git -C "$RACE" update-ref -d refs/remotes/origin/race-rewound || exit 1
+
+# (c4) each value is filled in once, so a partly filled command cannot
+#      validate one mode and act on another.
+block=$(doc_block_after 'Then delete the branches') || exit 1
+for placeholder in '<delete-flag>' '<branch-sha>'; do
+    assert_eq "the deletion block has one $placeholder to fill" 1 \
+        "$(grep -cF -- "$placeholder" <<< "$block")"
+done
+
+# (c5) -d: a fetch creates the missing upstream, behind the candidate, after
+#      the HEAD fallback was chosen.
+git -C "$RACE" branch race-new-up main || exit 1
+git -C "$RACE" config branch.race-new-up.remote origin &&
+    git -C "$RACE" config branch.race-new-up.merge refs/heads/race-new-up || exit 1
+ADVANCE_REF=refs/remotes/origin/race-new-up ADVANCE_SHA="$(git -C "$RACE" rev-parse main^)" \
+    assert_stale_prune_keeps "$RACE" race-new-up "$RACE_MAIN_IDS" -d \
+    '-d: an upstream created just before the delete keeps the branch'
+assert_eq 'created upstream: the branch survives' "$RACE_MAIN_SHA" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-new-up)"
+assert_eq 'created upstream: the branch config survives' origin \
+    "$(git -C "$RACE" config branch.race-new-up.remote)"
+
+# (c6) -d: the upstream setting cannot be changed between its read and the
+#      delete, and an already locked config keeps the branch.
+git -C "$RACE" branch race-behind main^ || exit 1
+git -C "$RACE" branch race-set-up main || exit 1
+git -C "$RACE" branch --set-upstream-to=main race-set-up >/dev/null || exit 1
+result=$(SET_UPSTREAM_BRANCH=race-set-up SET_UPSTREAM_TO=race-behind \
+    SET_UPSTREAM_STATUS="$SCRATCH/set-upstream-status" \
+    doc_prune "$RACE" race-set-up "$RACE_MAIN_IDS" -d 2>&1)
+assert_contains '-d: deletion proceeds under the upstream it judged' "$result" 'DELETED race-set-up'
+if [ -s "$SCRATCH/set-upstream-status" ] && [ "$(cat "$SCRATCH/set-upstream-status")" != 0 ]; then
+    ok '-d: the upstream setting cannot change before the delete'
+else
+    no '-d: the upstream setting cannot change before the delete' 'the change succeeded or was not attempted'
+fi
+git -C "$RACE" branch --track race-locked-config main >/dev/null || exit 1
+: > "$RACE/.git/config.lock" || exit 1
+assert_prune_keeps "$RACE" race-locked-config "$RACE_MAIN_IDS" -d \
+    'KEEP race-locked-config: unverifiable: the repository config is locked' \
+    '-d keeps a branch when the config is already locked'
+assert_eq "another writer's config lock is left in place" yes \
+    "$([ -f "$RACE/.git/config.lock" ] && echo yes)"
+rm -f "$RACE/.git/config.lock"
+
+# (c7) -d: a lookup that succeeds with nothing to say is not evidence that
+#      there is no upstream. Both candidates are merged into HEAD.
+if [ "$(id -u)" -eq 0 ]; then
+    skip '-d: unreadable ref directories keep the branch' 'root ignores permissions'
+else
+    git -C "$RACE" update-ref refs/remotes/hidden/up "$(git -C "$RACE" rev-parse main^)" || exit 1
+    git -C "$RACE" config remote.hidden.url ./unused.git &&
+        git -C "$RACE" config remote.hidden.fetch '+refs/heads/*:refs/remotes/hidden/*' || exit 1
+    git -C "$RACE" branch race-hidden-up main || exit 1
+    git -C "$RACE" config branch.race-hidden-up.remote hidden &&
+        git -C "$RACE" config branch.race-hidden-up.merge refs/heads/up || exit 1
+    chmod 100 "$RACE/.git/refs/remotes/hidden" || exit 1
+    assert_prune_keeps "$RACE" race-hidden-up "$RACE_MAIN_IDS" -d \
+        'KEEP race-hidden-up: not merged into refs/remotes/hidden/up' '-d: an unlistable upstream directory keeps the branch'
+    chmod 755 "$RACE/.git/refs/remotes/hidden" || exit 1
+    git -C "$RACE" branch unlisted/race main || exit 1
+    chmod 300 "$RACE/.git/refs/heads/unlisted" || exit 1
+    assert_prune_keeps "$RACE" unlisted/race "$RACE_MAIN_IDS" -d \
+        'KEEP unlisted/race: unverifiable: upstream lookup did not list' \
+        '-d: an unlisted candidate keeps the branch'
+    chmod 755 "$RACE/.git/refs/heads/unlisted" || exit 1
+    for b in race-hidden-up unlisted/race; do
+        assert_eq "$b survives an incomplete lookup" "$RACE_MAIN_SHA" \
+            "$(git -C "$RACE" show-ref --verify --hash "refs/heads/$b")"
+    done
+    git -C "$RACE" config --remove-section remote.hidden || exit 1
+fi
 
 # (d) -d keeps what git branch -d refuses: not merged into HEAD, no upstream.
 git -C "$RACE" branch race-unmerged "$UPSTREAM_TIP" || exit 1
