@@ -429,7 +429,8 @@ while it still holds `<branch-sha>`, and keeps a branch that is checked out in
 a worktree, under a rebase or bisect, or — for `-d` — not merged.
 
 Report what was deleted **with each branch's tag**, what was skipped for
-potential data loss, and what remains.
+potential data loss, and what remains. A `PARTIAL` result means the reviewed
+ref was deleted and config cleanup could not finish safely.
 
 ### 6. If no `--prune` flag
 

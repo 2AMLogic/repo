@@ -746,19 +746,35 @@ chmod +x "$SHIM_DIR/git"
 # a deleting command; the moment this `git` sees it — `update-ref -d`, or the
 # by-name `git branch -d/-D` the block used to end in — it moves
 # refs/heads/$ADVANCE_REF to $ADVANCE_SHA and only then runs the real git with
-# the block's own arguments. It lives in doc-bin, so every probe can see it,
-# and is transparent unless ADVANCE_REF is set.
+# the block's own arguments. The same shim can recreate a branch just after
+# deletion or try to do so before config removal.
 cat > "$SCRATCH/doc-bin/git" <<SHIM
 #!/usr/bin/env bash
-if [ -n "\${ADVANCE_REF:-}" ]; then
-    deleting=
-    case "\$1" in
-        update-ref) for arg in "\$@"; do [ "\$arg" = -d ] && deleting=1; done ;;
-        branch) for arg in "\$@"; do case "\$arg" in -d|-D) deleting=1 ;; --) break ;; esac; done ;;
-    esac
-    if [ -n "\$deleting" ]; then
+deleting=
+case "\$1" in
+    update-ref) for arg in "\$@"; do [ "\$arg" = -d ] && deleting=1; done ;;
+    branch) for arg in "\$@"; do case "\$arg" in -d|-D) deleting=1 ;; --) break ;; esac; done ;;
+esac
+if [ -n "\$deleting" ]; then
+    if [ -n "\${ADVANCE_REF:-}" ]; then
         "$REAL_GIT" update-ref "\$ADVANCE_REF" "\$ADVANCE_SHA" >/dev/null || exit 1
     fi
+    if [ -n "\${SWITCH_BEFORE_DELETE:-}" ]; then
+        "$REAL_GIT" -C "\$SWITCH_WORKTREE" switch "\$SWITCH_BEFORE_DELETE" >/dev/null 2>&1
+        printf '%s\n' "\$?" > "\$SWITCH_STATUS"
+    fi
+    if [ -n "\${RECREATE_AFTER_DELETE:-}" ]; then
+        "$REAL_GIT" "\$@" || exit \$?
+        exec "$REAL_GIT" branch --track "\$RECREATE_AFTER_DELETE" main
+    fi
+fi
+if [ "\$1" = config ] && [ -n "\${RECREATE_DURING_CLEANUP:-}" ]; then
+    case " \$* " in
+        *" --remove-section branch.\$RECREATE_DURING_CLEANUP ")
+            "$REAL_GIT" branch --track "\$RECREATE_DURING_CLEANUP" main >/dev/null 2>&1
+            printf '%s\n' "\$?" > "\$RECREATE_STATUS"
+            ;;
+    esac
 fi
 exec "$REAL_GIT" "\$@"
 SHIM
@@ -1478,6 +1494,151 @@ git -C "$RACE" bisect reset >/dev/null 2>&1 || exit 1
 git -C "$RACE" checkout -q main || exit 1
 git -C "$RACE" worktree remove --force "$SCRATCH/race-rb" >/dev/null 2>&1 || true
 git -C "$RACE" worktree remove --force "$SCRATCH/race-wt" >/dev/null 2>&1 || true
+
+# A paused rebase can reserve branches other than the one it started on.
+if [[ $(git rebase -h 2>&1) == *update-refs* ]]; then
+    stack="$SCRATCH/race-stack"
+    git -C "$RACE" worktree add -q -b race-stack "$stack" main || exit 1
+    git -C "$stack" commit --allow-empty -qm 'first stack commit' || exit 1
+    git -C "$stack" branch race-pending-update || exit 1
+    git -C "$stack" commit --allow-empty -qm 'second stack commit' || exit 1
+    cat > "$SCRATCH/pause-rebase" <<'SH'
+#!/bin/sh
+{ printf 'break\n'; cat "$1"; } > "$1.pause" && mv "$1.pause" "$1"
+SH
+    chmod +x "$SCRATCH/pause-rebase"
+    GIT_SEQUENCE_EDITOR="$SCRATCH/pause-rebase" \
+        git -C "$stack" rebase -i --update-refs main >/dev/null 2>&1 || exit 1
+    stack_gitdir=$(git -C "$stack" rev-parse --absolute-git-dir) || exit 1
+    assert_contains 'fixture: the rebase registered a different branch for updating' \
+        "$(cat "$stack_gitdir/rebase-merge/update-refs")" 'refs/heads/race-pending-update'
+    pending_ids=$(doc_resolve "$RACE" race-pending-update main) || exit 1
+    assert_prune_keeps "$RACE" race-pending-update "$pending_ids" -D \
+        'KEEP race-pending-update: a rebase will update it' 'keeps a pending --update-refs target'
+    assert_eq 'the pending ref still points at its original commit' "${pending_ids%% *}" \
+        "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-pending-update)"
+    git -C "$stack" rebase --abort || exit 1
+    git -C "$RACE" worktree remove "$stack" || exit 1
+fi
+
+# The filter pauses a real switch while HEAD is still detached and the index
+# lock is held. The switch must be able to finish with a resolvable HEAD.
+git -C "$RACE" worktree add -q --detach "$SCRATCH/race-switch" main || exit 1
+printf '%s\n' 'switch-only.txt filter=pause-switch' > "$RACE/.gitattributes"
+printf '%s\n' 'file to check out' > "$RACE/switch-only.txt"
+git -C "$RACE" add .gitattributes switch-only.txt && git -C "$RACE" commit -qm 'checkout filter fixture' || exit 1
+git -C "$RACE" branch race-switch main || exit 1
+switch_ids=$(doc_resolve "$RACE" race-switch main) || exit 1
+cat > "$SCRATCH/pause-switch" <<'SH'
+#!/bin/sh
+touch "$SWITCH_GATE.ready" || exit 1
+attempts=0
+until [ -e "$SWITCH_GATE.release" ]; do
+    [ "$attempts" -lt 400 ] || exit 1
+    sleep 0.1
+    attempts=$((attempts + 1))
+done
+exec cat
+SH
+chmod +x "$SCRATCH/pause-switch"
+git -C "$RACE" config filter.pause-switch.smudge "\"$SCRATCH/pause-switch\"" &&
+    git -C "$RACE" config filter.pause-switch.required true || exit 1
+SWITCH_GATE="$SCRATCH/race-switch-gate" git -C "$SCRATCH/race-switch" switch race-switch > "$SCRATCH/switch.log" 2>&1 &
+switch_pid=$!
+for ((attempts = 0; attempts < 200; attempts++)); do
+    [ ! -e "$SCRATCH/race-switch-gate.ready" ] || break
+    sleep 0.05
+done
+if [ -e "$SCRATCH/race-switch-gate.ready" ]; then
+    assert_eq 'fixture: the switching worktree has not published HEAD yet' '' \
+        "$(git -C "$SCRATCH/race-switch" symbolic-ref -q HEAD)"
+    assert_prune_keeps "$RACE" race-switch "$switch_ids" -d \
+        'KEEP race-switch: unverifiable: a worktree index is locked' 'keeps a branch during an ongoing switch'
+else
+    no 'fixture: switch reached its checkout filter' "$(cat "$SCRATCH/switch.log")"
+fi
+touch "$SCRATCH/race-switch-gate.release" || exit 1
+if wait "$switch_pid"; then
+    ok 'the overlapping switch completed'
+else
+    no 'the overlapping switch completed' "$(cat "$SCRATCH/switch.log")"
+fi
+assert_eq 'the overlapping switch still resolves HEAD to the branch tip' "${switch_ids%% *}" \
+    "$(git -C "$SCRATCH/race-switch" rev-parse --verify HEAD 2>/dev/null)"
+git -C "$RACE" worktree remove --force "$SCRATCH/race-switch" || exit 1
+git -C "$RACE" config --remove-section filter.pause-switch || exit 1
+
+# Try the reverse ordering. A switch entering after the occupancy check
+# must contend with the locks already held by prune.
+git -C "$RACE" worktree add -q --detach "$SCRATCH/race-switch-after" main || exit 1
+git -C "$RACE" branch race-switch-after main || exit 1
+switch_ids=$(doc_resolve "$RACE" race-switch-after main) || exit 1
+if result=$(SWITCH_BEFORE_DELETE=race-switch-after SWITCH_WORKTREE="$SCRATCH/race-switch-after" \
+    SWITCH_STATUS="$SCRATCH/switch-status" doc_prune "$RACE" race-switch-after "$switch_ids" -d 2>&1); then
+    assert_contains 'prune can delete the unused branch while holding the index locks' \
+        "$result" 'DELETED race-switch-after '
+else
+    no 'prune can delete the unused branch while holding the index locks' "$result"
+fi
+if [ -s "$SCRATCH/switch-status" ] && [ "$(cat "$SCRATCH/switch-status")" != 0 ]; then
+    ok 'a switch cannot acquire the index between the occupancy check and deletion'
+else
+    no 'a switch cannot acquire the index between the occupancy check and deletion' 'switch succeeded or was not attempted'
+fi
+assert_eq 'the refused switch leaves its original HEAD resolvable' "${switch_ids%% *}" \
+    "$(git -C "$SCRATCH/race-switch-after" rev-parse --verify HEAD 2>/dev/null)"
+git -C "$RACE" worktree remove --force "$SCRATCH/race-switch-after" || exit 1
+
+git -C "$RACE" branch race-bad-upstream main || exit 1
+bad_upstream_ids=$(doc_resolve "$RACE" race-bad-upstream main) || exit 1
+git -C "$RACE" config remote.invalid-fetch.url ./unused.git &&
+    git -C "$RACE" config remote.invalid-fetch.fetch '+refs/heads/*:refs/remotes/invalid-fetch/main' || exit 1
+assert_prune_keeps "$RACE" race-bad-upstream "$bad_upstream_ids" -d \
+    'KEEP race-bad-upstream: unverifiable: upstream lookup failed' 'keeps on a failed upstream lookup'
+assert_eq 'an upstream lookup error preserves the ref' "${bad_upstream_ids%% *}" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-bad-upstream)"
+git -C "$RACE" config --remove-section remote.invalid-fetch || exit 1
+
+main_ids=$(doc_resolve "$RACE" main main) || exit 1
+git -C "$RACE" branch race-replaced main || exit 1
+result=$(RECREATE_AFTER_DELETE=race-replaced doc_prune "$RACE" race-replaced "$main_ids" -D 2>&1)
+assert_eq 'a recreated branch returns the partial exit status' 2 "$?"
+assert_contains 'a recreated branch is reported as a partial result' "$result" 'PARTIAL race-replaced:'
+assert_eq 'the replacement ref still resolves' "${main_ids%% *}" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-replaced)"
+assert_eq 'the recreated branch keeps the new upstream, even at the same tip' 'refs/heads/main' \
+    "$(git -C "$RACE" config branch.race-replaced.merge)"
+
+git -C "$RACE" branch --track race-cleanup main >/dev/null || exit 1
+config_lock="$(git -C "$RACE" rev-parse --absolute-git-dir)/config.lock"
+: > "$config_lock" || exit 1
+result=$(doc_prune "$RACE" race-cleanup "$main_ids" -D 2>&1)
+assert_eq 'config lock failure returns the partial exit status' 2 "$?"
+assert_contains 'config lock failure is reported as a partial result' "$result" 'PARTIAL race-cleanup:'
+assert_not_contains 'partial cleanup has no DELETED success line' "$result" 'DELETED race-cleanup '
+assert_eq 'the ref was removed despite failed cleanup' '' \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-cleanup 2>/dev/null)"
+assert_eq 'failed cleanup leaves the config intact' 'refs/heads/main' \
+    "$(git -C "$RACE" config branch.race-cleanup.merge)"
+rm -f "$config_lock"
+
+git -C "$RACE" branch --track race-cleanup-guard main >/dev/null || exit 1
+if result=$(RECREATE_DURING_CLEANUP=race-cleanup-guard RECREATE_STATUS="$SCRATCH/recreate-status" \
+    doc_prune "$RACE" race-cleanup-guard "$main_ids" -D 2>&1); then
+    assert_contains 'uncontended config cleanup succeeds' "$result" 'DELETED race-cleanup-guard '
+else
+    no 'uncontended config cleanup succeeds' "$result"
+fi
+if [ -s "$SCRATCH/recreate-status" ] && [ "$(cat "$SCRATCH/recreate-status")" != 0 ]; then
+    ok 'a creator cannot reuse the branch name during config cleanup'
+else
+    no 'a creator cannot reuse the branch name during config cleanup' 'creation succeeded or was not attempted'
+fi
+if git -C "$RACE" branch --track race-cleanup-guard main >/dev/null; then
+    ok 'the ref lock is released after config cleanup'
+else
+    no 'the ref lock is released after config cleanup' 'the branch name could not be reused'
+fi
 
 # run_doc_arm_4b <gh-answer> <resolved tip>: source the block in a fresh shell with
 # `gh` standing in for the real one. The answers model stdout, stderr and
@@ -2349,32 +2510,13 @@ assert_contains "branches.md lists branch names from the full ref, not the short
 assert_contains "branches.md says why the shortened name is not used" \
     "$MD" '`heads/<name>`'
 
-# repo#1604: the deletion is a compare-and-delete on the full ref at the commit
-# that earned the verdict, and the checks `git branch` made implicitly are made
-# in the block. The block itself is RUN over a ref that moves at the deleting
-# command, over checked-out, rebasing and bisecting worktrees, and over -d's
-# merge requirement (the repo#1604 block above); these pin the text.
-assert_contains "branches.md deletes with a compare-and-delete on the reviewed commit" \
-    "$MD" 'git update-ref --no-deref -d "$ref" "<branch-sha>"'
+# The regression cases execute the deletion block. Pin the guide's reporting
+# contract and the remaining concurrency limit, which callers read as prose.
 assert_not_contains "branches.md no longer deletes by name" "$MD" 'git branch <delete-flag>'
-assert_contains "branches.md keeps a branch checked out in any worktree" \
-    "$MD" 'KEEP $branch: checked out in a worktree'
-assert_contains "branches.md treats a failed worktree list as unverifiable" \
-    "$MD" 'KEEP $branch: unverifiable: git worktree list failed'
-assert_contains "branches.md keeps a branch under rebase in any worktree" \
-    "$MD" 'KEEP $branch: a rebase on it is in progress in a worktree'
-assert_contains "branches.md keeps a branch under bisect in any worktree" \
-    "$MD" 'KEEP $branch: a bisect on it is in progress in a worktree'
-assert_contains "branches.md reads rebase and bisect state from every worktree git dir" \
-    "$MD" '"$common"/worktrees/*/BISECT_START'
-assert_contains "branches.md keeps -d's merge requirement, upstream first" \
-    "$MD" "not merged into \${upstream:-HEAD}, which -d requires"
-assert_contains "branches.md removes the branch config section after deleting" \
-    "$MD" 'git config --remove-section "branch.$branch"'
-assert_contains "branches.md says update-ref skips the checks git branch made" \
-    "$(flatten "$BRANCHES_MD")" "performs none of the checks \`git branch\` made implicitly"
-assert_contains "branches.md names the window that remains" \
-    "$(flatten "$BRANCHES_MD")" 'One window remains, and it cannot cost commits'
+assert_contains "branches.md tells the operator what PARTIAL means" \
+    "$FLAT_MD" 'A `PARTIAL` result means the reviewed ref was deleted and config cleanup could not finish safely.'
+assert_contains "branches.md documents the remaining switch window" \
+    "$FLAT_MD" 'paused outside the index-lock phase'
 
 # repo#103: every forge read in this file goes through REST. `gh pr list` and
 # `gh issue view --json` are GraphQL-backed, and a rate-limited lookup here costs
