@@ -57,6 +57,18 @@
 # skills/repo/references/update-tools-{update,landing}.md, which the command
 # points at from the step that needs them, so the lifts read the command with
 # its guides spliced back in (lib/followups-surface.sh).
+#
+# WHY THE STAGED-FAILURE SCENARIOS RUN (repo#1614): the staged Loom path used
+# to carry on past a refused commit, subtract $LAND's dirty paths from the
+# staging checkout's status (dropping an upstream change wherever a local
+# edit overlapped it), name one fixed --output path for every invocation, and
+# force-remove the staging worktree at the end of all of it — reporting
+# "Landed on" each time. So after case 12 the same real-resync fixture is run
+# again with a pre-commit hook that refuses, with an overlapping local edit
+# and unrelated dirt, with a first invocation's apply left pending, with a
+# post-commit hook that dirties the staging worktree after its commit, and as
+# a no-op; each asserts on branch tips, the kept worktree's index and commit,
+# and the first invocation's files.
 
 set -uo pipefail
 
@@ -99,7 +111,9 @@ UPDATE_MD="$UPDATE_SURFACE"
 
 NEW="2.0.0"
 ISSUE_N=1034
-STAGE_NAME=update-tools-loom-staging   # the recipe's literal /tmp/ path, re-rooted per case by subst()
+# The recipe's Loom staging worktree lives at a path private to each
+# invocation (mktemp -d, repo#1614), so no fixture can reconstruct it: read it
+# back from the updater's own log after each run (run_landing sets STAGE).
 
 # ---------------------------------------------------------------------------
 # The recipe under test — lifted out of update-tools.md.
@@ -192,6 +206,7 @@ UPDATER=stub               # stub | real: which resync-installed.sh is installed
 OCCUPIED=""                # branch: pre-create the issue-$ISSUE_N worktree on it
 THIS_REPO_LINKED=0         # 1: <this-repo> is itself a linked worktree
 UPDATER_MODE=loom          # stub shape: loom (primary-resolving, refuses linked) | repo-skills (cwd-resolving)
+UPDATER_NOOP=0             # 1: the stub updater writes nothing — an already-current tool
 
 # build_fixture <case-name> <current-branch> <helper-mode> <gh-mode>
 #
@@ -221,13 +236,12 @@ UPDATER_MODE=loom          # stub shape: loom (primary-resolving, refuses linked
 #                closed the query fails (the recipe fails closed: protected)
 build_fixture() {
     local cur="$2" helper="$3" gh_mode="$4"
-    local updater="$UPDATER" tool_root="$TOOL_ROOT" occupied="$OCCUPIED" linked="$THIS_REPO_LINKED" updater_mode="$UPDATER_MODE"
+    local updater="$UPDATER" tool_root="$TOOL_ROOT" occupied="$OCCUPIED" linked="$THIS_REPO_LINKED" updater_mode="$UPDATER_MODE" noop="$UPDATER_NOOP"
     local main
     CASE_DIR="$SCRATCH/$1"
     ORIGIN="$CASE_DIR/origin.git"
     REPO="$CASE_DIR/repo"
     SRC="$CASE_DIR/source"
-    STAGE="$CASE_DIR/$STAGE_NAME"
     REL="$tool_root/VERSION"             # the stub updater's footprint, repo-relative
     mkdir -p "$CASE_DIR/bin"
 
@@ -259,7 +273,7 @@ build_fixture() {
     if [[ "$updater" = real ]]; then
         install_real_resync "$main"
     else
-        write_stub_updater "$main/$tool_root/scripts/resync-installed.sh" "$updater_mode" "$REL"
+        write_stub_updater "$main/$tool_root/scripts/resync-installed.sh" "$updater_mode" "$REL" "$noop"
     fi
 
     if [[ "$helper" = real ]]; then
@@ -365,7 +379,7 @@ HELPER
     compose_landing
     # The per-case knobs are read once, above; reset them so the next case
     # starts from the defaults whether or not it sets any.
-    TOOL_CASE=demo; TOOL_ROOT=".loom"; UPDATER=stub; OCCUPIED=""; THIS_REPO_LINKED=0; UPDATER_MODE=loom
+    TOOL_CASE=demo; TOOL_ROOT=".loom"; UPDATER=stub; OCCUPIED=""; THIS_REPO_LINKED=0; UPDATER_MODE=loom; UPDATER_NOOP=0
 }
 
 # write_stub_updater <path> <mode> <rel> — a stand-in for a C7
@@ -381,11 +395,13 @@ HELPER
 #               the recipe must never reach for.
 #   repo-skills Repo-Skills-shaped: the target is the git top level of cwd;
 #               writes land in the worktree it stands in. No refusal, no --output.
+#   <noop>=1    the loom-shaped stub reports nothing to update and writes
+#               nothing (an already-current tool), staged or not.
 write_stub_updater() {
-    local path="$1" mode="$2" rel="$3"
+    local path="$1" mode="$2" rel="$3" noop="${4:-0}"
     {
         printf '%s\n' '#!/usr/bin/env bash'
-        printf 'UPDATER_LOG=%q\nMODE=%q\nREL=%q\n' "$CASE_DIR/updater.log" "$mode" "$rel"
+        printf 'UPDATER_LOG=%q\nMODE=%q\nREL=%q\nNOOP=%q\n' "$CASE_DIR/updater.log" "$mode" "$rel" "$noop"
         cat <<'UPDATER'
 printf '%s\t%s\n' "$PWD" "$*" >> "$UPDATER_LOG"
 DRY=0; OUT=""; ALLOW=0
@@ -407,8 +423,9 @@ if [ "$MODE" = loom ]; then
             git -C "$PRIMARY" worktree add --detach -q "$OUT" "$(git rev-parse HEAD)" || exit 1
             TOP="$OUT"
             if [ "$DRY" = 1 ]; then
-                echo "  would update $REL"
+                [ "$NOOP" = 1 ] || echo "  would update $REL"
                 git -C "$PRIMARY" worktree remove --force "$OUT"
+                [ "$NOOP" = 1 ] && exit 0
                 exit 2
             fi
         elif [ "$ALLOW" = 1 ]; then
@@ -420,7 +437,11 @@ if [ "$MODE" = loom ]; then
         fi
     fi
 fi
-if [ "$DRY" = 1 ]; then echo "  would update $REL"; exit 2; fi
+if [ "$DRY" = 1 ]; then
+    [ "$NOOP" = 1 ] && exit 0
+    echo "  would update $REL"; exit 2
+fi
+[ "$NOOP" = 1 ] && exit 0
 echo "2.0.0" > "$TOP/$REL"
 UPDATER
     } > "$path"
@@ -493,6 +514,9 @@ run_landing() {
             bash "$CASE_DIR/landing.sh" 2>&1
     )"
     RUN_RC=$?
+    # The staging worktree's path is private to the invocation (mktemp -d):
+    # the updater logged it as the --output argument of its most recent run.
+    STAGE="$(stage_path)"
     REACHED_END=0
     [[ "$RUN_OUT" == *"LANDING_END"* ]] && REACHED_END=1
     OUT_LAND="$(printf '%s\n' "$RUN_OUT" | sed -n 's/^LAND=//p')"
@@ -535,6 +559,9 @@ head_of() {
 updater_cwds() { cut -f1 "$CASE_DIR/updater.log" 2>/dev/null | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//'; }
 # updater_arg <n> -> the arguments of the updater's n-th run
 updater_arg() { sed -n "${1}p" "$CASE_DIR/updater.log" 2>/dev/null | cut -f2; }
+# stage_path -> the --output path of the updater's most recent run, i.e. this
+# invocation's staging worktree; "" when the run staged nothing.
+stage_path() { sed -n '$s/.*--output \([^ ]*\).*/\1/p' "$CASE_DIR/updater.log" 2>/dev/null; }
 updater_runs() { if [ -f "$CASE_DIR/updater.log" ]; then wc -l < "$CASE_DIR/updater.log" | tr -d ' '; else echo 0; fi; }
 # would_update -> the set the recipe's local-modification check captured
 would_update() { tr '\n' ' ' < "$CASE_DIR/update-tools-would-update.txt" 2>/dev/null | sed 's/ $//'; }
@@ -578,7 +605,12 @@ assert_contains "the selection block binds \$APPLY once, for every later block" 
 assert_matches "the resync-staging block was lifted" "$LIFT_STAGE" 'RESYNC\+=\("--output"'
 assert_contains "the staging block keys on the tooling shape AND Loom's tool root — Repo Skills' row never stages" "$LIFT_STAGE" \
     '[ "$LAND_SHAPE" = "tooling" ] && [ "<tool-root>" = .loom ]; then'
-assert_contains "the staging block rebinds \$APPLY to the staging worktree" "$LIFT_STAGE" 'APPLY=/tmp/update-tools-loom-staging'
+assert_matches "the staging block reserves a private parent per invocation (repo#1614) — never a fixed --output path" "$LIFT_STAGE" \
+    'STAGING_ROOT="\$\(mktemp -d /tmp/update-tools-loom-XXXXXXXX\)"'
+assert_contains "…whose failure stops the run" "$LIFT_STAGE" 'could not reserve a Loom staging directory'
+assert_contains "the staging block rebinds \$APPLY to a worktree under that parent — absent, as --output requires" "$LIFT_STAGE" 'APPLY="$STAGING_ROOT/worktree"'
+assert_contains "…and passes it quoted, as one argument" "$LIFT_STAGE" 'RESYNC+=("--output" "$APPLY")'
+assert_not_contains "the staging block no longer names the fixed path every invocation used to share" "$LIFT_STAGE" '/tmp/update-tools-loom-staging'
 assert_matches "the preview block was lifted" "$LIFT_PREVIEW" '"\$\{RESYNC\[@\]\}" --dry-run[[:space:]]+# preview drift'
 assert_not_contains "the preview block invokes the resync through \$RESYNC, never the script path directly (repo#1611)" \
     "$LIFT_PREVIEW" 'resync-installed.sh" --dry-run'
@@ -588,17 +620,43 @@ assert_contains "…and it runs the SAME resync the preview ran" "$LIFT_LOCALMOD
 assert_contains "…accepts in-sync and drift as the only two answers" "$LIFT_LOCALMOD" '0|2) ;;'
 assert_matches "…and stops on anything else instead of filtering an empty set" "$LIFT_LOCALMOD" 'ERROR: the resync --dry-run exited \$rc'
 assert_matches "the separate apply block was lifted" "$LIFT_APPLY" '"\$\{RESYNC\[@\]\}"[[:space:]]+# apply'
+assert_contains "the apply block checks the staged resync's exit status (repo#1614)" "$LIFT_APPLY" 'rc=0; "${RESYNC[@]}" || rc=$?'
+assert_contains "…letting only a complete apply (0, or 75's non-essential check) through" "$LIFT_APPLY" '0|75) ;;'
+assert_matches "…and stopping on anything else, before step 5 stages a partial update" "$LIFT_APPLY" 'ERROR: the staged resync exited \$rc'
 assert_matches "the pre-update snapshot block was lifted" "$LIFT_PRE" 'git -C "\$LAND" status --porcelain.*update-tools-pre.txt'
+assert_contains "…for a direct update only — Loom's staged form has no pre-list to subtract (repo#1614)" "$LIFT_PRE" 'if [ "$APPLY" = "$LAND" ]; then'
 assert_matches "the post-update snapshot block was lifted — in \$APPLY, the checkout the updater wrote into" "$LIFT_POST" \
     'git -C "\$APPLY" status --porcelain.*update-tools-post.txt'
 assert_contains "…and stages there too" "$LIFT_POST" 'git -C "$APPLY" add --'
+assert_contains "a staged update's footprint is the staging checkout's own status — nothing subtracted (repo#1614)" "$LIFT_POST" \
+    'if [ "$APPLY" != "$LAND" ]; then'
+assert_contains "…written straight into the changed list, the file every later block reads" "$LIFT_POST" \
+    "git -C \"\$APPLY\" status --porcelain | sed 's/^...//' | sort > /tmp/update-tools-changed.txt"
+assert_eq "…so the post − pre subtraction is the direct branch's alone, and appears once" "1" "$(grep -c 'comm -13 ' <<< "$LIFT_POST")"
+assert_eq "…and the staged branch, before the else, subtracts nothing" "0" \
+    "$(sed '/^[[:space:]]*else$/,$d' <<< "$LIFT_POST" | grep -c 'comm -13' || true)"
+assert_eq "…while the direct branch keeps post − pre verbatim" "1" \
+    "$(sed -n '/^[[:space:]]*else$/,$p' <<< "$LIFT_POST" | grep -c 'comm -13 /tmp/update-tools-pre.txt /tmp/update-tools-post.txt > /tmp/update-tools-changed.txt' || true)"
+assert_contains "a failed staging stops the run (repo#1614)" "$LIFT_POST" '|| { echo "ERROR: could not stage'
 assert_matches "the default-shape commit block was lifted" "$LIFT_DEFAULT" '"\$LAND_SHAPE" = "default"'
 assert_matches "the feature-shape commit block was lifted" "$LIFT_FEATURE" '"\$LAND_SHAPE" = "feature"'
 assert_matches "the tooling-shape commit block was lifted" "$LIFT_TOOLING" '"\$LAND_SHAPE" = "tooling"'
 assert_matches "…it commits in \$APPLY, not blindly in \$LAND" "$LIFT_TOOLING" 'git -C "\$APPLY" commit -m "\$MSG"'
+assert_contains "…and a refused commit stops the run instead of being stepped over (repo#1614)" "$LIFT_TOOLING" \
+    '|| { echo "ERROR: the commit was refused.'
 assert_contains "…and brings a staged commit onto the tooling branch by fast-forward" "$LIFT_TOOLING" \
     'merge --ff-only "$(git -C "$APPLY" rev-parse HEAD)"'
-assert_contains "…before dropping the staging worktree" "$LIFT_TOOLING" 'worktree remove --force "$APPLY"'
+assert_contains "…before dropping the staging worktree" "$LIFT_TOOLING" 'worktree remove "$APPLY"'
+assert_eq "…with a plain remove — never --force, which discards uncommitted changes (repo#1614)" "" \
+    "$(grep -nE -- 'worktree remove[[:space:]]+(-f|--force)([[:space:]]|$)' <<< "$LIFT_TOOLING" || true)"
+assert_contains "a no-op lands nothing and says so (repo#1614): keyed on the empty changed list" "$LIFT_TOOLING" \
+    'if [ ! -s /tmp/update-tools-changed.txt ]; then'
+noop_branch=no
+[[ "$LIFT_TOOLING" =~ echo\ \"already\ current[^\"]*\"$'\n'[[:space:]]*else$'\n' ]] && noop_branch=yes
+assert_eq "…its report closes the no-op branch, immediately followed by the committing one" "yes" "$noop_branch"
+landed_after_fi=no
+[[ "$LIFT_TOOLING" =~ fi$'\n'[[:space:]]+echo\ \"Landed\ on ]] && landed_after_fi=yes
+assert_eq "…so 'Landed on' sits inside the committing branch, past its closing fi — never after the no-op report" "yes" "$landed_after_fi"
 for lift in LIFT_DETECT LIFT_SELECT LIFT_STAGE LIFT_PREVIEW LIFT_LOCALMOD LIFT_APPLY LIFT_PRE LIFT_POST LIFT_DEFAULT LIFT_FEATURE LIFT_TOOLING; do
     # As an ARGUMENT (quoted, in an array, line-continued, or last on the line) —
     # the prose may name the flag to say it is never used.
@@ -877,6 +935,10 @@ assert_eq "case 12: the commit holds exactly the paths the footprint isolation s
 assert_eq "case 12: the commit is checked out in the tooling worktree — the staged commit was fast-forwarded onto its branch" \
     "$(git -C "$REAL_WT" rev-parse HEAD)" "$(tip "$MANAGED_BRANCH")"
 assert_eq "case 12: the staging worktree was dropped" "gone" "$([[ -e "$STAGE" ]] && echo present || echo gone)"
+assert_eq "case 12: …and the private parent directory reserved for it (repo#1614)" "gone" "$([[ -e "$(dirname "$STAGE")" ]] && echo present || echo gone)"
+assert_matches "case 12: the staging path is this invocation's own, never the fixed name every run used to share" \
+    "$STAGE" "/update-tools-loom-[A-Za-z0-9]{8}/worktree\$"
+assert_not_contains "case 12: …which is not the old shared name" "$STAGE" "/update-tools-loom-staging"
 assert_eq "case 12: the primary checkout is left unmodified — its working tree carries only the pre-existing dirt" \
     " M README.md" "$(git -C "$REPO" status --porcelain)"
 assert_eq "case 12: …its installed copy was not written" "payload v1" "$(cat "$REPO/.loom/scripts/payload.sh")"
@@ -886,6 +948,158 @@ assert_eq "case 12: main keeps its original tip" "$MAIN_TIP" "$(tip main)"
 assert_eq "case 12: the remote's main is untouched — nothing was pushed" "$MAIN_TIP" "$(git -C "$ORIGIN" rev-parse refs/heads/main)"
 assert_eq "case 12: exactly the tooling worktree was created — and kept" "2" "$(n_worktrees)"
 assert_contains "case 12: the report names the branch and the forced reason" "$RUN_OUT" "Landed on '$MANAGED_BRANCH' in $REAL_WT instead of"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- staged resync under failure and concurrency (repo#1614, real resync-installed.sh): refused commit, overlapping local edit, unrelated dirt, a pending first invocation, a dirtied staging worktree, a no-op --"
+# ---------------------------------------------------------------------------
+# One fixture shape for all six: the tooling worktree already exists on the
+# tooling branch (worktree.sh hands it back as is), so a scenario can dirty it
+# before the run. A failing run must exit non-zero WITHOUT "Landed on", leave
+# the tooling branch tip alone (unless the stop says the update did land), and
+# keep the staging worktree — with its index (commit refused), its commit
+# (fast-forward refused) or an uncommitted file (remove refused) — naming its
+# path. $STAGE is this run's staging path, read back from the updater log; a
+# first invocation's is captured from the same log before the second run
+# starts.
+for scenario in rejected overlap unrelated collision dirty-cleanup noop; do
+    TOOL_CASE=loom
+    OCCUPIED="feature/tooling/update-$TOOL_CASE-$NEW"
+    case "$scenario" in
+        noop) UPDATER=stub; UPDATER_MODE=loom; UPDATER_NOOP=1 ;;
+        *) UPDATER=real ;;
+    esac
+    build_fixture "$scenario" feature/topic real open
+    wt="$REPO/.loom/worktrees/issue-$ISSUE_N"
+    original_tip="$(git -C "$wt" rev-parse HEAD)"
+    case "$scenario" in
+        rejected)
+            # A pre-commit hook that refuses every commit, as a failing gate would.
+            mkdir -p "$CASE_DIR/hooks"
+            printf '#!/bin/sh\necho "pre-commit: refused by the fixture" >&2\nexit 1\n' > "$CASE_DIR/hooks/pre-commit"
+            chmod +x "$CASE_DIR/hooks/pre-commit"
+            git -C "$REPO" config core.hooksPath "$CASE_DIR/hooks"
+            ;;
+        overlap)
+            # A local edit to a file the resync updates, plus dirt it never touches.
+            printf 'local edit\n' >> "$wt/.loom/scripts/payload.sh"
+            printf 'local note\n' >> "$wt/README.md"
+            ;;
+        unrelated)
+            # Dirt the resync never touches.
+            printf 'local note\n' >> "$wt/README.md"
+            ;;
+        collision)
+            # A first invocation stopped between its staged apply and step 5:
+            # only the staging and apply blocks, run from the same checkout.
+            {
+                printf 'LAND=%q\nLAND_SHAPE=tooling\n' "$wt"
+                subst "$LIFT_STAGE"
+                subst "$LIFT_APPLY"
+            } > "$CASE_DIR/first.sh"
+            (cd "$wt" && hermetic_env bash "$CASE_DIR/first.sh") > "$CASE_DIR/first.log" 2>&1; first_rc=$?
+            assert_eq "collision: the first invocation's staged apply completed" "0" "$first_rc"
+            first_stage="$(stage_path)"
+            assert_eq "collision: it left a pending staging worktree holding the update" "new in v2" "$(cat "$first_stage/.loom/scripts/new.sh")"
+            ;;
+        dirty-cleanup)
+            # A post-commit hook that leaves an untracked file behind in the
+            # checkout it ran in — so the staging worktree is not clean when
+            # the tooling block comes to drop it after the fast-forward.
+            mkdir -p "$CASE_DIR/hooks"
+            printf '#!/bin/sh\n: > "$(git rev-parse --show-toplevel)/post-commit-artifact.txt"\n' > "$CASE_DIR/hooks/post-commit"
+            chmod +x "$CASE_DIR/hooks/post-commit"
+            git -C "$REPO" config core.hooksPath "$CASE_DIR/hooks"
+            ;;
+    esac
+    run_landing 1 "$ISSUE_N" 0
+    assert_matches "$scenario: the staging path is private to this invocation" "$STAGE" "/update-tools-loom-[A-Za-z0-9]{8}/worktree\$"
+    if [[ "$scenario" = rejected || "$scenario" = overlap ]]; then
+        assert_eq "$scenario: the failure is reported — non-zero status" "non-zero" "$(rc_class)"
+        assert_eq "$scenario: …before the landing blocks ran to their end" "0" "$REACHED_END"
+        assert_not_contains "$scenario: no success is claimed" "$RUN_OUT" "Landed on"
+        assert_not_contains "$scenario: …nor a no-op" "$RUN_OUT" "already current"
+        assert_eq "$scenario: the tooling branch keeps its original tip" "$original_tip" "$(tip "$MANAGED_BRANCH")"
+        assert_eq "$scenario: the staging worktree is kept — this checkout, the tooling worktree and it" "3" "$(n_worktrees)"
+        assert_contains "$scenario: the stop names the staging worktree" "$RUN_OUT" "$STAGE"
+        assert_eq "$scenario: its parent directory is kept with it" "present" "$([[ -e "$(dirname "$STAGE")" ]] && echo present || echo gone)"
+        assert_eq "$scenario: feature/topic keeps its original tip" "$FEATURE_TIP" "$(tip feature/topic)"
+        assert_eq "$scenario: main keeps its original tip" "$MAIN_TIP" "$(tip main)"
+        assert_eq "$scenario: the primary checkout's working tree carries only the pre-existing dirt" " M README.md" "$(git -C "$REPO" status --porcelain)"
+    fi
+    case "$scenario" in
+        rejected)
+            assert_contains "rejected: the hook's refusal is in the transcript" "$RUN_OUT" "pre-commit: refused by the fixture"
+            assert_contains "rejected: the stop says the commit was refused" "$RUN_OUT" "ERROR: the commit was refused."
+            assert_eq "rejected: the staging worktree's index still holds the complete update — the updated payload" "payload v1
+payload v2 addition" "$(git -C "$STAGE" show :.loom/scripts/payload.sh)"
+            assert_eq "rejected: …and the new file" "new in v2" "$(git -C "$STAGE" show :.loom/scripts/new.sh)"
+            assert_eq "rejected: nothing was committed there — it still sits on the tooling branch's tip" "$original_tip" "$(git -C "$STAGE" rev-parse HEAD)"
+            assert_eq "rejected: the tooling worktree is untouched" "" "$(git -C "$wt" status --porcelain)"
+            ;;
+        overlap)
+            assert_contains "overlap: the stop says the fast-forward was refused" "$RUN_OUT" "ERROR: '$MANAGED_BRANCH' refused the fast-forward."
+            assert_contains "overlap: …and git's own reason: the local edit would be overwritten" "$RUN_OUT" "would be overwritten by merge"
+            assert_contains "overlap: the local edit is preserved in the tooling worktree" "$(cat "$wt/.loom/scripts/payload.sh")" "local edit"
+            assert_contains "overlap: …uncommitted, as it was" "$(git -C "$wt" status --porcelain)" " M .loom/scripts/payload.sh"
+            assert_eq "overlap: the staging worktree holds the COMPLETE update commit — the updated payload, not the v1 the old subtraction left" "payload v1
+payload v2 addition" "$(git -C "$STAGE" show HEAD:.loom/scripts/payload.sh)"
+            assert_eq "overlap: …and the new file" "new in v2" "$(git -C "$STAGE" show HEAD:.loom/scripts/new.sh)"
+            assert_not_contains "overlap: the unrelated README edit stayed out of that commit" "$(git -C "$STAGE" show --name-only --format= HEAD)" "README.md"
+            assert_contains "overlap: …and is still uncommitted in the tooling worktree" "$(git -C "$wt" status --porcelain)" " M README.md"
+            assert_eq "overlap: that commit sits one ahead of the tooling branch — based on its tip, ready to fast-forward once the edit is resolved" "1" \
+                "$(git -C "$STAGE" rev-list --count "$MANAGED_BRANCH..HEAD")"
+            ;;
+        unrelated)
+            assert_eq "unrelated: the run succeeds — dirt the update never touches is no obstacle" "zero" "$(rc_class)"
+            assert_contains "unrelated: …and reports the landing" "$RUN_OUT" "Landed on '$MANAGED_BRANCH' in $wt instead of"
+            assert_eq "unrelated: one commit landed on the tooling branch" "1" "$(past_origin_main "$MANAGED_BRANCH")"
+            assert_not_contains "unrelated: the operator's README edit stayed out of the update commit" "$(files_in_head_commit "$MANAGED_BRANCH")" "README.md"
+            assert_contains "unrelated: …which carries the resync's paths" " $(files_in_head_commit "$MANAGED_BRANCH") " " .loom/scripts/payload.sh "
+            assert_contains "unrelated: the edit is still in the tooling worktree, uncommitted" "$(git -C "$wt" status --porcelain)" " M README.md"
+            assert_eq "unrelated: the staging worktree was dropped" "gone" "$([[ -e "$STAGE" ]] && echo present || echo gone)"
+            assert_eq "unrelated: exactly the tooling worktree remains" "2" "$(n_worktrees)"
+            ;;
+        collision)
+            assert_eq "collision: the second invocation succeeds on its own path" "zero" "$(rc_class)"
+            assert_eq "collision: the first staging worktree is still registered" "3" "$(n_worktrees)"
+            assert_eq "collision: …and still holds its apply — the new file" "new in v2" "$(cat "$first_stage/.loom/scripts/new.sh")"
+            assert_eq "collision: …and the updated payload" "payload v1
+payload v2 addition" "$(cat "$first_stage/.loom/scripts/payload.sh")"
+            assert_eq "collision: the second invocation bound a distinct staging path" "yes" "$([[ -n "$STAGE" && "$STAGE" != "$first_stage" ]] && echo yes || echo no)"
+            assert_eq "collision: …whose worktree is gone now that its commit landed" "gone" "$([[ -e "$STAGE" ]] && echo present || echo gone)"
+            assert_eq "collision: the update landed on the tooling branch" "new in v2" "$(git -C "$wt" show HEAD:.loom/scripts/new.sh)"
+            assert_eq "collision: by exactly one commit" "1" "$(past_origin_main "$MANAGED_BRANCH")"
+            assert_eq "collision: that commit was made by the second run alone — one ahead of the tip the first run staged against" "$original_tip" \
+                "$(git -C "$wt" rev-parse HEAD^)"
+            ;;
+        dirty-cleanup)
+            assert_eq "dirty-cleanup: the run reports the leftover — non-zero status, nothing claimed as cleanly landed" "non-zero" "$(rc_class)"
+            assert_not_contains "dirty-cleanup: …no clean 'Landed on'" "$RUN_OUT" "Landed on"
+            assert_eq "dirty-cleanup: …before the landing blocks ran to their end" "0" "$REACHED_END"
+            assert_contains "dirty-cleanup: the stop says the update DID land" "$RUN_OUT" "ERROR: the update landed on '$MANAGED_BRANCH', but the staging worktree at $STAGE could not be removed"
+            assert_eq "dirty-cleanup: …it did: the tooling branch carries the update" "new in v2" "$(git -C "$wt" show HEAD:.loom/scripts/new.sh)"
+            assert_eq "dirty-cleanup: …by exactly one commit" "1" "$(past_origin_main "$MANAGED_BRANCH")"
+            assert_eq "dirty-cleanup: the staging worktree is kept, not force-removed" "3" "$(n_worktrees)"
+            assert_eq "dirty-cleanup: …with the hook's uncommitted file intact inside it" "present" "$([[ -e "$STAGE/post-commit-artifact.txt" ]] && echo present || echo gone)"
+            assert_contains "dirty-cleanup: git's own reason is in the transcript" "$RUN_OUT" "use --force to delete it"
+            assert_eq "dirty-cleanup: the artifact never reached the update commit" "" "$(git -C "$wt" ls-tree --name-only HEAD post-commit-artifact.txt)"
+            assert_eq "dirty-cleanup: feature/topic keeps its original tip" "$FEATURE_TIP" "$(tip feature/topic)"
+            assert_eq "dirty-cleanup: main keeps its original tip" "$MAIN_TIP" "$(tip main)"
+            ;;
+        noop)
+            assert_eq "noop: the run succeeds" "zero" "$(rc_class)"
+            assert_eq "noop: …to the end" "1" "$REACHED_END"
+            assert_contains "noop: it reports the tool as already current" "$RUN_OUT" "already current"
+            assert_not_contains "noop: …not a landing — nothing was committed" "$RUN_OUT" "Landed on"
+            assert_eq "noop: the tooling branch keeps its original tip" "$original_tip" "$(tip "$MANAGED_BRANCH")"
+            assert_eq "noop: the staging worktree of this run is gone" "gone" "$([[ -e "$STAGE" ]] && echo present || echo gone)"
+            assert_eq "noop: …and its parent directory" "gone" "$([[ -e "$(dirname "$STAGE")" ]] && echo present || echo gone)"
+            assert_eq "noop: exactly the tooling worktree remains" "2" "$(n_worktrees)"
+            assert_eq "noop: nothing is staged in the tooling worktree" "" "$(git -C "$wt" diff --cached --name-only)"
+            ;;
+    esac
+done
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -966,6 +1180,15 @@ assert_not_contains "no resync row invokes the script directly any more — ever
     "$MD" '&& "$LAND/.loom/scripts/resync-installed.sh" --dry-run )'
 assert_eq "no published block pipes the dry-run into sed, hiding its exit status behind sed's 0" "" \
     "$(grep -nE 'resync-installed\.sh" --dry-run \) \\' "$UPDATE_MD" || true)"
+# repo#1614: a staging worktree may hold the only copy of an update, so no
+# recovery step may discard one, and no two invocations may share a path.
+assert_eq "no guide tells the operator to force-remove a staging worktree" "" \
+    "$(grep -nE 'worktree remove[[:space:]]+(-f|--force)([[:space:]]|$)' "$UPDATE_MD" || true)"
+assert_eq "the fixed staging path every invocation used to share is gone" "" \
+    "$(grep -nF '/tmp/update-tools-loom-staging' "$UPDATE_MD" || true)"
+assert_contains "the Loom row leaves an occupied --output path to the run that owns it, and starts fresh" "$MD" 'leave it intact, report it, and'
+assert_contains "the Loom row says what the operator does when the apply held files back (exit 3)" "$MD" 'land the partial'
+assert_contains "the landing guide names the overlap the fast-forward refuses" "$MD" 'uncommitted edit — or an'
 
 # ---------------------------------------------------------------------------
 echo ""
