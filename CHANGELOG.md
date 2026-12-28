@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.31.13 (2026-12-28)
+
+- **A `/repo:handoff` note written from a linked worktree survives the worktree's removal (#1618).** `/repo:handoff` wrote `.claude/handoff.md` into the current checkout and had the repository ignore it. Loom's post-merge cleanup removes a merged worktree once git reports it clean, and an ignored file does not make a worktree dirty, so a note written in a Loom issue worktree was deleted with it before the next session opened. From a linked worktree the note now goes to the main checkout, and the step-0 ignore check, its auto-fix and the `MEMORY.md` pointer follow it there, the pointer carrying the note's absolute path. The `SessionStart` hook still reads the current checkout's note first and, when that checkout is a linked worktree with no note of its own, reads the main checkout's and names that path. A note in the main checkout behaves as before, as does a worktree of a bare repository, which has no main checkout to keep one.
+
 ## 0.31.12 (2026-12-28)
 
 - **The worktree write-confinement guard keeps a command whole across a command boundary of an inner shell (#1297).** A newline inside a closed `$( … )` or backtick substitution is word data for the command that holds it, so `cp /tmp/src.txt pre$(echo` + newline + `hi)post <main>/e.sh` denies and names the destination. The body of a heredoc fed to a shell (`bash <<'EOF'`), or to a command word the guard cannot resolve, is read as shell: a word of that script which runs over several lines stays one token, up to the delimiter line. The commands of the inner shell are still judged on their own. An unclosed `$( ` keeps every later line a segment of its own; the lines of a data heredoc body, of a heredoc inside a substitution and the end of a comment still end a segment; a substitution the walk finds still open where it closes, and a script still open at its delimiter line, are put back unchanged.
