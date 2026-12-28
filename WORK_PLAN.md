@@ -3,33 +3,30 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-27T17:37:17Z (snapshot; compare against live labels)_
+_Generated: 2026-12-28T18:18:10Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary *(held: champion merge-risk hold)*
-- **#1537**: fix(guard): check checkout-write destinations in their shell context *(held: champion merge-risk hold)*
+_None._
 
 ## Very Important
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#1134**: guard: the catastrophic anchor misses the subshell and process-substitution openers, so `(gh repo delete …)` and `<(gh repo delete …)` are allowed
+_None._
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#1577**: rm-scope guard misses a quoted rm flag, an env -S payload, a line continuation and a backslash inside the rm word
-- **#1602**: Antigravity /repo:handoff preflight blocks every fresh install: step 0 requires a .claude/handoff.md ignore rule the installer never writes
-- **#1604**: /repo:branches --prune can delete commits added after the final tip check
+- **#1606**: agy SessionStart hook injects handoff note contents as a system message
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#1604**: /repo:branches --prune can delete commits added after the final tip check
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -42,12 +39,8 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#952**: Apply Repo Skills guard policies to commands behind leading sudo options
-- **#1134**: guard: the catastrophic anchor misses the subshell and process-substitution openers, so `(gh repo delete …)` and `<(gh repo delete …)` are allowed
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions
-- **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209)
-- **#1532**: Apply checkout-write policy consistently to the three reported fixture families
-- **#1577**: rm-scope guard misses a quoted rm flag, an env -S payload, a line continuation and a backslash inside the rm word
-- **#1602**: Antigravity /repo:handoff preflight blocks every fresh install: step 0 requires a .claude/handoff.md ignore rule the installer never writes
+- **#1606**: agy SessionStart hook injects handoff note contents as a system message
 
 ## PRs Awaiting Review
 
@@ -59,8 +52,7 @@ PRs waiting on Judge (`loom:review-requested`).
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#1401**: fix(guard): keep the write command whole across an inner shell's command boundary — closes #1297 *(held: champion merge-risk hold)*
-- **#1537**: fix(guard): check checkout-write destinations in their shell context — closes #1532 *(held: champion merge-risk hold)*
+_None._
 
 ## Proposed
 
@@ -99,7 +91,6 @@ Issues carrying `loom:curated`.
 - **#1115**: Fix heredoc body boundaries after multiline quoted openers in the Bash guard *(curated)* *(held)*
 - **#1122**: guard: a quoted <<'EOF' in a non-data-sink argument is read as a heredoc opener, so a later EOF line masks the real writes between (grep -n "<<'EOF'" f; cp … <primary>/evil.sh; EOF allows) (worktree confinement) *(curated)* *(held)*
 - **#1129**: guard: a heredoc opener right after `((` has its body masked although bash executes those lines, hiding the write (found reviewing PR #1083) *(curated)* *(held)*
-- **#1134**: guard: the catastrophic anchor misses the subshell and process-substitution openers, so `(gh repo delete …)` and `<(gh repo delete …)` are allowed *(curated)*
 - **#1139**: guard: the write-target tokenizer walks a quoted ${ … } default flat — following arguments merge into one target, a space inside the default cuts the destination, and an echo redirect's tail is masked *(curated)* *(held)*
 - **#1164**: guard: a separator inside a braced parameter expansion ends the cp/mv segment, so the destination after it is never judged (worktree confinement) *(curated)* *(held)*
 - **#1166**: guard: a second heredoc opened on the same line is never masked, so its inert body false-denies (cat <<'A' ; cat <<'B' denies on second_target) (worktree confinement) *(curated)* *(held)*
@@ -108,11 +99,7 @@ Issues carrying `loom:curated`.
 - **#1212**: guard: the catastrophic anchor misses a verb split by a backslash (\gh repo delete o/r) and a quoted verb one layer deeper behind a wrapper (bash -c '"gh" repo delete o/r') *(curated)* *(held)*
 - **#1233**: Verify Rust guard confinement for case clauses in process substitutions *(curated)*
 - **#1293**: guard: a second redirection glued onto the first redirect's destination (`echo x >/tmp/z><primary>/evil.sh`) is never judged, so the write into the primary checkout is allowed (worktree confinement) *(curated)* *(held)*
-- **#1297**: guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209) *(curated)*
-- **#1532**: Apply checkout-write policy consistently to the three reported fixture families *(curated)*
-- **#1577**: rm-scope guard misses a quoted rm flag, an env -S payload, a line continuation and a backslash inside the rm word *(curated)*
-- **#1602**: Antigravity /repo:handoff preflight blocks every fresh install: step 0 requires a .claude/handoff.md ignore rule the installer never writes *(curated)*
-- **#1604**: /repo:branches --prune can delete commits added after the final tip check *(curated)*
+- **#1606**: agy SessionStart hook injects handoff note contents as a system message *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -126,15 +113,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 2 |
-| Very important | 1 |
-| Important | 3 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 7 |
-| Held, no other bucket | 24 |
+| Operator merge-risk holds | 0 |
+| Very important | 0 |
+| Important | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 3 |
+| Held, no other bucket | 23 |
 | PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 2 |
-| Curated | 47 |
+| Approved PRs awaiting merge | 0 |
+| Curated | 42 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
