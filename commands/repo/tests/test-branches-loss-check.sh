@@ -2707,7 +2707,9 @@ git_fixture_init "$GUARD_REPO" -b main >/dev/null
 git -C "$GUARD_REPO" -c user.email=guard@example.invalid -c user.name='Guard Fixture' \
     commit -q --allow-empty -m "guard: base"
 git -C "$GUARD_REPO" branch feature/guard-d main
-git -C "$GUARD_REPO" branch feature/guard-D main
+# Not guard-D: on a case-insensitive filesystem (macOS) the two ref files are
+# one, and deleting the first would take the second with it.
+git -C "$GUARD_REPO" branch feature/guard-force main
 git -C "$GUARD_REPO" worktree add -q "$SCRATCH/guard-wt" -b guard-wt main
 GUARD_COMMON="$(cd "$GUARD_REPO/.git" && pwd -P)"
 GUARD_MAIN_IDS="$(doc_resolve "$GUARD_REPO" main main)" || exit 1
@@ -2769,7 +2771,7 @@ else
         assert_eq "$GUARD_NAME: the filled block is allowed from the main checkout" "allow" "$GUARD_DECISION"
         guard_verdict "$GUARD" "$SCRATCH/guard-wt" "branch=feature/guard-d"$'\n'"$(filled_block -d "$GUARD_COMMON")"
         assert_eq "$GUARD_NAME: …and from a linked worktree, where the common dir lies outside the worktree" "allow" "$GUARD_DECISION"
-        guard_verdict "$GUARD" "$GUARD_REPO" "branch=feature/guard-D"$'\n'"$(filled_block -D "$GUARD_COMMON")"
+        guard_verdict "$GUARD" "$GUARD_REPO" "branch=feature/guard-force"$'\n'"$(filled_block -D "$GUARD_COMMON")"
         assert_eq "$GUARD_NAME: …with either delete flag" "allow" "$GUARD_DECISION"
 
         # The guard's own rule is what the block now satisfies, not what it
@@ -2793,16 +2795,16 @@ else
         else
             no "$GUARD_NAME: with the guard satisfied, a branch with no unique commits is pruned (-d)" "${result:-denied: $GUARD_DECISION}"
         fi
-        guard_verdict "$GUARD" "$GUARD_REPO" "branch=feature/guard-D"$'\n'"$(filled_block -D "$GUARD_COMMON")"
+        guard_verdict "$GUARD" "$GUARD_REPO" "branch=feature/guard-force"$'\n'"$(filled_block -D "$GUARD_COMMON")"
         if [[ "$GUARD_DECISION" = allow ]] &&
-           result=$(doc_prune "$GUARD_REPO" feature/guard-D "$GUARD_MAIN_IDS" -D 2>&1); then
-            assert_contains "$GUARD_NAME: …and one pruned by -D" "$result" 'DELETED feature/guard-D '
+           result=$(doc_prune "$GUARD_REPO" feature/guard-force "$GUARD_MAIN_IDS" -D 2>&1); then
+            assert_contains "$GUARD_NAME: …and one pruned by -D" "$result" 'DELETED feature/guard-force '
         else
             no "$GUARD_NAME: …and one pruned by -D" "${result:-denied: $GUARD_DECISION}"
         fi
         assert_eq "$GUARD_NAME: a finished prune leaves no lock, fifo or probe behind — in the common dir or any worktree's" "" "$(prune_leftovers)"
         git -C "$GUARD_REPO" branch feature/guard-d "$GUARD_MAIN_SHA"
-        git -C "$GUARD_REPO" branch feature/guard-D "$GUARD_MAIN_SHA"
+        git -C "$GUARD_REPO" branch feature/guard-force "$GUARD_MAIN_SHA"
 
         # The guard note's second claim: a repository holding a Loom-managed
         # worktree is denied by write confinement, whatever <common-dir> says,
