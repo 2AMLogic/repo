@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.31.11 (2026-12-28)
+
+- **`/repo:update-tools` lands a complete staged Loom update under `status.showUntrackedFiles=no`, and refuses an ignored file or a `merge.autoStash` overlap instead of stepping over it (#1616).** On the `tooling` shape the landing recipe read its footprint with a bare `git status --porcelain`, which obeys that setting: with it set to `no` a file the resync had just created was missing from the commit while the run printed "Landed on", on the staged path and on the direct update's `post − pre` alike, and a plain `git worktree remove` — whose clean check consults the same setting — deleted a post-commit hook's untracked leftover together with the staging worktree. The fast-forward also honoured `merge.autoStash`, stashing the local edit, landing the commit and exiting 0 with the re-application left as an index conflict and an `autostash` entry, and git's default of silently replacing an ignored local file. Every footprint snapshot now passes `--untracked-files=all`; the fast-forward passes `--no-autostash --no-overwrite-ignore`, so an overlapping local edit — an ignored file included — exits non-zero before any "Landed on" with the tooling branch, the local content, the index and the stash untouched and the complete update commit in the named staging worktree; and both removals run with `-c status.showUntrackedFiles=normal`, so an untracked file present at removal time keeps the staging worktree and is reported, on the no-op path as on the post-landing one. The recovery guidance says how to inspect the retained staging worktree, how to preserve or move the local overlap, and to retry the merge with both flags kept. The landing suite adds hidden-untracked, ignored-overlap, autostash-overlap and hidden-cleanup scenarios against the real `resync-installed.sh`, runs its no-op under the same setting, exercises a refused no-op-path removal and the direct update's two snapshots under it; each fails on the previous recipe.
+
 ## 0.31.10 (2026-12-28)
 
 - **Branch pruning deletes only the commit that passed the loss check (#1604).**
