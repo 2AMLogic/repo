@@ -69,6 +69,20 @@
 # post-commit hook that dirties the staging worktree after its commit, and as
 # a no-op; each asserts on branch tips, the kept worktree's index and commit,
 # and the first invocation's files.
+#
+# WHY THEY RUN AGAIN UNDER GIT SETTINGS THAT HIDE OR STASH (repo#1616): the
+# footprint snapshots read a bare `status --porcelain`, which
+# status.showUntrackedFiles=no empties of every new file, and a plain
+# `worktree remove` consults the same setting before it calls a worktree clean
+# — so a resync that created a file landed a commit without it, and a
+# post-commit hook's leftover was deleted with its worktree, each under
+# "Landed on". The fast-forward honoured merge.autoStash (stash the local
+# edit, land the commit, exit 0 with the re-application left as an index
+# conflict) and git's default of silently replacing an ignored file. So the
+# same fixture runs with status.showUntrackedFiles=no, with an ignored local
+# file and — under merge.autoStash — a tracked local edit on an incoming
+# path, and with the no-op path's own removal refused; case 15 runs the direct
+# update's post − pre under the same setting.
 
 set -uo pipefail
 
@@ -207,6 +221,7 @@ OCCUPIED=""                # branch: pre-create the issue-$ISSUE_N worktree on i
 THIS_REPO_LINKED=0         # 1: <this-repo> is itself a linked worktree
 UPDATER_MODE=loom          # stub shape: loom (primary-resolving, refuses linked) | repo-skills (cwd-resolving)
 UPDATER_NOOP=0             # 1: the stub updater writes nothing — an already-current tool
+UPDATER_CREATES=""         # stub shape: a repo-relative path the apply creates, besides $REL
 
 # build_fixture <case-name> <current-branch> <helper-mode> <gh-mode>
 #
@@ -236,7 +251,7 @@ UPDATER_NOOP=0             # 1: the stub updater writes nothing — an already-c
 #                closed the query fails (the recipe fails closed: protected)
 build_fixture() {
     local cur="$2" helper="$3" gh_mode="$4"
-    local updater="$UPDATER" tool_root="$TOOL_ROOT" occupied="$OCCUPIED" linked="$THIS_REPO_LINKED" updater_mode="$UPDATER_MODE" noop="$UPDATER_NOOP"
+    local updater="$UPDATER" tool_root="$TOOL_ROOT" occupied="$OCCUPIED" linked="$THIS_REPO_LINKED" updater_mode="$UPDATER_MODE" noop="$UPDATER_NOOP" creates="$UPDATER_CREATES"
     local main
     CASE_DIR="$SCRATCH/$1"
     ORIGIN="$CASE_DIR/origin.git"
@@ -273,7 +288,7 @@ build_fixture() {
     if [[ "$updater" = real ]]; then
         install_real_resync "$main"
     else
-        write_stub_updater "$main/$tool_root/scripts/resync-installed.sh" "$updater_mode" "$REL" "$noop"
+        write_stub_updater "$main/$tool_root/scripts/resync-installed.sh" "$updater_mode" "$REL" "$noop" "$creates"
     fi
 
     if [[ "$helper" = real ]]; then
@@ -379,7 +394,7 @@ HELPER
     compose_landing
     # The per-case knobs are read once, above; reset them so the next case
     # starts from the defaults whether or not it sets any.
-    TOOL_CASE=demo; TOOL_ROOT=".loom"; UPDATER=stub; OCCUPIED=""; THIS_REPO_LINKED=0; UPDATER_MODE=loom; UPDATER_NOOP=0
+    TOOL_CASE=demo; TOOL_ROOT=".loom"; UPDATER=stub; OCCUPIED=""; THIS_REPO_LINKED=0; UPDATER_MODE=loom; UPDATER_NOOP=0; UPDATER_CREATES=""
 }
 
 # write_stub_updater <path> <mode> <rel> — a stand-in for a C7
@@ -397,11 +412,13 @@ HELPER
 #               writes land in the worktree it stands in. No refusal, no --output.
 #   <noop>=1    the loom-shaped stub reports nothing to update and writes
 #               nothing (an already-current tool), staged or not.
+#   <creates>   a repo-relative path the apply creates in addition — new
+#               installer output, untracked until the landing stages it.
 write_stub_updater() {
-    local path="$1" mode="$2" rel="$3" noop="${4:-0}"
+    local path="$1" mode="$2" rel="$3" noop="${4:-0}" creates="${5:-}"
     {
         printf '%s\n' '#!/usr/bin/env bash'
-        printf 'UPDATER_LOG=%q\nMODE=%q\nREL=%q\nNOOP=%q\n' "$CASE_DIR/updater.log" "$mode" "$rel" "$noop"
+        printf 'UPDATER_LOG=%q\nMODE=%q\nREL=%q\nNOOP=%q\nCREATES=%q\n' "$CASE_DIR/updater.log" "$mode" "$rel" "$noop" "$creates"
         cat <<'UPDATER'
 printf '%s\t%s\n' "$PWD" "$*" >> "$UPDATER_LOG"
 DRY=0; OUT=""; ALLOW=0
@@ -443,6 +460,10 @@ if [ "$DRY" = 1 ]; then
 fi
 [ "$NOOP" = 1 ] && exit 0
 echo "2.0.0" > "$TOP/$REL"
+if [ -n "$CREATES" ]; then
+    mkdir -p "$TOP/$(dirname "$CREATES")"
+    echo "new output" > "$TOP/$CREATES"
+fi
 UPDATER
     } > "$path"
     chmod +x "$path"
@@ -631,7 +652,9 @@ assert_contains "…and stages there too" "$LIFT_POST" 'git -C "$APPLY" add --'
 assert_contains "a staged update's footprint is the staging checkout's own status — nothing subtracted (repo#1614)" "$LIFT_POST" \
     'if [ "$APPLY" != "$LAND" ]; then'
 assert_contains "…written straight into the changed list, the file every later block reads" "$LIFT_POST" \
-    "git -C \"\$APPLY\" status --porcelain | sed 's/^...//' | sort > /tmp/update-tools-changed.txt"
+    "git -C \"\$APPLY\" status --porcelain --untracked-files=all | sed 's/^...//' | sort > /tmp/update-tools-changed.txt"
+assert_eq "every footprint snapshot lists untracked files explicitly — a bare status obeys status.showUntrackedFiles=no and drops a new file (repo#1616)" "3" \
+    "$(grep -c -- 'status --porcelain --untracked-files=all | sed' <<< "$LIFT_PRE$LIFT_POST")"
 assert_eq "…so the post − pre subtraction is the direct branch's alone, and appears once" "1" "$(grep -c 'comm -13 ' <<< "$LIFT_POST")"
 assert_eq "…and the staged branch, before the else, subtracts nothing" "0" \
     "$(sed '/^[[:space:]]*else$/,$d' <<< "$LIFT_POST" | grep -c 'comm -13' || true)"
@@ -644,9 +667,11 @@ assert_matches "the tooling-shape commit block was lifted" "$LIFT_TOOLING" '"\$L
 assert_matches "…it commits in \$APPLY, not blindly in \$LAND" "$LIFT_TOOLING" 'git -C "\$APPLY" commit -m "\$MSG"'
 assert_contains "…and a refused commit stops the run instead of being stepped over (repo#1614)" "$LIFT_TOOLING" \
     '|| { echo "ERROR: the commit was refused.'
-assert_contains "…and brings a staged commit onto the tooling branch by fast-forward" "$LIFT_TOOLING" \
-    'merge --ff-only "$(git -C "$APPLY" rev-parse HEAD)"'
+assert_contains "…and brings a staged commit onto the tooling branch by fast-forward — with no autostash and no overwrite of ignored files, which merge.autoStash and git's default each let step over a local overlap (repo#1616)" "$LIFT_TOOLING" \
+    'merge --ff-only --no-autostash --no-overwrite-ignore "$(git -C "$APPLY" rev-parse HEAD)"'
 assert_contains "…before dropping the staging worktree" "$LIFT_TOOLING" 'worktree remove "$APPLY"'
+assert_eq "…and both removals restore git's own untracked-file check, which status.showUntrackedFiles=no turns off (repo#1616)" "2" \
+    "$(grep -c -- '-c status.showUntrackedFiles=normal worktree remove "\$APPLY"' <<< "$LIFT_TOOLING")"
 assert_eq "…with a plain remove — never --force, which discards uncommitted changes (repo#1614)" "" \
     "$(grep -nE -- 'worktree remove[[:space:]]+(-f|--force)([[:space:]]|$)' <<< "$LIFT_TOOLING" || true)"
 assert_contains "a no-op lands nothing and says so (repo#1614): keyed on the empty changed list" "$LIFT_TOOLING" \
@@ -951,9 +976,9 @@ assert_contains "case 12: the report names the branch and the forced reason" "$R
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "-- staged resync under failure and concurrency (repo#1614, real resync-installed.sh): refused commit, overlapping local edit, unrelated dirt, a pending first invocation, a dirtied staging worktree, a no-op --"
+echo "-- staged resync under failure and concurrency (repo#1614, real resync-installed.sh): refused commit, overlapping local edit, unrelated dirt, a pending first invocation, a dirtied staging worktree, a no-op -- and the same under status.showUntrackedFiles=no, an ignored local file and merge.autoStash (repo#1616) --"
 # ---------------------------------------------------------------------------
-# One fixture shape for all six: the tooling worktree already exists on the
+# One fixture shape for all of them: the tooling worktree already exists on the
 # tooling branch (worktree.sh hands it back as is), so a scenario can dirty it
 # before the run. A failing run must exit non-zero WITHOUT "Landed on", leave
 # the tooling branch tip alone (unless the stop says the update did land), and
@@ -962,7 +987,8 @@ echo "-- staged resync under failure and concurrency (repo#1614, real resync-ins
 # path. $STAGE is this run's staging path, read back from the updater log; a
 # first invocation's is captured from the same log before the second run
 # starts.
-for scenario in rejected overlap unrelated collision dirty-cleanup noop; do
+for scenario in rejected overlap ignored-overlap autostash-overlap untracked-hidden \
+    unrelated collision dirty-cleanup hidden-cleanup noop; do
     TOOL_CASE=loom
     OCCUPIED="feature/tooling/update-$TOOL_CASE-$NEW"
     case "$scenario" in
@@ -972,7 +998,25 @@ for scenario in rejected overlap unrelated collision dirty-cleanup noop; do
     build_fixture "$scenario" feature/topic real open
     wt="$REPO/.loom/worktrees/issue-$ISSUE_N"
     original_tip="$(git -C "$wt" rev-parse HEAD)"
+    # Git settings an operator may carry. None may change what lands: the
+    # setting lives in the shared config, so the tooling worktree, the primary
+    # checkout and every staging worktree all see it.
     case "$scenario" in
+        untracked-hidden|hidden-cleanup|noop) git -C "$REPO" config status.showUntrackedFiles no ;;
+        autostash-overlap) git -C "$REPO" config merge.autoStash true ;;
+    esac
+    case "$scenario" in
+        ignored-overlap)
+            # A local-only file at a path the update creates, ignored by an
+            # uncommitted rule in the tooling worktree's own .gitignore. Git
+            # replaces an ignored file with a merge's result by default.
+            printf '/.loom/scripts/new.sh\n' >> "$wt/.gitignore"
+            printf 'local only\n' > "$wt/.loom/scripts/new.sh"
+            ;;
+        autostash-overlap)
+            # The same overlapping edit as `overlap`, under merge.autoStash.
+            printf 'local edit\n' >> "$wt/.loom/scripts/payload.sh"
+            ;;
         rejected)
             # A pre-commit hook that refuses every commit, as a failing gate would.
             mkdir -p "$CASE_DIR/hooks"
@@ -1002,7 +1046,7 @@ for scenario in rejected overlap unrelated collision dirty-cleanup noop; do
             first_stage="$(stage_path)"
             assert_eq "collision: it left a pending staging worktree holding the update" "new in v2" "$(cat "$first_stage/.loom/scripts/new.sh")"
             ;;
-        dirty-cleanup)
+        dirty-cleanup|hidden-cleanup)
             # A post-commit hook that leaves an untracked file behind in the
             # checkout it ran in — so the staging worktree is not clean when
             # the tooling block comes to drop it after the fast-forward.
@@ -1014,7 +1058,7 @@ for scenario in rejected overlap unrelated collision dirty-cleanup noop; do
     esac
     run_landing 1 "$ISSUE_N" 0
     assert_matches "$scenario: the staging path is private to this invocation" "$STAGE" "/update-tools-loom-[A-Za-z0-9]{8}/worktree\$"
-    if [[ "$scenario" = rejected || "$scenario" = overlap ]]; then
+    if [[ "$scenario" = rejected || "$scenario" = *overlap ]]; then
         assert_eq "$scenario: the failure is reported — non-zero status" "non-zero" "$(rc_class)"
         assert_eq "$scenario: …before the landing blocks ran to their end" "0" "$REACHED_END"
         assert_not_contains "$scenario: no success is claimed" "$RUN_OUT" "Landed on"
@@ -1050,6 +1094,51 @@ payload v2 addition" "$(git -C "$STAGE" show HEAD:.loom/scripts/payload.sh)"
             assert_eq "overlap: that commit sits one ahead of the tooling branch — based on its tip, ready to fast-forward once the edit is resolved" "1" \
                 "$(git -C "$STAGE" rev-list --count "$MANAGED_BRANCH..HEAD")"
             ;;
+        ignored-overlap)
+            assert_contains "ignored-overlap: the stop says the fast-forward was refused" "$RUN_OUT" "ERROR: '$MANAGED_BRANCH' refused the fast-forward."
+            assert_contains "ignored-overlap: git's own reason names the ignored file" "$RUN_OUT" ".loom/scripts/new.sh"
+            assert_eq "ignored-overlap: the local-only file is intact — not replaced by the update's content" "local only" "$(cat "$wt/.loom/scripts/new.sh")"
+            assert_eq "ignored-overlap: …still ignored and untracked, exactly as the operator left it" ".loom/scripts/new.sh" \
+                "$(git -C "$wt" ls-files --others --ignored --exclude-standard)"
+            assert_eq "ignored-overlap: …and the ignore rule is still the operator's uncommitted edit" " M .gitignore" "$(git -C "$wt" status --porcelain)"
+            assert_eq "ignored-overlap: the index has no unmerged path" "" "$(git -C "$wt" diff --name-only --diff-filter=U)"
+            assert_eq "ignored-overlap: nothing was stashed" "" "$(git -C "$wt" stash list)"
+            assert_eq "ignored-overlap: the staging worktree holds the COMPLETE update commit — the updated payload" "payload v1
+payload v2 addition" "$(git -C "$STAGE" show HEAD:.loom/scripts/payload.sh)"
+            assert_eq "ignored-overlap: …and the new file" "new in v2" "$(git -C "$STAGE" show HEAD:.loom/scripts/new.sh)"
+            assert_eq "ignored-overlap: that commit sits one ahead of the tooling branch — based on its tip, ready to fast-forward once the file is moved aside" "1" \
+                "$(git -C "$STAGE" rev-list --count "$MANAGED_BRANCH..HEAD")"
+            assert_contains "ignored-overlap: the recovery named in the stop keeps the protections — no ignored-file overwrite" "$RUN_OUT" "retry the merge (keep --no-autostash --no-overwrite-ignore)"
+            ;;
+        autostash-overlap)
+            assert_contains "autostash-overlap: the stop says the fast-forward was refused" "$RUN_OUT" "ERROR: '$MANAGED_BRANCH' refused the fast-forward."
+            assert_contains "autostash-overlap: git's own reason: the local edit would be overwritten" "$RUN_OUT" "would be overwritten by merge"
+            assert_eq "autostash-overlap: the local edit is intact in the tooling worktree — neither overwritten nor torn into conflict markers" "payload v1
+local edit" "$(cat "$wt/.loom/scripts/payload.sh")"
+            assert_eq "autostash-overlap: …uncommitted and unconflicted, as it was" " M .loom/scripts/payload.sh" "$(git -C "$wt" status --porcelain)"
+            assert_eq "autostash-overlap: the index has no unmerged path" "" "$(git -C "$wt" diff --name-only --diff-filter=U)"
+            assert_eq "autostash-overlap: merge.autoStash stashed nothing — the stash is as it was" "" "$(git -C "$wt" stash list)"
+            assert_eq "autostash-overlap: the staging worktree holds the COMPLETE update commit — the updated payload" "payload v1
+payload v2 addition" "$(git -C "$STAGE" show HEAD:.loom/scripts/payload.sh)"
+            assert_eq "autostash-overlap: …and the new file" "new in v2" "$(git -C "$STAGE" show HEAD:.loom/scripts/new.sh)"
+            assert_eq "autostash-overlap: that commit sits one ahead of the tooling branch — based on its tip, ready to fast-forward once the edit is resolved" "1" \
+                "$(git -C "$STAGE" rev-list --count "$MANAGED_BRANCH..HEAD")"
+            assert_contains "autostash-overlap: the recovery named in the stop keeps the protections — no autostash" "$RUN_OUT" "retry the merge (keep --no-autostash --no-overwrite-ignore)"
+            ;;
+        untracked-hidden)
+            assert_eq "untracked-hidden: the run succeeds" "zero" "$(rc_class)"
+            assert_eq "untracked-hidden: …to the end" "1" "$REACHED_END"
+            assert_contains "untracked-hidden: …and reports the landing" "$RUN_OUT" "Landed on '$MANAGED_BRANCH' in $wt instead of"
+            assert_eq "untracked-hidden: the new file is in the landed commit — hidden from a bare status, not from the footprint" "new in v2" \
+                "$(git -C "$wt" show HEAD:.loom/scripts/new.sh)"
+            assert_eq "untracked-hidden: …with the updated payload: the complete update" "payload v1
+payload v2 addition" "$(git -C "$wt" show HEAD:.loom/scripts/payload.sh)"
+            assert_eq "untracked-hidden: by exactly one commit" "1" "$(past_origin_main "$MANAGED_BRANCH")"
+            assert_eq "untracked-hidden: the staging worktree was dropped — clean staging is removed normally" "gone" "$([[ -e "$STAGE" ]] && echo present || echo gone)"
+            assert_eq "untracked-hidden: …and its parent directory" "gone" "$([[ -e "$(dirname "$STAGE")" ]] && echo present || echo gone)"
+            assert_eq "untracked-hidden: exactly the tooling worktree remains" "2" "$(n_worktrees)"
+            assert_eq "untracked-hidden: feature/topic keeps its original tip" "$FEATURE_TIP" "$(tip feature/topic)"
+            ;;
         unrelated)
             assert_eq "unrelated: the run succeeds — dirt the update never touches is no obstacle" "zero" "$(rc_class)"
             assert_contains "unrelated: …and reports the landing" "$RUN_OUT" "Landed on '$MANAGED_BRANCH' in $wt instead of"
@@ -1073,19 +1162,22 @@ payload v2 addition" "$(cat "$first_stage/.loom/scripts/payload.sh")"
             assert_eq "collision: that commit was made by the second run alone — one ahead of the tip the first run staged against" "$original_tip" \
                 "$(git -C "$wt" rev-parse HEAD^)"
             ;;
-        dirty-cleanup)
-            assert_eq "dirty-cleanup: the run reports the leftover — non-zero status, nothing claimed as cleanly landed" "non-zero" "$(rc_class)"
-            assert_not_contains "dirty-cleanup: …no clean 'Landed on'" "$RUN_OUT" "Landed on"
-            assert_eq "dirty-cleanup: …before the landing blocks ran to their end" "0" "$REACHED_END"
-            assert_contains "dirty-cleanup: the stop says the update DID land" "$RUN_OUT" "ERROR: the update landed on '$MANAGED_BRANCH', but the staging worktree at $STAGE could not be removed"
-            assert_eq "dirty-cleanup: …it did: the tooling branch carries the update" "new in v2" "$(git -C "$wt" show HEAD:.loom/scripts/new.sh)"
-            assert_eq "dirty-cleanup: …by exactly one commit" "1" "$(past_origin_main "$MANAGED_BRANCH")"
-            assert_eq "dirty-cleanup: the staging worktree is kept, not force-removed" "3" "$(n_worktrees)"
-            assert_eq "dirty-cleanup: …with the hook's uncommitted file intact inside it" "present" "$([[ -e "$STAGE/post-commit-artifact.txt" ]] && echo present || echo gone)"
-            assert_contains "dirty-cleanup: git's own reason is in the transcript" "$RUN_OUT" "use --force to delete it"
-            assert_eq "dirty-cleanup: the artifact never reached the update commit" "" "$(git -C "$wt" ls-tree --name-only HEAD post-commit-artifact.txt)"
-            assert_eq "dirty-cleanup: feature/topic keeps its original tip" "$FEATURE_TIP" "$(tip feature/topic)"
-            assert_eq "dirty-cleanup: main keeps its original tip" "$MAIN_TIP" "$(tip main)"
+        dirty-cleanup|hidden-cleanup)
+            assert_eq "$scenario: the run reports the leftover — non-zero status, nothing claimed as cleanly landed" "non-zero" "$(rc_class)"
+            assert_not_contains "$scenario: …no clean 'Landed on'" "$RUN_OUT" "Landed on"
+            assert_eq "$scenario: …before the landing blocks ran to their end" "0" "$REACHED_END"
+            assert_contains "$scenario: the stop says the update DID land" "$RUN_OUT" "ERROR: the update landed on '$MANAGED_BRANCH', but the staging worktree at $STAGE could not be removed"
+            assert_eq "$scenario: …it did: the tooling branch carries the update" "new in v2" "$(git -C "$wt" show HEAD:.loom/scripts/new.sh)"
+            assert_eq "$scenario: …the complete update — the updated payload too" "payload v1
+payload v2 addition" "$(git -C "$wt" show HEAD:.loom/scripts/payload.sh)"
+            assert_eq "$scenario: …by exactly one commit" "1" "$(past_origin_main "$MANAGED_BRANCH")"
+            assert_eq "$scenario: the staging worktree is kept, not force-removed" "3" "$(n_worktrees)"
+            assert_eq "$scenario: …with the hook's uncommitted file intact inside it" "present" "$([[ -e "$STAGE/post-commit-artifact.txt" ]] && echo present || echo gone)"
+            assert_contains "$scenario: git's own reason is in the transcript" "$RUN_OUT" "use --force to delete it"
+            assert_contains "$scenario: the stop says how to inspect it — listing untracked files whatever the config hides" "$RUN_OUT" "git -C $STAGE status --untracked-files=all"
+            assert_eq "$scenario: the artifact never reached the update commit" "" "$(git -C "$wt" ls-tree --name-only HEAD post-commit-artifact.txt)"
+            assert_eq "$scenario: feature/topic keeps its original tip" "$FEATURE_TIP" "$(tip feature/topic)"
+            assert_eq "$scenario: main keeps its original tip" "$MAIN_TIP" "$(tip main)"
             ;;
         noop)
             assert_eq "noop: the run succeeds" "zero" "$(rc_class)"
@@ -1093,13 +1185,54 @@ payload v2 addition" "$(cat "$first_stage/.loom/scripts/payload.sh")"
             assert_contains "noop: it reports the tool as already current" "$RUN_OUT" "already current"
             assert_not_contains "noop: …not a landing — nothing was committed" "$RUN_OUT" "Landed on"
             assert_eq "noop: the tooling branch keeps its original tip" "$original_tip" "$(tip "$MANAGED_BRANCH")"
-            assert_eq "noop: the staging worktree of this run is gone" "gone" "$([[ -e "$STAGE" ]] && echo present || echo gone)"
+            assert_eq "noop: the staging worktree of this run is gone — a clean one is removed normally, status.showUntrackedFiles=no or not" "gone" "$([[ -e "$STAGE" ]] && echo present || echo gone)"
             assert_eq "noop: …and its parent directory" "gone" "$([[ -e "$(dirname "$STAGE")" ]] && echo present || echo gone)"
             assert_eq "noop: exactly the tooling worktree remains" "2" "$(n_worktrees)"
             assert_eq "noop: nothing is staged in the tooling worktree" "" "$(git -C "$wt" diff --cached --name-only)"
             ;;
     esac
 done
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- the no-op path's own cleanup under status.showUntrackedFiles=no (repo#1616): an untracked file in the staging worktree keeps it, and the stop names it --"
+# ---------------------------------------------------------------------------
+# The other cleanup path: nothing to commit, so the block drops the idle
+# staging worktree — under the same setting that let a plain remove delete the
+# hook's file above. Nothing in the full recipe can put an untracked file
+# there between the footprint and that removal (whatever the updater left is
+# in the footprint, so it is committed rather than dropped), so the block runs
+# alone: the lifted tooling block, an empty changed list, and a detached
+# checkout holding an untracked file in place of $APPLY.
+TOOL_CASE=loom
+OCCUPIED="feature/tooling/update-$TOOL_CASE-$NEW"
+build_fixture noop-cleanup feature/topic real open
+wt="$REPO/.loom/worktrees/issue-$ISSUE_N"
+original_tip="$(git -C "$wt" rev-parse HEAD)"
+git -C "$REPO" config status.showUntrackedFiles no
+kept_stage="$CASE_DIR/update-tools-loom-noop/worktree"
+git -C "$REPO" worktree add -q --detach "$kept_stage" "$original_tip"
+printf 'left in staging\n' > "$kept_stage/left-in-staging.txt"
+{
+    printf 'LAND=%q\nAPPLY=%q\nLAND_SHAPE=tooling\nBRANCH=%q\nCUR=feature/topic\nPROTECTION_SOURCE=fixture\nMSG=%s\n' \
+        "$wt" "$kept_stage" "$MANAGED_BRANCH" "'$MSG'"
+    printf ': > %q\n' "$CASE_DIR/update-tools-changed.txt"
+    subst "$LIFT_TOOLING"
+} > "$CASE_DIR/cleanup.sh"
+RUN_OUT="$(cd "$wt" && hermetic_env bash "$CASE_DIR/cleanup.sh" 2>&1)"; RUN_RC=$?
+assert_eq "noop-cleanup: the removal is refused and the run stops — non-zero status" "non-zero" "$(rc_class)"
+assert_not_contains "noop-cleanup: no 'Landed on'" "$RUN_OUT" "Landed on"
+assert_not_contains "noop-cleanup: …and no 'already current' while a staging worktree is still held" "$RUN_OUT" "already current"
+assert_contains "noop-cleanup: the stop says there was nothing to commit and names the staging worktree it kept" "$RUN_OUT" \
+    "ERROR: nothing to commit, but the staging worktree at $kept_stage is not clean and was kept"
+assert_contains "noop-cleanup: …and how to inspect it — listing untracked files whatever the config hides" "$RUN_OUT" \
+    "git -C $kept_stage status --untracked-files=all"
+assert_contains "noop-cleanup: git's own reason is in the transcript" "$RUN_OUT" "use --force to delete it"
+assert_eq "noop-cleanup: the staging worktree is kept" "present" "$([[ -d "$kept_stage" ]] && echo present || echo gone)"
+assert_eq "noop-cleanup: …with the untracked file intact inside it" "left in staging" "$(cat "$kept_stage/left-in-staging.txt")"
+assert_eq "noop-cleanup: the tooling branch keeps its original tip" "$original_tip" "$(tip "$MANAGED_BRANCH")"
+assert_eq "noop-cleanup: the tooling worktree is untouched" "" "$(git -C "$wt" status --porcelain)"
+assert_eq "noop-cleanup: feature/topic keeps its original tip" "$FEATURE_TIP" "$(tip feature/topic)"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -1154,6 +1287,33 @@ assert_eq "case 14: exactly one worktree was created — and kept" "2" "$(n_work
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- case 15 (repo#1616, direct update): under status.showUntrackedFiles=no the post − pre footprint still includes new installer output and still excludes a pre-existing untracked path --"
+# ---------------------------------------------------------------------------
+# The direct update's two snapshots on the feature shape ($APPLY = $LAND =
+# <this-repo>): the stub installer updates a tracked file and creates a new
+# one, and the working tree also carries a pre-existing untracked path the
+# commit must leave alone. A bare `status --porcelain` lists neither untracked
+# path under this setting, so the old recipe landed the update without its new
+# file while reporting a landing.
+created=".loom/new-output.sh"
+TOOL_CASE=demo; UPDATER_CREATES="$created"
+build_fixture c15 feature/topic none open
+git -C "$REPO" config status.showUntrackedFiles no
+printf 'scratch\n' > "$REPO/notes.txt"
+run_landing 0 "" 0
+assert_eq "case 15: the recipe ran to its end" "zero" "$(rc_class)"
+assert_eq "case 15: the landing shape is feature" "feature" "$OUT_SHAPE"
+assert_eq "case 15: one commit landed on feature/topic" "1" "$(past_origin_main feature/topic)"
+assert_eq "case 15: that commit is the update commit" "$MSG" "$(subject_of feature/topic)"
+assert_eq "case 15: it carries the installer's whole footprint — the updated file AND the new one" \
+    "$REL $created" "$(files_in_head_commit feature/topic)"
+assert_eq "case 15: what stays uncommitted is exactly the pre-existing dirt — the README edit and the untracked notes file" " M README.md
+?? notes.txt" "$(git -C "$REPO" status --porcelain --untracked-files=all)"
+assert_eq "case 15: main keeps its original tip" "$MAIN_TIP" "$(tip main)"
+assert_eq "case 15: no worktree was created" "1" "$(n_worktrees)"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "-- doc drift: update-tools.md still specifies what this suite implements --"
 # ---------------------------------------------------------------------------
 MD="$(cat "$UPDATE_MD")"
@@ -1189,6 +1349,18 @@ assert_eq "the fixed staging path every invocation used to share is gone" "" \
 assert_contains "the Loom row leaves an occupied --output path to the run that owns it, and starts fresh" "$MD" 'leave it intact, report it, and'
 assert_contains "the Loom row says what the operator does when the apply held files back (exit 3)" "$MD" 'land the partial'
 assert_contains "the landing guide names the overlap the fast-forward refuses" "$MD" 'uncommitted edit — or an'
+# repo#1616: a git setting an operator carries must not change what lands.
+assert_eq "every footprint status call lists untracked files explicitly — status.showUntrackedFiles=no hides a new file from a bare one" "" \
+    "$(grep -nE 'status --porcelain([[:space:]]|$)' "$UPDATE_MD" | grep -v -- '--untracked-files=all' || true)"
+assert_eq "both staging removals restore git's own untracked-file check, which status.showUntrackedFiles=no turns off" "2" \
+    "$(grep -c -- '-c status.showUntrackedFiles=normal worktree remove "\$APPLY"' "$UPDATE_MD" || true)"
+assert_contains "the fast-forward carries no autostash: merge.autoStash would stash a local overlap and exit 0 on a conflicted re-apply" "$MD" \
+    'merge --ff-only --no-autostash --no-overwrite-ignore "$(git -C "$APPLY" rev-parse HEAD)"'
+assert_contains "the recovery guidance says to inspect retained staging with untracked files listed" "$MD" \
+    'git -C "$APPLY" status --untracked-files=all'
+assert_contains "the recovery guidance says to move an ignored local overlap aside before retrying" "$MD" 'move the ignored file aside'
+assert_contains "…and to retry with the same protections against autostash and ignored-file overwrite" "$MD" \
+    'retry the merge (keep --no-autostash --no-overwrite-ignore)'
 
 # ---------------------------------------------------------------------------
 echo ""
