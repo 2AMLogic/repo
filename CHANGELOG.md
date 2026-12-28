@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.31.10 (2026-12-28)
+
+- **Branch pruning deletes only the commit that passed the loss check (#1604).**
+  `/repo:branches --prune` and `/repo:reset --prune` keep branches that moved,
+  are checked out, or are reserved by a rebase or bisect. This includes
+  branches scheduled for `rebase --update-refs`. It also keeps
+  symbolic branch refs, and keeps any branch when a worktree or its operation
+  state cannot be fully inspected. Pruning requires exclusive
+  worktree access through ref deletion, including while a switch runs its
+  post-index hook. Ordinary deletion checks the exact upstream ref and falls
+  back to HEAD when that ref is missing. It deletes only if that merge
+  target is still unmoved, and it keeps the branch if the delete mode is not
+  `-d` or `-D`. After deleting the reviewed ref,
+  prune locks the vacant branch name during local config cleanup to protect
+  a replacement branch's settings. If cleanup
+  cannot finish safely or branch settings survive in a worktree, it reports
+  `PARTIAL`.
+
 ## 0.31.9 (2026-12-28)
 
 - **`/repo:update-tools` no longer loses a staged Loom update, nor reports one landed when it was not (#1614).** On the `tooling` shape the step 5 commit made in the `--output` staging worktree was unchecked, so a refused commit (a failing `pre-commit` hook, for instance) was stepped over, the tooling branch was fast-forwarded to its own tip, the staging worktree was force-removed with the update still in its index, and the run printed "Landed on". The footprint was the staging checkout's status minus `$LAND`'s dirty paths, so a local edit in the tooling checkout to a file the resync also updated dropped that file's upstream change from the commit while the run reported success. Every invocation named the same `--output` path, so a second run while a first apply was pending failed on it, and the documented recovery force-removed the first run's worktree with its uncommitted update. Now the staged apply's exit status gates step 5 — `0` (and `75`, a sync that succeeded with one non-essential check not run) proceeds, while `3` (files held back by the local-divergence protection) and `1` stop the run with the staging worktree kept and the operator's options documented. A staged update's footprint is the staging checkout's own status: it is a fresh checkout, so nothing is subtracted, and an overlapping local edit is left for the fast-forward to refuse, which keeps `$LAND`'s edit and the complete update commit in `$APPLY` and exits non-zero. A refused commit stops the run the same way, naming the staging worktree, and no success line is printed. The staging worktree is dropped with a plain `worktree remove`, never `--force`, so one holding uncommitted changes is kept and reported rather than discarded; a no-op prints "already current" and drops its idle worktree. Each invocation reserves its own staging parent with `mktemp -d`, and the recovery advice for `--output directory already exists` leaves the occupied checkout to the run that owns it. The landing suite adds refused-commit, overlapping-edit, unrelated-dirt, pending-first-invocation, dirtied-worktree and no-op scenarios against the real `resync-installed.sh`; each fails on the previous recipe.
