@@ -646,14 +646,17 @@ chmod +x "$SCRATCH/doc-bin/gh"
 # (repo#1604: the command names it from step 5c, as arm 4b names the commit
 # lookup, so the generated repo-branches skill stays under the 24,000-byte
 # preload cap); build_doc_surface splices it back in after the pointer, where
-# doc_block_after finds it.
-doc_prune() {  # <repo> <branch> <IDs used for the verdict> <-d|-D>
+# doc_block_after finds it. <common-dir> carries the same physical common
+# directory as REPO_PRUNE_WORKTREE_SCOPE (repo#1622): the command guard cannot
+# follow a variable to an rm target, so the block spells it out as a literal.
+doc_prune() {  # <repo> <branch> <IDs used for the verdict> <-d|-D> [<common-dir>]
     local block fixture_common
     # These private scratch clones have one owner. Concurrent worktree writers
     # below explicitly exercise both the coordinated and unmanaged cases.
     fixture_common=$(cd "$1" && cd "$(git rev-parse --git-common-dir)" && pwd -P) || return 1
     block="$(doc_block_after 'Then delete the branches')" || return 1
     [[ -n "$block" ]] || return 1
+    block=${block//<common-dir>/${5-$fixture_common}}
     REPO_PRUNE_WORKTREE_SCOPE=${REPO_PRUNE_WORKTREE_SCOPE-"$fixture_common"} \
         doc_probe "$1" "$2" "$3" "${block//<delete-flag>/$4}"
 }
@@ -1403,7 +1406,7 @@ git -C "$RACE" update-ref -d refs/remotes/origin/race-rewound || exit 1
 # (c4) each value is filled in once, so a partly filled command cannot
 #      validate one mode and act on another.
 block=$(doc_block_after 'Then delete the branches') || exit 1
-for placeholder in '<delete-flag>' '<branch-sha>'; do
+for placeholder in '<delete-flag>' '<branch-sha>' '<common-dir>'; do
     assert_eq "the deletion block has one $placeholder to fill" 1 \
         "$(grep -cF -- "$placeholder" <<< "$block")"
 done
@@ -1696,6 +1699,7 @@ SHIM
 chmod +x "$SCRATCH/short-list/git"
 block=$(doc_block_after 'Then delete the branches') || exit 1
 common=$(cd "$RACE/.git" && pwd -P) || exit 1
+block=${block//<common-dir>/$common}
 short_block="PATH=\"$SCRATCH/short-list:\$PATH\"
 ${block//<delete-flag>/-d}"
 if result=$(REPO_PRUNE_WORKTREE_SCOPE="$common" doc_probe "$RACE" race-spare "$spare_ids" "$short_block" 2>&1); then
@@ -2682,6 +2686,170 @@ assert_eq "control: a clean worktree is still removed" "REMOVED" "$(wt_gate "$WT
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- the command guard admits the deletion block (repo#1622) --"
+# ---------------------------------------------------------------------------
+# The guard (default guards.rmScope=repo) denies an rm whose target it cannot
+# resolve to a path and fails the WHOLE Bash call closed, so a lock released
+# through a variable never ran at all: /repo:branches --prune stopped at every
+# record. The block now spells <common-dir> out as a literal in release_lock.
+# These drive the REAL guard with a Claude Code PreToolUse payload carrying the
+# block exactly as an agent pastes it, placeholders filled, against a scratch
+# clone with none of Loom's own worktrees in it; a denial there would have been
+# the end of the prune. The variable-rooted form is still denied: the guard's
+# fail-closed rule is untouched, and only the block changed.
+#
+# Loom-managed consumers run Loom's own vendored guard when Repo Skills' is not
+# installed, so both are driven: hooks/repo/guard-destructive.sh, and the copy
+# Loom ships under .loom/hooks (skipped where that payload is not present, as
+# in a consumer's installed test tree).
+GUARD_REPO="$SCRATCH/guard-repo"
+git_fixture_init "$GUARD_REPO" -b main >/dev/null
+git -C "$GUARD_REPO" -c user.email=guard@example.invalid -c user.name='Guard Fixture' \
+    commit -q --allow-empty -m "guard: base"
+git -C "$GUARD_REPO" branch feature/guard-d main
+# Not guard-D: on a case-insensitive filesystem (macOS) the two ref files are
+# one, and deleting the first would take the second with it.
+git -C "$GUARD_REPO" branch feature/guard-force main
+git -C "$GUARD_REPO" worktree add -q "$SCRATCH/guard-wt" -b guard-wt main
+GUARD_COMMON="$(cd "$GUARD_REPO/.git" && pwd -P)"
+GUARD_MAIN_IDS="$(doc_resolve "$GUARD_REPO" main main)" || exit 1
+read -r GUARD_MAIN_SHA _ <<< "$GUARD_MAIN_IDS"
+
+# filled_block <delete-flag> <common-dir> -> the deletion block as an agent
+# pastes it for feature/guard-d: every placeholder filled.
+filled_block() {  # <-d|-D> <common-dir>
+    local block
+    block="$(doc_block_after 'Then delete the branches')" || return 1
+    block=${block//<common-dir>/$2}
+    block=${block//<delete-flag>/$1}
+    printf '%s' "${block//<branch-sha>/$GUARD_MAIN_SHA}"
+}
+
+# guard_verdict <guard> <cwd> <command> -> GUARD_DECISION (allow|deny|ask) and
+# GUARD_TAG (the rule that decided, from the guard's own decision log; "" when
+# it logs none). Ambient guard overrides are removed so "default" means default.
+GUARD_DECISION=""
+GUARD_TAG=""
+guard_verdict() {  # <guard> <cwd> <command>
+    local log="$SCRATCH/guard-decision.log" out
+    rm -f "$log"
+    out=$(jq -n --arg cmd "$3" --arg cwd "$2" \
+            '{tool_name:"Bash", tool_input:{command:$cmd}, cwd:$cwd}' \
+        | env -u REPO_RM_SCOPE -u LOOM_RM_SCOPE -u REPO_GUARD_ENGINE -u LOOM_WORKTREE_ROOT \
+              -u REPO_GUARD_WORKTREE_ISOLATION -u LOOM_GUARD_WORKTREE_ISOLATION \
+              -u REPO_GUARD_READONLY_FASTPATH -u LOOM_GUARD_READONLY_FASTPATH \
+              -u REPO_FORCE_SCOPE -u LOOM_FORCE_SCOPE \
+              REPO_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG=1 \
+              REPO_GUARD_DECISION_LOG_FILE="$log" LOOM_GUARD_DECISION_LOG_FILE="$log" \
+              bash "$1" 2>/dev/null) || true
+    GUARD_TAG=""
+    if [[ -z "$out" ]]; then
+        GUARD_DECISION=allow
+        return 0
+    fi
+    GUARD_DECISION=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"') || GUARD_DECISION=allow
+    [[ -f "$log" ]] && GUARD_TAG=$(jq -r 'select(.decision == "deny" or .decision == "ask") | .pattern' "$log" 2>/dev/null | tail -1)
+    return 0
+}
+
+# prune_leftovers -> the lock files and fifos a finished prune must not leave.
+prune_leftovers() {
+    (cd "$GUARD_COMMON" && ls -A index.lock config.lock repo-worktree-write.lock repo-branch-prune.* 2>/dev/null;
+     for gitdir in "$GUARD_COMMON"/worktrees/*; do [[ -d "$gitdir" ]] && ls -A "$gitdir/index.lock" 2>/dev/null; done) | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'
+}
+
+if ! command -v jq >/dev/null 2>&1; then
+    skip "the guard cases need jq to build the hook payload" "jq not found"
+else
+    for GUARD in "$REPO_ROOT/hooks/repo/guard-destructive.sh" "$REPO_ROOT/.loom/hooks/guard-destructive-generic.sh"; do
+        GUARD_NAME="${GUARD#"$REPO_ROOT"/}"
+        if [[ ! -f "$GUARD" ]]; then
+            skip "$GUARD_NAME is present to drive" "not in this tree"
+            continue
+        fi
+        guard_verdict "$GUARD" "$GUARD_REPO" "branch=feature/guard-d"$'\n'"$(filled_block -d "$GUARD_COMMON")"
+        assert_eq "$GUARD_NAME: the filled block is allowed from the main checkout" "allow" "$GUARD_DECISION"
+        guard_verdict "$GUARD" "$SCRATCH/guard-wt" "branch=feature/guard-d"$'\n'"$(filled_block -d "$GUARD_COMMON")"
+        assert_eq "$GUARD_NAME: …and from a linked worktree, where the common dir lies outside the worktree" "allow" "$GUARD_DECISION"
+        guard_verdict "$GUARD" "$GUARD_REPO" "branch=feature/guard-force"$'\n'"$(filled_block -D "$GUARD_COMMON")"
+        assert_eq "$GUARD_NAME: …with either delete flag" "allow" "$GUARD_DECISION"
+
+        # The guard's own rule is what the block now satisfies, not what it
+        # bypassed: the same block with the release folded back into a variable
+        # is denied, and so is a literal outside the repository.
+        variable_block="$(filled_block -d "$GUARD_COMMON" | sed "s#rm -f -- '$GUARD_COMMON'/\"\$1\"#rm -f -- \"\$common/\$1\"#")"
+        assert_not_contains "$GUARD_NAME: fixture: the release was rewritten to a variable target" "$variable_block" "rm -f -- '$GUARD_COMMON'"
+        guard_verdict "$GUARD" "$GUARD_REPO" "branch=feature/guard-d"$'\n'"$variable_block"
+        assert_eq "$GUARD_NAME: a release through a variable is still denied — the fail-closed rule is untouched" "deny" "$GUARD_DECISION"
+        assert_eq "$GUARD_NAME: …by the unresolved-variable rule" "rm-scope-unresolved-var" "$GUARD_TAG"
+        guard_verdict "$GUARD" "$GUARD_REPO" "branch=feature/guard-d"$'\n'"$(filled_block -d /etc)"
+        assert_eq "$GUARD_NAME: a <common-dir> outside the repository is still denied" "deny" "$GUARD_DECISION"
+        assert_eq "$GUARD_NAME: …by the out-of-repo rule" "rm-scope-outside-repo" "$GUARD_TAG"
+
+        # The block the guard admitted is the block that runs: the guard's
+        # verdict gates each run, so a denial here is a prune that never was.
+        guard_verdict "$GUARD" "$GUARD_REPO" "branch=feature/guard-d"$'\n'"$(filled_block -d "$GUARD_COMMON")"
+        if [[ "$GUARD_DECISION" = allow ]] &&
+           result=$(doc_prune "$GUARD_REPO" feature/guard-d "$GUARD_MAIN_IDS" -d 2>&1); then
+            assert_contains "$GUARD_NAME: with the guard satisfied, a branch with no unique commits is pruned (-d)" "$result" 'DELETED feature/guard-d '
+        else
+            no "$GUARD_NAME: with the guard satisfied, a branch with no unique commits is pruned (-d)" "${result:-denied: $GUARD_DECISION}"
+        fi
+        guard_verdict "$GUARD" "$GUARD_REPO" "branch=feature/guard-force"$'\n'"$(filled_block -D "$GUARD_COMMON")"
+        if [[ "$GUARD_DECISION" = allow ]] &&
+           result=$(doc_prune "$GUARD_REPO" feature/guard-force "$GUARD_MAIN_IDS" -D 2>&1); then
+            assert_contains "$GUARD_NAME: …and one pruned by -D" "$result" 'DELETED feature/guard-force '
+        else
+            no "$GUARD_NAME: …and one pruned by -D" "${result:-denied: $GUARD_DECISION}"
+        fi
+        assert_eq "$GUARD_NAME: a finished prune leaves no lock, fifo or probe behind — in the common dir or any worktree's" "" "$(prune_leftovers)"
+        git -C "$GUARD_REPO" branch feature/guard-d "$GUARD_MAIN_SHA"
+        git -C "$GUARD_REPO" branch feature/guard-force "$GUARD_MAIN_SHA"
+
+        # The guard note's second claim: a repository holding a Loom-managed
+        # worktree is denied by write confinement, whatever <common-dir> says,
+        # until guards.worktreeIsolation is off for the session.
+        mkdir -p "$GUARD_REPO/.loom/worktrees/issue-1"
+        : > "$GUARD_REPO/.loom/worktrees/issue-1/.loom-managed"
+        guard_verdict "$GUARD" "$GUARD_REPO" "branch=feature/guard-d"$'\n'"$(filled_block -d "$GUARD_COMMON")"
+        assert_eq "$GUARD_NAME: a managed worktree present, the block's lock writes are denied" "deny" "$GUARD_DECISION"
+        assert_eq "$GUARD_NAME: …by write confinement" "worktree-write-confinement-unresolved-var" "$GUARD_TAG"
+        mkdir -p "$GUARD_REPO/.claude/skills/repo" "$GUARD_REPO/.loom"
+        printf '{"guards":{"worktreeIsolation":false}}\n' > "$GUARD_REPO/.claude/skills/repo/config.json"
+        printf '{"guards":{"worktreeIsolation":false}}\n' > "$GUARD_REPO/.loom/config.json"
+        guard_verdict "$GUARD" "$GUARD_REPO" "branch=feature/guard-d"$'\n'"$(filled_block -d "$GUARD_COMMON")"
+        assert_eq "$GUARD_NAME: with guards.worktreeIsolation off, the block is allowed again" "allow" "$GUARD_DECISION"
+        rm -f "$GUARD_REPO/.claude/skills/repo/config.json" "$GUARD_REPO/.loom/config.json"
+        rm -f "$GUARD_REPO/.loom/worktrees/issue-1/.loom-managed"
+    done
+fi
+
+# The literal is proved against git's own answer before the first lock is
+# taken. A wrong <common-dir> must keep the branch and strand nothing but the
+# probe file it names — a stray index.lock or config.lock would outlive the run
+# and refuse every later Git write in that worktree.
+git -C "$GUARD_REPO" branch feature/guard-wrong "$GUARD_MAIN_SHA"
+mkdir -p "$SCRATCH/guard-wrong-dir"
+wrong_result=$(doc_prune "$GUARD_REPO" feature/guard-wrong "$GUARD_MAIN_IDS" -D "$SCRATCH/guard-wrong-dir" 2>&1)
+assert_contains 'a <common-dir> that is not the common git dir keeps the branch' "$wrong_result" \
+    'KEEP feature/guard-wrong: unverifiable: the literal in release_lock does not name the common git dir'
+assert_contains '…and names the probe file it left, to remove by its literal path' "$wrong_result" \
+    "The probe file $GUARD_COMMON/repo-branch-prune.probe."
+assert_eq 'the branch survives it' "$GUARD_MAIN_SHA" "$(git -C "$GUARD_REPO" show-ref --verify --hash refs/heads/feature/guard-wrong)"
+assert_eq '…and nothing is stranded but that one probe file' "repo-branch-prune.probe." \
+    "$(prune_leftovers | sed 's/repo-branch-prune\.probe\.[0-9]*/repo-branch-prune.probe./')"
+assert_eq 'a refused <common-dir> takes no worktree writer lock' no \
+    "$([ -e "$GUARD_COMMON/repo-worktree-write.lock" ] && echo yes || echo no)"
+rm -f "$GUARD_COMMON"/repo-branch-prune.probe.*
+if result=$(doc_prune "$GUARD_REPO" feature/guard-wrong "$GUARD_MAIN_IDS" -D 2>&1); then
+    assert_contains 'the same branch is pruned once <common-dir> names the common git dir' "$result" 'DELETED feature/guard-wrong '
+else
+    no 'the same branch is pruned once <common-dir> names the common git dir' "$result"
+fi
+assert_eq '…leaving nothing behind' "" "$(prune_leftovers)"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "-- doc drift: branches.md still specifies what this suite implements --"
 # ---------------------------------------------------------------------------
 # Every `git log` invocation in the file must use EXACTLY ONE `--not`. A second
@@ -2832,6 +3000,35 @@ assert_contains "branches.md tells the operator what PARTIAL means" \
     "$FLAT_MD" 'A `PARTIAL` result means the reviewed ref was deleted and config cleanup could not finish safely.'
 assert_contains "branches.md documents the writer exclusion boundary" \
     "$FLAT_MD" 'before starting Git'
+
+# repo#1622: the guard denied every lock release through a variable, so the
+# block spells <common-dir> out as a literal and proves it against git's own
+# answer before the first lock. The shape is driven against the real guard
+# above; these pin it, and the note that keeps a later edit from folding the
+# literal back into a variable.
+DELETION_BLOCK="$(doc_block_after 'Then delete the branches')"
+assert_contains "the deletion block releases each lock under <common-dir> as a literal" \
+    "$DELETION_BLOCK" "rm -f -- '<common-dir>'/\"\$1\""
+assert_eq "no rm in the deletion block takes a variable-rooted target" "" \
+    "$(grep -nE 'rm -f -- "\$' <<< "$DELETION_BLOCK" || true)"
+assert_contains "the block proves the literal against git's answer before taking a lock" \
+    "$DELETION_BLOCK" "release_lock \"\$probe\""
+assert_contains "…and keeps the branch when it does not name the common git dir" \
+    "$DELETION_BLOCK" "does not name the common git dir"
+GUARD_NOTE_RAW="$(awk '/^> \*\*Guard note\.\*\*/ { f = 1 } f { if ($0 !~ /^>/) exit; print }' "$BRANCHES_MD")"
+GUARD_NOTE="$(printf '%s\n' "$GUARD_NOTE_RAW" | tr '\n' ' ' | tr -s ' ')"
+assert_contains "the guard note names the unresolved rm rule that stopped prune" \
+    "$GUARD_NOTE" '`rm-scope-unresolved-var`'
+assert_contains "…and that it failed the whole call closed — nothing was deleted" \
+    "$GUARD_NOTE" 'fails the whole Bash call closed'
+assert_contains "…the out-of-repo rule a literal outside the repository still meets" \
+    "$GUARD_NOTE" '`rm-scope-outside-repo`'
+assert_contains "…and forbids folding the literal back into a variable" \
+    "$GUARD_NOTE" 'Do not fold the literal back into a variable'
+assert_contains "the guard note names write confinement as what denies a managed-worktree repository" \
+    "$GUARD_NOTE" '`worktree-write-confinement-unresolved-var`'
+assert_contains "…with its remedy: the session's worktree isolation off" \
+    "$GUARD_NOTE" '`guards.worktreeIsolation` off'
 
 # repo#103: every forge read in this file goes through REST. `gh pr list` and
 # `gh issue view --json` are GraphQL-backed, and a rate-limited lookup here costs

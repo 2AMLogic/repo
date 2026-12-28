@@ -96,6 +96,18 @@
 # against the REAL script's dry run; case 17 feeds Loom's record shapes — a
 # parenthesised detail, a create, a removal, a blocked file — through the same
 # block from a transcript stub.
+#
+# WHY THE PRE-STAGED AND OFF-BRANCH SCENARIOS RUN (repo#1622): the staged path
+# staged its footprint with `git add` without looking at the staging worktree's
+# index, so a checkout hook's staged content was staged over and committed; and
+# the tooling block never checked that $LAND was still on $BRANCH, so with that
+# checkout switched elsewhere it committed, fast-forwarded the branch it found,
+# printed "Landed on" and dropped the staging worktree. So after the failure
+# scenarios the same real-resync fixture runs with a post-checkout hook that
+# stages a file in the staging worktree, and the lifted tooling block runs
+# alone with $LAND switched away — staged, in its direct shape, through a
+# switch during the fast-forward, and on its no-op path — with a clean run as
+# the control.
 
 set -uo pipefail
 
@@ -1054,7 +1066,7 @@ echo "-- staged resync under failure and concurrency (repo#1614, real resync-ins
 # first invocation's is captured from the same log before the second run
 # starts.
 for scenario in rejected overlap ignored-overlap autostash-overlap untracked-hidden \
-    unrelated collision dirty-cleanup hidden-cleanup noop; do
+    unrelated collision dirty-cleanup hidden-cleanup noop prestaged; do
     TOOL_CASE=loom
     OCCUPIED="feature/tooling/update-$TOOL_CASE-$NEW"
     case "$scenario" in
@@ -1072,6 +1084,17 @@ for scenario in rejected overlap ignored-overlap autostash-overlap untracked-hid
         autostash-overlap) git -C "$REPO" config merge.autoStash true ;;
     esac
     case "$scenario" in
+        prestaged)
+            # A post-checkout hook that STAGES a file of its own in every
+            # detached worktree it runs in — the resync's --output staging
+            # checkout (repo#1622). Loom withholds its own commit recipe for
+            # exactly this index; step 5's `git add` used to run over it and
+            # the commit carried whatever was staged.
+            mkdir -p "$CASE_DIR/hooks"
+            printf '#!/bin/sh\ngit symbolic-ref -q HEAD >/dev/null 2>&1 && exit 0\nprintf "hook\\n" > hook-staged.txt\ngit add hook-staged.txt\n' > "$CASE_DIR/hooks/post-checkout"
+            chmod +x "$CASE_DIR/hooks/post-checkout"
+            git -C "$REPO" config core.hooksPath "$CASE_DIR/hooks"
+            ;;
         ignored-overlap)
             # A local-only file at a path the update creates, ignored by an
             # uncommitted rule in the tooling worktree's own .gitignore. Git
@@ -1124,7 +1147,7 @@ for scenario in rejected overlap ignored-overlap autostash-overlap untracked-hid
     esac
     run_landing 1 "$ISSUE_N" 0
     assert_matches "$scenario: the staging path is private to this invocation" "$STAGE" "/update-tools-loom-[A-Za-z0-9]{8}/worktree\$"
-    if [[ "$scenario" = rejected || "$scenario" = *overlap ]]; then
+    if [[ "$scenario" = rejected || "$scenario" = prestaged || "$scenario" = *overlap ]]; then
         assert_eq "$scenario: the failure is reported — non-zero status" "non-zero" "$(rc_class)"
         assert_eq "$scenario: …before the landing blocks ran to their end" "0" "$REACHED_END"
         assert_not_contains "$scenario: no success is claimed" "$RUN_OUT" "Landed on"
@@ -1138,6 +1161,21 @@ for scenario in rejected overlap ignored-overlap autostash-overlap untracked-hid
         assert_eq "$scenario: the primary checkout's working tree carries only the pre-existing dirt" " M README.md" "$(git -C "$REPO" status --porcelain)"
     fi
     case "$scenario" in
+        prestaged)
+            assert_contains "prestaged: the stop names the staged content a checkout hook left" "$RUN_OUT" \
+                "ERROR: the staging worktree $STAGE already holds STAGED changes that are not this update's — a checkout hook left them."
+            assert_contains "prestaged: …and that nothing was staged or committed, the worktree kept" "$RUN_OUT" \
+                "Nothing was staged or committed, and $STAGE is kept."
+            assert_contains "prestaged: …and how to inspect the index and the working tree" "$RUN_OUT" "git -C $STAGE diff --cached) and working tree (git -C $STAGE diff)"
+            assert_eq "prestaged: the hook's index entry is intact — still exactly what it staged" "hook" "$(git -C "$STAGE" show :hook-staged.txt)"
+            assert_eq "prestaged: the staged set is exactly what the hook staged — the recipe added nothing" "hook-staged.txt" "$(git -C "$STAGE" diff --cached --name-only)"
+            assert_eq "prestaged: the working tree still holds the complete update the resync wrote" "payload v1
+payload v2 addition" "$(cat "$STAGE/.loom/scripts/payload.sh")"
+            assert_eq "prestaged: …its new file too, untracked and unstaged" "?? .loom/scripts/new.sh" "$(git -C "$STAGE" status --porcelain --untracked-files=all | sed -n '/new.sh/p')"
+            assert_contains "prestaged: …and the updated payload, unstaged" "$(git -C "$STAGE" status --porcelain)" " M .loom/scripts/payload.sh"
+            assert_eq "prestaged: nothing was committed there — it still sits on the tooling branch's tip" "$original_tip" "$(git -C "$STAGE" rev-parse HEAD)"
+            assert_eq "prestaged: the tooling worktree is untouched" "" "$(git -C "$wt" status --porcelain)"
+            ;;
         rejected)
             assert_contains "rejected: the hook's refusal is in the transcript" "$RUN_OUT" "pre-commit: refused by the fixture"
             assert_contains "rejected: the stop says the commit was refused" "$RUN_OUT" "ERROR: the commit was refused."
@@ -1258,6 +1296,185 @@ payload v2 addition" "$(git -C "$wt" show HEAD:.loom/scripts/payload.sh)"
             ;;
     esac
 done
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- the tooling block lands on \$BRANCH or not at all (repo#1622): \$LAND switched away, the direct shape, a switch during the merge, the no-op path — and a control --"
+# ---------------------------------------------------------------------------
+# The tooling block never checked that $LAND was still on $BRANCH. With that
+# checkout switched elsewhere it committed, fast-forwarded whatever branch it
+# found, printed "Landed on '$BRANCH'" and dropped the staging worktree. The
+# lifted block runs alone here, on the state step 5 leaves: a tooling worktree
+# on its branch, and a detached staging worktree ($APPLY) holding the staged
+# update; the changed list names the staged paths.
+TOOL_CASE=loom
+OCCUPIED="feature/tooling/update-$TOOL_CASE-$NEW"
+build_fixture off-branch feature/topic real open
+wt="$REPO/.loom/worktrees/issue-$ISSUE_N"
+original_tip="$(git -C "$wt" rev-parse HEAD)"
+git -C "$wt" switch -q -c other-tooling-branch
+git -C "$wt" switch -q "$MANAGED_BRANCH"
+OTHER_BRANCH=other-tooling-branch
+stage="$CASE_DIR/update-tools-loom-offbranch/worktree"
+mkdir -p "$(dirname "$stage")"
+git -C "$REPO" worktree add -q --detach "$stage" "$original_tip"
+printf 'payload v1\npayload v2 addition\n' > "$stage/.loom/scripts/payload.sh"
+printf 'new in v2\n' > "$stage/.loom/scripts/new.sh"
+git -C "$stage" add .loom/scripts/payload.sh .loom/scripts/new.sh
+printf '.loom/scripts/new.sh\n.loom/scripts/payload.sh\n' > "$CASE_DIR/update-tools-changed.txt"
+{
+    printf 'LAND=%q\nAPPLY=%q\nLAND_SHAPE=tooling\nBRANCH=%q\nCUR=feature/topic\nPROTECTION_SOURCE=fixture\nMSG=%s\n' \
+        "$wt" "$stage" "$MANAGED_BRANCH" "'$MSG'"
+    subst "$LIFT_TOOLING"
+} > "$CASE_DIR/off-branch.sh"
+run_off_branch() {  # [script] -> RUN_OUT / RUN_RC, run from the tooling worktree
+    RUN_OUT="$(cd "$wt" && hermetic_env bash "${1:-$CASE_DIR/off-branch.sh}" 2>&1)"; RUN_RC=$?
+}
+# A `git` shim that switches $LAND to another branch the moment the block
+# issues its fast-forward — after the on-branch check, before the merge.
+mkdir -p "$CASE_DIR/switch-bin"
+REAL_GIT="$(command -v git)"
+{
+    printf '%s\n' '#!/usr/bin/env bash'
+    printf 'WT=%q\nOTHER=%q\nREAL_GIT=%q\n' "$wt" "$OTHER_BRANCH" "$REAL_GIT"
+    cat <<'SWITCH_SHIM'
+merging=
+for arg in "$@"; do [ "$arg" = merge ] && merging=1; done
+if [ -n "$merging" ] && [ "$1" = -C ] && [ "$2" = "$WT" ]; then
+    git -C "$WT" switch -q "$OTHER" || exit 1
+fi
+exec "$REAL_GIT" "$@"
+SWITCH_SHIM
+} > "$CASE_DIR/switch-bin/git"
+chmod +x "$CASE_DIR/switch-bin/git"
+
+# The published text, pinned: the check precedes the commit, the verification
+# precedes the removal and the report.
+line_of() { grep -nF -- "$2" <<< "$1" | head -1 | cut -d: -f1; }
+check_line="$(line_of "$LIFT_TOOLING" 'land_branch=$(git -C "$LAND" symbolic-ref --quiet --short HEAD 2>/dev/null) || land_branch=')"
+commit_line="$(line_of "$LIFT_TOOLING" 'git -C "$APPLY" commit -m "$MSG"')"
+merge_line="$(line_of "$LIFT_TOOLING" 'merge --ff-only --no-autostash --no-overwrite-ignore')"
+verify_line="$(line_of "$LIFT_TOOLING" 'merge-base --is-ancestor "$update_commit" "refs/heads/$BRANCH"')"
+remove_line="$(grep -nF -- 'worktree remove "$APPLY"' <<< "$LIFT_TOOLING" | tail -1 | cut -d: -f1)"
+landed_pattern='echo "Landed on'
+landed_line="$(line_of "$LIFT_TOOLING" "$landed_pattern")"
+assert_matches "the tooling block reads which branch \$LAND is on" "$LIFT_TOOLING" \
+    'land_branch=\$\(git -C "\$LAND" symbolic-ref --quiet --short HEAD 2>/dev/null\) \|\| land_branch='
+assert_contains "…and keeps the branch unless it is \$BRANCH" "$LIFT_TOOLING" '[ "$land_branch" != "$BRANCH" ]'
+assert_matches "the tooling block verifies that \$BRANCH holds the update commit" "$LIFT_TOOLING" \
+    'git -C "\$LAND" merge-base --is-ancestor "\$update_commit" "refs/heads/\$BRANCH"'
+assert_eq "the on-branch check precedes the commit" yes "$([[ -n "$check_line" && "$check_line" -lt "$commit_line" ]] && echo yes || echo no)"
+assert_eq "the verification follows the fast-forward" yes "$([[ -n "$verify_line" && "$verify_line" -gt "$merge_line" ]] && echo yes || echo no)"
+assert_eq "…and precedes the staging worktree's removal" yes "$([[ -n "$remove_line" && "$verify_line" -lt "$remove_line" ]] && echo yes || echo no)"
+assert_eq "…and the landing report" yes "$([[ -n "$landed_line" && "$verify_line" -lt "$landed_line" ]] && echo yes || echo no)"
+
+# The staging block, pinned the same way: on the staged path the index must be
+# HEAD's before the footprint is read or anything is staged.
+index_line="$(line_of "$LIFT_POST" 'diff --cached --quiet --no-ext-diff --ignore-submodules=none HEAD -- || index_state=$?')"
+add_line="$(line_of "$LIFT_POST" 'git -C "$APPLY" add --')"
+assert_contains "the staging block compares the staging index with HEAD" "$LIFT_POST" \
+    'git -C "$APPLY" diff --cached --quiet --no-ext-diff --ignore-submodules=none HEAD -- || index_state=$?'
+assert_contains "…and stops when it differs" "$LIFT_POST" 'if [ "$index_state" -eq 1 ]; then'
+assert_contains "…and when it cannot be read" "$LIFT_POST" 'elif [ "$index_state" -ne 0 ]; then'
+assert_eq "…before anything is staged" yes "$([[ -n "$index_line" && "$index_line" -lt "$add_line" ]] && echo yes || echo no)"
+assert_eq "the staged path's index check runs only there — the direct path keeps post − pre" "1" "$(grep -c -- 'diff --cached --quiet' <<< "$LIFT_POST")"
+LANDING_MD="$(cat "$UPDATE_MD")"
+assert_contains "the landing guide says the staged path requires the index to be HEAD's first" "$LANDING_MD" \
+    'On the staged path the block first requires the staging index to still be'
+assert_contains "the landing guide says the tooling block verifies which branch \$LAND is on" "$LANDING_MD" \
+    'verifies that `$LAND` is still on `$BRANCH`'
+assert_contains "…and that \$BRANCH holds the update commit before it reports or removes" "$LANDING_MD" \
+    'verifies that `$BRANCH` holds the update commit before it'
+
+# A. $APPLY staged, $LAND switched to another branch: nothing committed, nothing
+#    landed, the staging worktree kept with its staged update.
+git -C "$wt" switch -q "$OTHER_BRANCH"
+run_off_branch
+assert_eq "off-branch, staged: the block stops — non-zero status" "non-zero" "$(rc_class)"
+assert_not_contains "off-branch, staged: no 'Landed on'" "$RUN_OUT" "Landed on"
+assert_contains "off-branch, staged: the stop names the checkout, the branch it is on and the branch it wanted" "$RUN_OUT" \
+    "ERROR: '$wt' is on '$OTHER_BRANCH', not '$MANAGED_BRANCH' — the branch step 4 selected. Nothing was committed or landed;"
+assert_contains "off-branch, staged: …and that the update is intact in the staging worktree, nothing removed" "$RUN_OUT" \
+    "the update is intact in the staging worktree at $stage (working tree and index), and nothing was removed."
+assert_eq "off-branch, staged: nothing was committed in \$APPLY — it still sits on the tooling branch's tip" "$original_tip" "$(git -C "$stage" rev-parse HEAD)"
+assert_eq "off-branch, staged: its index still holds the staged update" ".loom/scripts/new.sh
+.loom/scripts/payload.sh" "$(git -C "$stage" diff --cached --name-only)"
+assert_eq "off-branch, staged: the staging worktree is kept, not removed" "present" "$([[ -d "$stage" ]] && echo present || echo gone)"
+assert_eq "off-branch, staged: neither branch moved" "$original_tip $original_tip" "$(tip "$OTHER_BRANCH") $(tip "$MANAGED_BRANCH")"
+assert_eq "off-branch, staged: the tooling worktree carries no commit and no dirt" "" "$(git -C "$wt" status --porcelain)"
+
+# B. The direct shape ($APPLY = $LAND), $LAND switched away: no commit lands on
+#    the branch it finds either.
+git -C "$wt" switch -q "$MANAGED_BRANCH"
+git -C "$wt" switch -q "$OTHER_BRANCH"
+printf 'payload v1\npayload v2 addition\n' > "$wt/.loom/scripts/payload.sh"
+printf 'new in v2\n' > "$wt/.loom/scripts/new.sh"
+git -C "$wt" add .loom/scripts/payload.sh .loom/scripts/new.sh
+{
+    printf 'LAND=%q\nAPPLY=%q\nLAND_SHAPE=tooling\nBRANCH=%q\nCUR=feature/topic\nPROTECTION_SOURCE=fixture\nMSG=%s\n' \
+        "$wt" "$wt" "$MANAGED_BRANCH" "'$MSG'"
+    subst "$LIFT_TOOLING"
+} > "$CASE_DIR/off-branch-direct.sh"
+run_off_branch "$CASE_DIR/off-branch-direct.sh"
+assert_eq "off-branch, direct: the block stops — non-zero status" "non-zero" "$(rc_class)"
+assert_not_contains "off-branch, direct: no 'Landed on'" "$RUN_OUT" "Landed on"
+assert_contains "off-branch, direct: the stop names the branch it found" "$RUN_OUT" "is on '$OTHER_BRANCH', not '$MANAGED_BRANCH'"
+assert_contains "off-branch, direct: …and that the update is intact in \$LAND's working tree and index" "$RUN_OUT" \
+    "Nothing was committed or landed; the update is intact in $wt's working tree and index."
+assert_eq "off-branch, direct: no commit landed on the branch it found" "$original_tip" "$(tip "$OTHER_BRANCH")"
+assert_eq "off-branch, direct: the update is still staged, nothing committed" "$original_tip" "$(git -C "$wt" rev-parse HEAD)"
+assert_eq "off-branch, direct: the tooling branch is untouched" "$original_tip" "$(tip "$MANAGED_BRANCH")"
+git -C "$wt" reset -q --hard
+rm -f "$wt/.loom/scripts/new.sh"
+
+# C. A switch between the on-branch check and the fast-forward: the merge lands
+#    on the other branch, and the block must not claim the landing or remove
+#    $APPLY.
+git -C "$wt" switch -q "$MANAGED_BRANCH"
+git -C "$wt" branch -f "$OTHER_BRANCH" "$original_tip"
+run_switching() { RUN_OUT="$(cd "$wt" && hermetic_env PATH="$CASE_DIR/switch-bin:$CASE_DIR/bin:$PATH" bash "$CASE_DIR/off-branch.sh" 2>&1)"; RUN_RC=$?; }
+run_switching
+assert_eq "switched mid-block: the block stops — non-zero status" "non-zero" "$(rc_class)"
+assert_not_contains "switched mid-block: no 'Landed on'" "$RUN_OUT" "Landed on"
+assert_contains "switched mid-block: the stop says \$BRANCH does not hold the update commit" "$RUN_OUT" \
+    "ERROR: '$MANAGED_BRANCH' does not hold the update commit"
+assert_contains "switched mid-block: …names the branch the commit went to" "$RUN_OUT" "$wt is on '$OTHER_BRANCH'"
+assert_contains "switched mid-block: …names the commit to cherry-pick" "$RUN_OUT" "cherry-pick $(git -C "$stage" rev-parse HEAD) onto it"
+assert_contains "switched mid-block: …and that the staging worktree is kept" "$RUN_OUT" "The staging worktree at $stage is kept."
+assert_eq "switched mid-block: the tooling branch keeps its original tip" "$original_tip" "$(tip "$MANAGED_BRANCH")"
+assert_eq "switched mid-block: the commit exists, on the branch \$LAND had switched to" "$(git -C "$stage" rev-parse HEAD)" "$(tip "$OTHER_BRANCH")"
+assert_eq "switched mid-block: the staging worktree is kept, not removed" "present" "$([[ -d "$stage" ]] && echo present || echo gone)"
+assert_eq "switched mid-block: three worktrees remain — this checkout, the tooling worktree and the staging one" "3" "$(n_worktrees)"
+
+# D. Control: $LAND on $BRANCH, no interference — the same block lands the
+#    update, verifies it, and drops the staging worktree. The staging worktree
+#    is put back as step 5 leaves it: at the tooling branch's tip, the update
+#    staged (the previous run committed it there before its merge).
+git -C "$stage" reset -q --soft "$original_tip"
+git -C "$wt" switch -q "$MANAGED_BRANCH"
+git -C "$wt" branch -f "$OTHER_BRANCH" "$original_tip"
+run_off_branch
+assert_eq "control: the block succeeds" "zero" "$(rc_class)"
+assert_contains "control: …and reports the landing on \$BRANCH" "$RUN_OUT" "Landed on '$MANAGED_BRANCH' in $wt instead of"
+assert_eq "control: the tooling branch now holds the update commit" "new in v2" "$(git -C "$wt" show HEAD:.loom/scripts/new.sh)"
+assert_eq "control: by exactly one commit" "1" "$(past_origin_main "$MANAGED_BRANCH")"
+assert_eq "control: the staging worktree is gone" "gone" "$([[ -e "$stage" ]] && echo present || echo gone)"
+assert_eq "control: the tooling worktree is checked out at the update" "$(tip "$MANAGED_BRANCH")" "$(git -C "$wt" rev-parse HEAD)"
+
+# E. The no-op path: an empty changed list and $LAND off the branch still stops
+#    before the idle staging worktree is dropped.
+git -C "$wt" switch -q "$OTHER_BRANCH"
+if [ -e "$stage" ]; then git -C "$REPO" worktree remove --force "$stage"; fi
+mkdir -p "$(dirname "$stage")"
+git -C "$REPO" worktree add -q --detach "$stage" "$original_tip"
+: > "$CASE_DIR/update-tools-changed.txt"
+run_off_branch
+assert_eq "off-branch, no-op: the block stops — non-zero status" "non-zero" "$(rc_class)"
+assert_not_contains "off-branch, no-op: no 'already current'" "$RUN_OUT" "already current"
+assert_contains "off-branch, no-op: the stop is the on-branch check" "$RUN_OUT" "is on '$OTHER_BRANCH', not '$MANAGED_BRANCH'"
+assert_eq "off-branch, no-op: the staging worktree is kept" "present" "$([[ -d "$stage" ]] && echo present || echo gone)"
+git -C "$REPO" worktree remove --force "$stage"
+git -C "$wt" switch -q "$MANAGED_BRANCH"
 
 # ---------------------------------------------------------------------------
 echo ""
