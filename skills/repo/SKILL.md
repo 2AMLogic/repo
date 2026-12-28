@@ -110,7 +110,7 @@ Only an explicit `false` disables on-by-default guards; opt-in guards are the in
 { "guards": { "sqlDdl": false, "cloudCli": true, "forceScope": "protected" } }
 ```
 
-For Loom deferral parity, `positionalMaskAllowlist` exclusions, `tmpfsScratch` mount/ambient rules, and `rmScope` unresolved-variable policy, see `.claude/skills/repo/references/guard-config.md` (or `.agents/skills/repo/references/guard-config.md`).
+For Loom deferral parity, `positionalMaskAllowlist` exclusions, `tmpfsScratch` mount/ambient rules, and `rmScope` unresolved-variable and cd-following policy (a relative `rm` is judged where a preceding `cd` puts it), see `.claude/skills/repo/references/guard-config.md` (or `.agents/skills/repo/references/guard-config.md`).
 
 ## Handoff-note hook (SessionStart)
 

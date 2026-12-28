@@ -2906,7 +2906,8 @@ function _ml_heredoc_unsafe_opener(opline, buf,   SQ, DQ, BT, n, segs, i, seg, m
 }
 function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci, tc, j, inner,
                     hdc, hddelim, hdstrip, hdquoted, hdo, hdnext, h, k, unsafe,
-                    arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, sdep, segbeg, lstart, opline) {
+                    arO, arC, eol, nexti, line, t, incmt, pc, acs, acn, sdep, segbeg, lstart, opline,
+                    segcmt, seginco) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     split("", segs)          # clear the caller-supplied out-array
@@ -2917,6 +2918,15 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
     # sits (unconditional, top level) relative to the separators around it.
     split("", ml_segbeg)
     split("", ml_segsep)
+    # Second side channel (#1624): a separator inside a # comment still ends a
+    # segment, so a cwd tracker must know which segments are comment text.
+    # ml_seginco[k] is 1 when segment k STARTS inside a comment; ml_segcmt[k]
+    # is the buffer index of the word-initial hash that OPENS a comment inside
+    # segment k (0 when none). Both are read only by extract_rm_targets().
+    split("", ml_segcmt)
+    split("", ml_seginco)
+    segcmt = 0
+    seginco = 0
     segbeg = 1
     split("", acs)           # stack of pending active-span CLOSING quote indexes
     acn = 0
@@ -3193,7 +3203,7 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
             pc = (i == 1) ? "" : substr(s, i - 1, 1)
             if (i == 1 || pc == " " || pc == "\t" || pc == "\n" || pc == ";" ||
                 pc == "&" || pc == "|" || pc == "(" || pc == ")" ||
-                pc == "<" || pc == ">") incmt = 1
+                pc == "<" || pc == ">") { incmt = 1; segcmt = i }
         }
         # A BACKSLASH-ESCAPED leading `<` (`\<<WORD`) is a literal `<` inside a
         # word, not a redirection operator, so the shell opens no heredoc there
@@ -3273,8 +3283,10 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
                 # inert DATA and contributes no segment at all.
                 segs[++segc] = seg
                 ml_segbeg[segc] = segbeg; ml_segsep[segc] = i; segbeg = k
+                ml_seginco[segc] = seginco; ml_segcmt[segc] = segcmt
                 seg = ""
                 incmt = 0
+                seginco = 0; segcmt = 0
                 i = k
                 continue
             }
@@ -3284,6 +3296,8 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
             if (c == "\n") incmt = 0   # a comment ends at the physical newline
             segs[++segc] = seg
             ml_segbeg[segc] = segbeg; ml_segsep[segc] = i; segbeg = i + 1
+            ml_seginco[segc] = seginco; ml_segcmt[segc] = segcmt
+            seginco = incmt; segcmt = 0
             seg = ""; i++; continue
         }
         seg = seg c
@@ -3291,6 +3305,7 @@ function ml_segment(buf, segs, heredocs,   SQ, DQ, s, n, seg, segc, i, c, qc, ci
     }
     segs[++segc] = seg
     ml_segbeg[segc] = segbeg; ml_segsep[segc] = n + 1
+    ml_seginco[segc] = seginco; ml_segcmt[segc] = segcmt
     return segc
 }
 '
@@ -7891,6 +7906,11 @@ fi
 #     /usr, /home, /opt, /bin, …) are blocked. A scoped subpath such as
 #     `rm -rf /tmp/whatever` or `rm -rf /var/foo` is allowed — the guard stops
 #     obliteration of a whole system/root directory, not cleanup of a subpath.
+#   - A relative operand is judged against the directory the rm runs in, which
+#     extract_rm_targets() follows through the cd commands of the same command
+#     when it is statically known (#1624): `cd /opt/vendor && rm -rf important`
+#     is the delete `rm -rf /opt/vendor/important` is. A directory the scan
+#     cannot prove leaves the operand joined to the hook cwd, as before.
 #
 # The text gate and extract_rm_targets() both read rm_join_continuations()
 # output, never $COMMAND as written (repo#1577).
@@ -8021,7 +8041,13 @@ extract_rm_targets() {
     # shell_words() keeps each quoted word or substitution intact and exposes
     # unquoted group delimiters, even when they touch a word. Redirections are
     # taken out of the words before the command word is resolved.
-    printf '%s' "$1" | awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDWORD_AWK$_CMDWORD_AWK"'
+    #
+    # With a second argument (the hook cwd) every operand is preceded by a
+    # second NUL-delimited record: the directory in effect where the rm runs,
+    # followed through the cd commands of the same command text (#1624) -- an
+    # absolute path when it is statically known, empty when it is not, in
+    # which case the caller keeps joining the operand to the hook cwd.
+    printf '%s' "$1" | RM_START_CWD="${2:-}" awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDWORD_AWK$_CMDWORD_AWK"'
     # Whether a word names rm once bash has removed its quotes and the
     # backslashes it removes (cw_decode): \rm, "rm", r\m and /bin/\rm all run
     # rm, while the backslash in S\rmS (S = single quote) names a command of
@@ -8135,8 +8161,284 @@ extract_rm_targets() {
         for (k = 1; k <= n; k++) toks[k] = out[k]
         return n
     }
+    # ---- cwd tracking (#1624) ------------------------------------------
+    # Guards.rmScope=repo judges a RELATIVE rm operand against the directory
+    # in effect where the rm runs. The caller used to join it to the hook cwd
+    # alone, so `cd /opt/vendor && rm -rf important` was read as a delete
+    # inside the repository. The tracker below follows the cd commands of the
+    # same command text, in textual order, and hands each operand the
+    # directory that stands where its rm runs: an absolute path when it is
+    # statically known, empty when it is not (the caller then keeps the hook
+    # cwd, the verdict it always gave). Nothing is expanded or executed. A cd
+    # counts only when the shared recognizer decodes its operand statically
+    # (cd_operand / static_path_word; bare `cd` and `cd ~` are $HOME), and a
+    # directory this scan cannot prove -- an undecodable operand, `cd -`, a
+    # negated cd, a cd that may not have run (an or-list, a pipe stage, a
+    # background list, a conditional construct that has closed over a cd) --
+    # leaves the cwd unknown, never guessed.
+    #
+    # Scopes: a subshell `( ... )` restores the directory saved when it
+    # opened, and so does the `&` that backgrounds a whole list. A brace
+    # group runs in the current shell and keeps its cd. Each else/elif
+    # branch and each case arm starts from where its construct did; an if,
+    # loop or case that changed directory leaves it unknown at its close.
+    # Comment text is skipped (ml_seginco / ml_segcmt).
+    #
+    # A function body does not run where it is defined: inside one the
+    # tracked directory is SYMBOLIC -- the entry directory of the body plus the
+    # relative cds since (REL), an absolute cd (ABS), or unknown. An rm
+    # directly in a function defined at the top level of the command is not
+    # judged at the definition; it is recorded with that symbolic directory
+    # and re-emitted at every later call of the function outside any body,
+    # against the directory standing there. So `cd /usr && finish() { rm -f
+    # local-note; } && finish` and `probe() { cd /usr && rm -rf lib; };
+    # probe` deny, while a function never called, or one called after
+    # `cd /tmp`, adds nothing. An rm under an if/loop/case INSIDE the body is
+    # not recorded: whether it runs is not known. Neither is a call that a
+    # `;`, a newline, a `&` or a pipe separates from the definition, nor a
+    # body written across lines: the parity corpus pins those as unread
+    # (Loom test-guard-destructive-rm-scope.sh), so they keep the verdict
+    # the caller always gave. A body cd to an ABSOLUTE path needs no call
+    # site and is judged at every call. An rm inside a function defined
+    # inside another body is left to the caller own reading (the hook cwd),
+    # since the definition is not even live.
+    #
+    # State: curcwd (absolute, REL-marked, or UNK); SC_* the scope stack (S
+    # subshell, F function body, B brace group) with the cwd, list cwd, flow
+    # flags and block depth to restore; BL_* the conditional-construct stack
+    # (if / loop / case) with the cwd and the cd counter at open; FN_* the
+    # recorded (symbolic cwd, operand) pairs per top-level function name;
+    # rm_epoch counts cds.
+    function rm_rel(r) { return "\001REL" r }
+    function rm_isrel(c) { return substr(c, 1, 1) == "\001" }
+    function rm_join(c, d) {
+        if (c ~ /^\// || rm_isrel(c)) return c "/" d
+        return UNK
+    }
+    function rm_known(c) { return (c ~ /^\// || rm_isrel(c)) }
+    function rm_fnest(   k) {
+        for (k = SC_N; k >= 1; k--) if (SC_TYPE[k] == "F") return k
+        return 0
+    }
+    function rm_push(t, name,   i) {
+        SC_N++; SC_TYPE[SC_N] = t; SC_CWD[SC_N] = curcwd; SC_BLK[SC_N] = BL_N
+        SC_NAME[SC_N] = name
+        SC_LS[SC_N] = listcwd
+        SC_COND[SC_N] = FL_COND; SC_LIST[SC_N] = FL_LISTCD; SC_CARRY[SC_N] = FL_CARRY
+        if (t == "F") {
+            curcwd = rm_rel(".")
+            if (SC_N == 1 && name != "") { FN_LIST[name] = rm_listno; FN_NL[name] = 0 }
+            # A redefinition replaces the body this scan recorded.
+            if (SC_N == 1 && name != "" && (name in FN_N)) {
+                for (i = 1; i <= FN_N[name]; i++) {
+                    delete FN_K[name, i]; delete FN_V[name, i]; delete FN_T[name, i]
+                }
+                delete FN_N[name]
+            }
+        }
+    }
+    function rm_close(kind,   t) {
+        # Entries the close cannot match (a subshell a misread case pattern
+        # left under a `}`, a brace group a `)` meets) are dropped without
+        # restoring; the cwd they would have restored is still current.
+        while (SC_N > 0) {
+            t = SC_TYPE[SC_N]
+            if (t == "F" || t == (kind == "}" ? "B" : "S")) break
+            SC_N--
+        }
+        if (SC_N == 0) { curcwd = UNK; return }
+        BL_N = SC_BLK[SC_N]
+        listcwd = SC_LS[SC_N]
+        if (t != "B") {
+            # The outer shell is where the scope left it, whatever its own
+            # cds did: the list flags those cds raised go with them.
+            curcwd = SC_CWD[SC_N]
+            FL_COND = SC_COND[SC_N]; FL_LISTCD = SC_LIST[SC_N]; FL_CARRY = SC_CARRY[SC_N]
+        } else if (SC_LIST[SC_N]) FL_LISTCD = 1
+        # ^ A `;` inside a brace group is not the end of the list around it:
+        # a cd before the group still counts at an `||` after it.
+        SC_N--
+    }
+    function rm_block_find(type,   k) {
+        for (k = BL_N; k >= 1; k--) if (BL_T[k] == type) return k
+        return 0
+    }
+    function rm_block_open(type) { BL_N++; BL_T[BL_N] = type; BL_CWD[BL_N] = curcwd; BL_EP[BL_N] = rm_epoch }
+    function rm_block_start(type,   k) { k = rm_block_find(type); curcwd = (k ? BL_CWD[k] : UNK) }
+    function rm_block_close(type,   k) {
+        k = rm_block_find(type)
+        if (!k) { curcwd = UNK; return }
+        curcwd = (BL_EP[k] == rm_epoch) ? BL_CWD[k] : UNK
+        BL_N = k - 1
+    }
+    # rm_cd -- the body is a cd. BT[1] is the cd word, NB its word count.
+    function rm_cd(kb, ka,   d) {
+        rm_epoch++
+        if (rm_neg || !cd_operand(BT, 1, NB)) { flow_cd(kb, ""); curcwd = UNK; return }
+        if (flow_cd(kb, ka)) { curcwd = UNK; return }
+        if (CDW_ARG == "") { curcwd = (home ~ /^\//) ? home : UNK; return }
+        d = static_path_word(CDW_ARG, home)
+        if (d == UNK) curcwd = UNK
+        else if (d == "") { if (!rm_known(curcwd)) curcwd = UNK }
+        else if (d ~ /^\//) curcwd = d
+        else curcwd = rm_join(curcwd, d)
+    }
+    # rm_call -- a function with recorded operands is called at a known
+    # directory: emit each of them against that directory.
+    function rm_call(name,   i, c) {
+        for (i = 1; i <= FN_N[name]; i++) {
+            if (FN_K[name, i] && (FN_NL[name] || FN_LIST[name] != rm_listno)) continue
+            c = FN_V[name, i]
+            if (FN_K[name, i] && c != ".") c = curcwd "/" c
+            else if (FN_K[name, i]) c = curcwd
+            printf "%s%c%s%c", c, 0, FN_T[name, i], 0
+        }
+    }
+    # rm_prefix -- walk the shell constructs that stand in front of the
+    # command word of one segment, keeping the scope and block stacks.
+    # Returns the index of the first body word (m + 1 when there is none).
+    function rm_prefix(toks, m,    j, t, isfunc, fname, pattern, exppat) {
+        j = 1
+        isfunc = pending_func
+        fname = pending_name
+        pending_func = 0
+        pending_name = ""
+        rm_neg = 0
+        exppat = 0
+        while (j <= m) {
+            t = toks[j]
+            if (t == "") { j++; continue }
+            # A case arm opens with `pattern)` or `(pattern)`. The form is
+            # read only inside a case or right after `case WORD in`, since
+            # `( x )` at the head of a segment is a subshell otherwise.
+            if (exppat || (j == 1 && rm_block_find("case"))) {
+                pattern = (t == "(") ? j + 1 : j
+                if (toks[pattern + 1] == ")" && (exppat || pattern + 1 < m)) {
+                    j = pattern + 2
+                    exppat = 0
+                    rm_block_start("case")
+                    continue
+                }
+                exppat = 0
+            }
+            if (t == "case" && toks[j + 2] == "in") { j += 3; exppat = 1; rm_block_open("case"); continue }
+            if (cw_assignment(t)) { j++; continue }
+            if (t == "function") { isfunc = 1; fname = cmdword_static(toks[j + 1]); j += 2; if (toks[j] == "(" && toks[j + 1] == ")") j += 2; continue }
+            if (toks[j + 1] == "(" && toks[j + 2] == ")") { isfunc = 1; fname = cmdword_static(t); j += 3; continue }
+            if (t == "{" || t == "(") {
+                if (isfunc) rm_push("F", fname); else rm_push(t == "{" ? "B" : "S", "")
+                isfunc = 0
+                fname = ""
+                j++
+                continue
+            }
+            if (t == "}" || t == ")") { rm_close(t); j++; continue }
+            if (t == "!") { rm_neg = 1; j++; continue }
+            if (t == "if") { rm_block_open("if"); j++; continue }
+            if (t == "elif" || t == "else") { rm_block_start("if"); j++; continue }
+            if (t == "fi") { rm_block_close("if"); j++; continue }
+            if (t == "while" || t == "until" || t == "for") {
+                rm_block_open("loop")
+                if (t == "until") rm_neg = 1
+                j++
+                continue
+            }
+            if (t == "done") { rm_block_close("loop"); j++; continue }
+            if (t == "esac") { rm_block_close("case"); j++; continue }
+            if (t == "then" || t == "do" || t == "time") {
+                j++
+                if (t == "time" && toks[j] == "-p") j++
+                continue
+            }
+            if (t == "builtin" || t == "command") {
+                j++
+                while (j <= m && toks[j] ~ /^-/) {
+                    if (toks[j] ~ /[vV]/) return m + 1
+                    j++
+                }
+                continue
+            }
+            break
+        }
+        # A header whose body opens in the next segment (`f()` + newline).
+        if (j > m) { pending_func = isfunc; pending_name = fname }
+        return j
+    }
+    # rm_track -- one logical segment: kind is the separator kind before it,
+    # seg its raw text (flow_begin reads it) and tseg its text without the
+    # comment tail. Leaves segcwd set to the directory the rm operands of
+    # this segment are judged against, and segrec / segrel / segval set when
+    # they are to be recorded for a function instead.
+    function rm_track(kind, seg, tseg,    j, k, nb, ne, cls, ev, fi, f0) {
+        if (flow_begin(kind, seg)) curcwd = UNK
+        # The list a `&` backgrounds ran in a subshell: the shell is where
+        # that list began. `;`, a newline and `&` begin a list; a pipe stage
+        # after a cd in its own list is left unknown (that cd may sit in a
+        # stage: `cd X && { echo hi; } | rm -rf important`).
+        if (kind == "B") curcwd = listcwd
+        if (kind == "N" || kind == "S" || kind == "B") listcwd = curcwd
+        if (kind == "P" && SC_N == 0 && FL_LISTCD) curcwd = UNK
+        # rm_listno numbers the lists of the command outside every function
+        # body; a newline inside a body marks that body as multi-line.
+        f0 = rm_fnest()
+        if (f0 == 0 && (FL_EFF == "N" || FL_EFF == "S" || FL_EFF == "B" || FL_EFF == "P")) rm_listno++
+        if (f0 >= 1 && FL_EFF == "N") FN_NL[SC_NAME[1]] = 1
+        segcwd = ""
+        segrec = 0
+        if (tseg ~ /^[ \t]*$/) return
+        tm = shell_words(tseg, TT, 0, kinds, 1)
+        tm = rm_drop_redirs(TT, tm)
+        j = rm_prefix(TT, tm)
+        fi = rm_fnest()
+        nb = 0
+        ne = 0
+        for (k = j; k <= tm; k++) {
+            # A group delimiter after the command word closes or opens a
+            # scope once the word has been read (cd /opt) / rm -rf x)).
+            if (TT[k] == "(" || TT[k] == ")") ev[++ne] = TT[k]
+            else BT[++nb] = TT[k]
+        }
+        j = 1
+        while (j <= nb && cw_assignment(BT[j])) j++
+        if (j > 1) for (k = j; k <= nb; k++) BT[k - j + 1] = BT[k]
+        NB = nb - j + 1
+        if (NB >= 1) {
+            cls = cmdword_static(BT[1])
+            if (CMDW_UNKNOWN) curcwd = UNK
+            else if (cls == "cd") rm_cd(FL_EFF, flow_next_kind(kinds, si, segc))
+            else if (cls == "pushd" || cls == "popd" || cls == "eval" || cls == "source" || cls == ".") {
+                rm_epoch++
+                flow_cd(FL_EFF, "")
+                curcwd = UNK
+            }
+            else if (fi == 0 && curcwd ~ /^\// && (cls in FN_N)) rm_call(cls)
+        }
+        if (fi >= 1) {
+            # Inside a body: the caller reads the operand as it always did.
+            # A directly enclosing top-level function records it instead,
+            # unless an if/loop/case of the body stands over it.
+            if (fi == 1 && BL_N == SC_BLK[1] && rm_known(curcwd)) {
+                segrec = 1
+                segrel = rm_isrel(curcwd) ? 1 : 0
+                segval = segrel ? substr(curcwd, 5) : curcwd
+            }
+        } else segcwd = (curcwd ~ /^\//) ? curcwd : ""
+        for (k = 1; k <= ne; k++) {
+            if (ev[k] == "(") rm_push("S", "")
+            else rm_close(")")
+        }
+    }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
+        startcwd = ENVIRON["RM_START_CWD"]
+        if (startcwd != "") {
+            UNK = unknown_cwd()
+            home = ENVIRON["HOME"]
+            curcwd = (startcwd ~ /^\//) ? checked_path(startcwd) : UNK
+            listcwd = curcwd
+            FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+            SC_N = 0; BL_N = 0; rm_epoch = 0; rm_listno = 0; pending_func = 0; pending_name = ""; rm_neg = 0
+        }
         segc = ml_segment(buf, segs)
         flow_ml_kinds(buf, segc, kinds)
         for (si = 1; si <= segc; si++) {
@@ -8147,10 +8449,21 @@ extract_rm_targets() {
             # with it. &> and &>> differ from > and >> only in the streams
             # they redirect, so that ampersand is left out on the way.
             seg = segs[si]
+            kind = kinds[si]
+            cmt = 0
+            if (startcwd != "") {
+                if (ml_seginco[si]) cmt = 1
+                else if (ml_segcmt[si]) cmt = ml_segcmt[si] - ml_segbeg[si] + 1
+            }
             while (si < segc && kinds[si + 1] == "R") {
                 sep = ml_segsep[si]
                 seg = seg (substr(buf, sep + 1, 1) == ">" ? "" : substr(buf, sep, 1)) segs[++si]
+                if (startcwd != "" && !cmt) {
+                    if (ml_seginco[si]) cmt = length(seg) - length(segs[si]) + 1
+                    else if (ml_segcmt[si]) cmt = length(seg) - length(segs[si]) + (ml_segcmt[si] - ml_segbeg[si] + 1)
+                }
             }
+            if (startcwd != "") rm_track(kind, seg, cmt ? substr(seg, 1, cmt - 1) : seg)
             m = shell_words(seg, stoks, 0, kinds, 1)
             m = rm_drop_redirs(stoks, m)
             n = cw_rm_body_words(stoks, m, rt)
@@ -8178,7 +8491,19 @@ extract_rm_targets() {
             for (j = c + 1; j < last; j++) {
                 if (rt[j] == "--") no_flags = 1
                 else if (!no_flags && substr(cw_decode(rt[j]), 1, 1) == "-") continue
-                if (rt[j] !~ /^-/) printf "%s%c", rt[j], 0
+                if (rt[j] !~ /^-/) {
+                    if (startcwd != "") {
+                        if (segrec) {
+                            # An rm in a top-level function body: kept for the
+                            # calls (rm_call), with the symbolic cwd of the body.
+                            rn = SC_NAME[1]
+                            ri = ++FN_N[rn]
+                            FN_K[rn, ri] = segrel; FN_V[rn, ri] = segval; FN_T[rn, ri] = rt[j]
+                        }
+                        printf "%s%c", segcwd, 0
+                    }
+                    printf "%s%c", rt[j], 0
+                }
             }
         }
     }'
@@ -17210,9 +17535,14 @@ if echo "$_RM_GATE" | grep -qE '[)`][[:space:]]+-[a-zA-Z]*[rf]|(^|[^A-Za-z0-9_])
         _RM_JOINED=$(rm_join_continuations "$COMMAND") || _RM_JOINED="$COMMAND"
     fi
     # Keep whitespace and glob characters within the operand the lexer found.
-    while IFS= read -r -d '' target; do
+    # extract_rm_targets() pairs every operand with the directory in effect
+    # where its rm runs, followed through the cd commands of this command
+    # (#1624). An empty record means that directory is not statically known,
+    # and the hook cwd stands, as it always did.
+    while IFS= read -r -d '' _rm_cwd && IFS= read -r -d '' target; do
         # Skip empty targets
         [[ -z "$target" ]] && continue
+        [[ -n "$_rm_cwd" ]] || _rm_cwd="$CWD"
 
         # Skip known-safe patterns (allowlist)
         case "$target" in
@@ -17347,8 +17677,8 @@ if echo "$_RM_GATE" | grep -qE '[)`][[:space:]]+-[a-zA-Z]*[rf]|(^|[^A-Za-z0-9_])
                     _reff=""
                     if [[ "$_rmarked" == /* ]]; then
                         _reff="$_rmarked"
-                    elif [[ -n "$CWD" ]]; then
-                        _reff="$CWD/$_rmarked"
+                    elif [[ -n "$_rm_cwd" ]]; then
+                        _reff="$_rm_cwd/$_rmarked"
                     fi
                     _rknown="${_reff%%$'\001'*}"
                     _rknown="${_rknown%/*}"
@@ -17369,6 +17699,14 @@ if echo "$_RM_GATE" | grep -qE '[)`][[:space:]]+-[a-zA-Z]*[rf]|(^|[^A-Za-z0-9_])
 
         # Resolve path to absolute (raw — normalization happens next).
         #
+        # A relative operand is joined to the directory the rm runs in
+        # (_rm_cwd, #1624): the one extract_rm_targets() followed through the
+        # cd commands of this command when it is statically known, otherwise
+        # the hook cwd, which is what every relative operand was joined to
+        # before -- so `cd /opt/vendor && rm -rf important` read as a delete
+        # inside the repository. A directory this scan cannot prove keeps the
+        # old verdict: the join is the hook cwd again.
+        #
         # Shell-accurate quote removal, for the CLASSIFICATION only (Loom
         # #4926/#6814, ported with #581): extract_rm_targets() emits tokens
         # with their quote characters preserved verbatim, so a quoted absolute
@@ -17385,8 +17723,8 @@ if echo "$_RM_GATE" | grep -qE '[)`][[:space:]]+-[a-zA-Z]*[rf]|(^|[^A-Za-z0-9_])
             ABS_PATH="$_rm_literal_resolved"
         elif [[ "$_rmclassify" = /* ]]; then
             ABS_PATH="$_rmclassify"
-        elif [[ -n "$CWD" ]]; then
-            ABS_PATH="$CWD/$_rmclassify"
+        elif [[ -n "$_rm_cwd" ]]; then
+            ABS_PATH="$_rm_cwd/$_rmclassify"
         fi
         # Pre-normalization spelling, for the session-scratch carve-out's
         # `..`-segment refusal (see rm_scope_session_scratch_admits()).
@@ -17437,7 +17775,7 @@ if echo "$_RM_GATE" | grep -qE '[)`][[:space:]]+-[a-zA-Z]*[rf]|(^|[^A-Za-z0-9_])
                 fi
             fi
         fi
-    done < <(extract_rm_targets "$_RM_JOINED")
+    done < <(extract_rm_targets "$_RM_JOINED" "$CWD")
 fi
 
 # =============================================================================
