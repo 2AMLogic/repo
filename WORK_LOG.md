@@ -11,8 +11,38 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-28
+
+- **PR #1625**: fix(guard): judge a relative forced rm against the directory a cd put it in (#1624)
+- **PR #1623**: fix(branches, update-tools): prune under the command guard; refuse a hook-staged index and an off-branch landing
+- **PR #1537**: fix(guard): check checkout-write destinations in their shell context
+- **PR #1621**: update-tools: select Repo Skills' would sync records in the local-modification check
+- **PR #1620**: handoff: a note written from a linked worktree lives in the main checkout and survives worktree removal
+- **PR #1401**: fix(guard): keep the write command whole across an inner shell's command boundary
+- **PR #1617**: update-tools: land a complete staged update under status.showUntrackedFiles=no, and refuse ignored and autostash overlaps
+- **PR #1612**: branches --prune: delete by compare-and-delete instead of by name
+- **PR #1615**: update-tools: keep a staged Loom update when the commit, the overlap or a concurrent run stops the landing
+- **Issue #1529** (closed): guard: 0.29.61 allows commands Loom's vendored guard denies (function-body rm, tab-separated cp/mv, heredoc-fed shell, unset-variable writes, piped SQL)
+- **Issue #1624** (closed): guard: rmScope=repo allows a relative forced delete after cd outside the repository (116 parity-corpus rows)
+- **Issue #1622** (closed): branches prune block is guard-denied; update-tools landing can overwrite staged work or land on the wrong branch
+- **Issue #1532** (closed): Apply checkout-write policy consistently to the three reported fixture families
+- **Issue #1619** (closed): update-tools: local-modification check filters 'would update', but Repo Skills dry run prints 'would sync'
+- **Issue #1618** (closed): /repo:handoff: a note written in a managed worktree is lost when Loom cleans up after the merge
+- **Issue #1297** (closed): guard: a newline inside a word still ends the write command's segment inside $( … )/backticks and inside an interpreter-fed heredoc body (worktree confinement; left by #1209)
+- **Issue #1616** (closed): update-tools: staged Loom update still reports success under hidden untracked files, an ignored local file or merge.autoStash
+- **Issue #1604** (closed): /repo:branches --prune can delete commits added after the final tip check
+- **Issue #1614** (closed): update-tools: preserve staged Loom updates on commit refusal, dirty overlap and concurrent runs
+
 ### 2026-12-27
 
+- **PR #1609**: fix(handoff): Antigravity step-0 preflight reports the ignore rule instead of blocking
+- **PR #1613**: update-tools: verify the tooling branch, and stage Loom's resync through --output
+- **PR #1608**: fix(guard): deny rm with a quoted flag, a backslashed word, an env -S payload or a line continuation
+- **PR #1607**: fix(guard): deny gh repo verbs right after (, <( or >(
+- **Issue #1602** (closed): Antigravity /repo:handoff preflight blocks every fresh install: step 0 requires a .claude/handoff.md ignore rule the installer never writes
+- **Issue #1611** (closed): update-tools --branch: can commit on the issue branch, and the Loom preview refuses to run in the tooling worktree
+- **Issue #1577** (closed): rm-scope guard misses a quoted rm flag, an env -S payload, a line continuation and a backslash inside the rm word
+- **Issue #1134** (closed): guard: the catastrophic anchor misses the subshell and process-substitution openers, so `(gh repo delete …)` and `<(gh repo delete …)` are allowed
 - **PR #1603**: test: check heredoc worktree confinement through the pinned loom-guard
 - **Issue #1208** (closed): Verify structured heredoc worktree confinement in the Rust guard
 
