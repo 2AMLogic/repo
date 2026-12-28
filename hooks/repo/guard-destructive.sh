@@ -8046,8 +8046,12 @@ extract_rm_targets() {
     # second NUL-delimited record: the directory in effect where the rm runs,
     # followed through the cd commands of the same command text (#1624) -- an
     # absolute path when it is statically known, empty when it is not, in
-    # which case the caller keeps joining the operand to the hook cwd.
-    printf '%s' "$1" | RM_START_CWD="${2:-}" awk "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDWORD_AWK$_CMDWORD_AWK"'
+    # which case the caller keeps joining the operand to the hook cwd. The
+    # pairing follows the argument count, never the value: a payload without
+    # a cwd passes an empty string and still reads two records per operand.
+    local paired=0
+    [[ $# -lt 2 ]] || paired=1
+    printf '%s' "$1" | RM_START_CWD="${2:-}" awk -v rm_paired="$paired" "$_ESCAPE_AWK$_HASLIVESUBST_AWK$_ML_QSPLIT_AWK$_CDWORD_AWK$_CMDWORD_AWK"'
     # Whether a word names rm once bash has removed its quotes and the
     # backslashes it removes (cw_decode): \rm, "rm", r\m and /bin/\rm all run
     # rm, while the backslash in S\rmS (S = single quote) names a command of
@@ -8492,7 +8496,7 @@ extract_rm_targets() {
                 if (rt[j] == "--") no_flags = 1
                 else if (!no_flags && substr(cw_decode(rt[j]), 1, 1) == "-") continue
                 if (rt[j] !~ /^-/) {
-                    if (startcwd != "") {
+                    if (rm_paired) {
                         if (segrec) {
                             # An rm in a top-level function body: kept for the
                             # calls (rm_call), with the symbolic cwd of the body.

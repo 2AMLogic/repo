@@ -2505,7 +2505,7 @@ _rm1624_parser() {
     got="$( (
         # shellcheck disable=SC1090
         source "$RM1624_LIB"
-        extract_rm_targets "$2" /repo ) 2>&1 | tr '\000' '\n' )" || got="<extract_rm_targets failed>"
+        extract_rm_targets "$2" "${4-/repo}" ) 2>&1 | tr '\000' '\n' )" || got="<extract_rm_targets failed>"
     if [[ "$got" == "$3" ]]; then
         gi_assert "#1624 parser: $1" 0
     else
@@ -2528,7 +2528,34 @@ _rm1624_parser "an rm in a function body is read as before, and again at the cal
     'cd /usr && finish() { rm -f local-note; } && finish' $'\nlocal-note\n/usr\nlocal-note'
 _rm1624_parser "a call the list separates from the definition is not re-read" \
     'cd /usr && finish() { rm -f local-note; }; finish' $'\nlocal-note'
+_rm1624_parser "an empty hook cwd still pairs every operand with a record" \
+    'cd /opt && rm -rf /usr x' $'\n/usr\n\nx' ""
 rm -rf "$RM1624_DIR"
+
+# A payload with no cwd, or an empty one, must not drop operands: the record
+# pairing once followed the cwd value and the read loop desynced (PR #1625
+# review). make_input() always sets a cwd, so these payloads are built here.
+# Each protected operand is named in turn, so a dropped one changes the reason.
+_rm1624_nocwd() {
+    local cmd="$1" want="$2" shape payload reason
+    for shape in '{tool_name:"Bash",tool_input:{command:$c}}' \
+                 '{tool_name:"Bash",tool_input:{command:$c},cwd:""}'; do
+        payload="$(jq -n --arg c "$cmd" "$shape")"
+        reason="$(printf '%s' "$payload" | "$GUARD" 2>/dev/null |
+            jq -r 'select(.hookSpecificOutput.permissionDecision == "deny")
+                   | .hookSpecificOutput.permissionDecisionReason')" || reason=""
+        if [[ "$reason" == *"protected system path: $want"* ]]; then
+            gi_assert "#1624 no cwd: $cmd denies $want" 0
+        else
+            gi_assert "#1624 no cwd: $cmd denies $want" 1 "got [$reason] for $payload"
+        fi
+    done
+}
+_rm1624_nocwd 'rm -rf /usr' /usr
+_rm1624_nocwd 'rm -rf /usr /etc' /usr
+_rm1624_nocwd 'rm -rf /etc /usr' /etc
+_rm1624_nocwd 'rm -rf /tmp/a /etc' /etc
+_rm1624_nocwd 'rm -rf /tmp/a /tmp/b /opt' /opt
 
 # =========================================================================
 echo -e "${YELLOW}--- rm-scope: a quoted rm flag, a backslash in the rm word, an env -S payload and a line continuation (#1577) ---${NC}"
