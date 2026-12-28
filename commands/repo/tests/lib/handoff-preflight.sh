@@ -16,6 +16,11 @@
 #   handoff_lift_2b <handoff.md>           the copy-mode 2b jq program (same args)
 #   handoff_lift_def <handoff.md> <name>   one 2L def by name: covers, managed
 #                                          or foreign
+#   handoff_lift_note_root <doc>           the NOTE_ROOT lines that name the
+#                                          checkout holding the note (repo#1618):
+#                                          identical in handoff.md check 4 and
+#                                          the Antigravity block of
+#                                          skills/repo/references/handoff-runtimes.md
 # Each prints nothing when its piece is absent; the caller asserts on that.
 #
 # Sourcing contract: define nothing else, touch no global.
@@ -49,4 +54,10 @@ handoff_lift_2b() {
 
 handoff_lift_def() {  # <handoff.md> <covers|managed|foreign>
     awk -v n="$2" '$0 ~ ("def " n "\\(") {f=1} f{print} f && /;[[:space:]]*$/ {exit}' "$1"
+}
+
+handoff_lift_note_root() {  # <handoff.md | handoff-runtimes.md>
+    awk '/^NOTE_ROOT="\$\(git rev-parse --show-toplevel /{f=1}
+         f{print}
+         f && /^esac$/{exit}' "$1"
 }
