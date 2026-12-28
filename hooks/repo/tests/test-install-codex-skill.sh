@@ -514,8 +514,8 @@ assert_eq "the cap check flags a skill at exactly ${SKILL_CAP} bytes and names i
 BR_SKILL="$(flatten "$T12/.agents/skills/repo-branches/SKILL.md")"
 assert_contains "branches: the permanent-loss check stays inline" "$BR_SKILL" \
                 '**Before deleting anything, run the permanent-loss check.**'
-assert_eq "branches: the commit lookup names its guide on both installs" "" \
-          "$(missing_guide_pointers "$BR_SKILL" branches commit-lookup)"
+assert_eq "branches: the commit lookup and the deletion name their guides on both installs" "" \
+          "$(missing_guide_pointers "$BR_SKILL" branches commit-lookup deletion)"
 RELEASE_SKILL="$T12/.agents/skills/repo-release/SKILL.md"
 RELEASE_POLICY="$(sed -n '/^## Phase 0 /,/^## Phase 1 /p' "$RELEASE_SKILL")"
 RELEASE_TOOL="$(sed -n '/^## Phase 2 /,/^## Phase 3 /p' "$RELEASE_SKILL")"
