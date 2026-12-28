@@ -2506,6 +2506,43 @@ assert_deny_tag "rm-scope #1624: an uncalled body keeps the hook-cwd verdict" \
 assert_allow_env "rm-scope #1624: CDPATH makes a bare relative cd unknown" \
     "CDPATH=$REPO_ROOT/hooks" 'cd /usr && cd repo && rm -f local.note' "$REPO_ROOT"
 
+# ---- Symlinks, redirected cd, a function named cd, HOME and CDPATH. ----
+RM1624_LINKS="$(scratch_dir)"
+ln -s "$REPO_ROOT/hooks" "$RM1624_LINKS/link"
+ln -s "$REPO_ROOT" "$RM1624_LINKS/repo"
+ln -s /usr "$RM1624_LINKS/out"
+assert_allow "rm-scope #1624: a symlink into the checkout is judged physically" \
+    "cd $RM1624_LINKS/link && rm -f ../local.note" "$REPO_ROOT"
+assert_allow "rm-scope #1624: cd -P through a symlink into the checkout" \
+    "cd -P $RM1624_LINKS/link && rm -f ../local.note" "$REPO_ROOT"
+assert_allow "rm-scope #1624: a relative cd under a symlinked hook cwd" \
+    'cd hooks && rm -f local.note' "$RM1624_LINKS/repo"
+assert_deny_tag "rm-scope #1624: a symlink leading outside is judged physically" \
+    "cd $RM1624_LINKS/out && rm -f local.note" "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: a cd whose input file is missing keeps the prior directory" \
+    'cd /usr </nonexistent-1624; rm -f local.note' "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: a redirected cd that may have run keeps both directories" \
+    'cd /usr >/tmp/loom-1624.log; rm -f local.note' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: cd with 2>/dev/null is still followed" \
+    'cd /opt/vendor 2>/dev/null && rm -rf important' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: a failed cd in a called body keeps the prior directory" \
+    'f() { cd /dev/null; rm -f local.note; }; f' "$REPO_ROOT"
+assert_allow "rm-scope #1624: a function named cd replaces the builtin" \
+    'cd() { :; }; cd /usr && rm -f local.note' "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: builtin cd bypasses a function named cd" \
+    'cd() { :; }; builtin cd /usr && rm -f local.note' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: a prefix HOME is the bare cd target" \
+    "HOME=$REPO_ROOT cd && rm -f local.note" "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: an assigned HOME is the bare cd target" \
+    'HOME=/usr; cd && rm -f local.note' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: an exported HOME is what ~ expands to" \
+    'export HOME=/usr && cd ~ && rm -f local.note' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: CDPATH in a comment changes nothing" \
+    'cd hooks && rm -f ../local.note # CDPATH' "$REPO_ROOT"
+assert_allow "rm-scope #1624: an assigned CDPATH makes a bare relative cd unknown" \
+    "CDPATH=$REPO_ROOT/hooks; cd /usr && cd repo && rm -f local.note" "$REPO_ROOT"
+rm -rf "$RM1624_LINKS"
+
 # ---- rmScope=off adds no rm-scope denial. ----
 assert_allow_env "rm-scope #1624: rmScope=off: cd outside && rm -rf relative allowed" \
     "LOOM_RM_SCOPE=off" 'cd /opt/vendor && rm -rf important' "$REPO_ROOT"
