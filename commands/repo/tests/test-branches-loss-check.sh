@@ -60,8 +60,20 @@
 # `unverifiable`, which is reserved for a lookup that could not answer.
 # COMMIT_LOOKUP_MODE has that shape (the error body on stdout, the diagnostic on
 # stderr, exit 1), and the arm 4b block is sourced and run over it below.
+#
+# Since repo#1604 the published deletion block ends in a compare-and-delete:
+# `git update-ref --no-deref -d refs/heads/<name> <reviewed sha>` refuses
+# unless the ref still holds the commit that earned the verdict, where the
+# by-name `git branch <flag> -- <name>` took a commit added after the tip
+# read. The block makes the checks `git branch` ran on its own (checked out,
+# rebase or bisect in progress, -d's merge requirement, the branch.<name>
+# config), and the repo#1604 block runs it under a `git` that moves the ref
+# the moment the deleting command is issued. The block itself lives in
+# skills/repo/references/branches-deletion.md, spliced into the command copy
+# this suite reads (see doc_prune).
 
 set -uo pipefail
+unset REPO_PRUNE_WORKTREE_SCOPE
 
 SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -630,11 +642,20 @@ fi
 SH
 chmod +x "$SCRATCH/doc-bin/gh"
 
+# The deletion block lives in skills/repo/references/branches-deletion.md
+# (repo#1604: the command names it from step 5c, as arm 4b names the commit
+# lookup, so the generated repo-branches skill stays under the 24,000-byte
+# preload cap); build_doc_surface splices it back in after the pointer, where
+# doc_block_after finds it.
 doc_prune() {  # <repo> <branch> <IDs used for the verdict> <-d|-D>
-    local block
+    local block fixture_common
+    # These private scratch clones have one owner. Concurrent worktree writers
+    # below explicitly exercise both the coordinated and unmanaged cases.
+    fixture_common=$(cd "$1" && cd "$(git rev-parse --git-common-dir)" && pwd -P) || return 1
     block="$(doc_block_after 'Then delete the branches')" || return 1
     [[ -n "$block" ]] || return 1
-    doc_probe "$1" "$2" "$3" "${block//<delete-flag>/$4}"
+    REPO_PRUNE_WORKTREE_SCOPE=${REPO_PRUNE_WORKTREE_SCOPE-"$fixture_common"} \
+        doc_probe "$1" "$2" "$3" "${block//<delete-flag>/$4}"
 }
 
 assert_stale_prune_keeps() {  # <repo> <branch> <IDs used for the verdict> <-d|-D> <label>
@@ -643,6 +664,18 @@ assert_stale_prune_keeps() {  # <repo> <branch> <IDs used for the verdict> <-d|-
         no "$5" "prune reported success"
     else
         assert_contains "$5" "$result" "KEEP $2: unverifiable:"
+    fi
+}
+
+# Same run, with the KEEP reason the caller expects (repo#1604: the block now
+# keeps a branch for a checked-out worktree, a rebase or bisect in progress,
+# and -d's merge requirement as well as a changed tip).
+assert_prune_keeps() {  # <repo> <branch> <IDs used for the verdict> <-d|-D> <expected KEEP text> <label>
+    local result
+    if result="$(doc_prune "$1" "$2" "$3" "$4" 2>&1)"; then
+        no "$6" "prune reported success"
+    else
+        assert_contains "$6" "$result" "$5"
     fi
 }
 
@@ -713,6 +746,51 @@ done
 exec "$REAL_GIT" "\$@"
 SHIM
 chmod +x "$SHIM_DIR/git"
+
+# A second writer on the ref (repo#1604). The published deletion block ends in
+# a deleting command; the moment this `git` sees it — `update-ref -d`/`-m`, or the
+# by-name `git branch -d/-D` the block used to end in — it moves
+# refs/heads/$ADVANCE_REF to $ADVANCE_SHA and only then runs the real git with
+# the block's own arguments. The same shim can recreate a branch just after
+# deletion or try to do so before config removal.
+cat > "$SCRATCH/doc-bin/git" <<SHIM
+#!/usr/bin/env bash
+deleting=
+case "\$1" in
+    update-ref) for arg in "\$@"; do case "\$arg" in -d|-m) deleting=1 ;; esac; done ;;
+    branch) for arg in "\$@"; do case "\$arg" in -d|-D) deleting=1 ;; --) break ;; esac; done ;;
+esac
+if [ "\$1" = worktree ] && [ "\$2" = list ] && [ -n "\${FAIL_WORKTREE_LIST:-}" ]; then
+    exit 1
+fi
+if [ -n "\$deleting" ]; then
+    if [ -n "\${ADVANCE_REF:-}" ]; then
+        "$REAL_GIT" update-ref "\$ADVANCE_REF" "\$ADVANCE_SHA" >/dev/null || exit 1
+    fi
+    if [ -n "\${SWITCH_BEFORE_DELETE:-}" ]; then
+        "$REAL_GIT" -C "\$SWITCH_WORKTREE" switch "\$SWITCH_BEFORE_DELETE" >/dev/null 2>&1
+        printf '%s\n' "\$?" > "\$SWITCH_STATUS"
+    fi
+    if [ -n "\${SET_UPSTREAM_BRANCH:-}" ]; then
+        "$REAL_GIT" branch --set-upstream-to="\$SET_UPSTREAM_TO" "\$SET_UPSTREAM_BRANCH" >/dev/null 2>&1
+        printf '%s\n' "\$?" > "\$SET_UPSTREAM_STATUS"
+    fi
+    if [ -n "\${RECREATE_AFTER_DELETE:-}" ]; then
+        "$REAL_GIT" "\$@" || exit \$?
+        exec "$REAL_GIT" branch --track "\$RECREATE_AFTER_DELETE" main
+    fi
+fi
+if [ "\$1" = config ] && [ -n "\${RECREATE_DURING_CLEANUP:-}" ]; then
+    case " \$* " in
+        *" --remove-section branch.\$RECREATE_DURING_CLEANUP ")
+            "$REAL_GIT" branch --track "\$RECREATE_DURING_CLEANUP" main >/dev/null 2>&1
+            printf '%s\n' "\$?" > "\$RECREATE_STATUS"
+            ;;
+    esac
+fi
+exec "$REAL_GIT" "\$@"
+SHIM
+chmod +x "$SCRATCH/doc-bin/git"
 
 # loss_check run against a git that lacks `merge-tree --write-tree`. The PATH
 # override lives in a subshell, so the real merge-tree is untouched afterward —
@@ -1197,6 +1275,685 @@ assert_stale_prune_keeps "$MOVED_REPO" merged "$MERGED_IDS" -d \
 assert_eq "prune deletes the merged branch after a fresh ancestry check" \
     "DELETED merged — no unique commits" \
     "$(REPO="$MOVED_REPO" prune_run | grep '^DELETED merged ')"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- deletion: compare-and-delete, with the checks git branch made (repo#1604) --"
+# ---------------------------------------------------------------------------
+# The block used to end in `git branch <delete-flag> -- <name>`, which deletes
+# by NAME: a commit added between its tip read and that command went with the
+# branch, under the verdict the earlier commit earned. It now ends in a
+# `git update-ref --stdin` delete of refs/heads/<name> at <reviewed sha>, which
+# refuses unless the ref still holds that commit, and makes the checks
+# `git branch` ran on its own. The block and its prose live in
+# branches-deletion.md, named from the step and spliced into $BRANCHES_MD.
+# doc-bin/git (above) is the second writer: it moves the ref the moment the
+# block issues its deleting command, in either form, so the race cases fail
+# against the by-name block as well.
+RACE="$MOVED_REPO"
+RACE_MAIN_IDS="$(doc_resolve "$RACE" main main)" || exit 1
+read -r RACE_MAIN_SHA _ <<< "$RACE_MAIN_IDS"
+assert_eq "race fixture: the main worktree has main checked out" "main" \
+    "$(git -C "$RACE" symbolic-ref --short HEAD)"
+
+# (a) -D: the review branch at the tip arm 4b cleared, moved forward right
+#     before the deleting command.
+git -C "$RACE" checkout -q -b race-src "$LANDED_TIP" || exit 1
+echo 'written during the deletion' > "$RACE/during-delete.txt"
+git -C "$RACE" add during-delete.txt && git -C "$RACE" commit -qm "advance during deletion" || exit 1
+LATE_TIP="$(git -C "$RACE" rev-parse HEAD)"
+git -C "$RACE" checkout -q main || exit 1
+git -C "$RACE" tag race-src-tip "$LATE_TIP" && git -C "$RACE" branch -D race-src >/dev/null || exit 1
+git -C "$RACE" branch race-D "$LANDED_TIP" || exit 1
+git -C "$RACE" config branch.race-D.foo bar || exit 1
+ADVANCE_REF=refs/heads/race-D ADVANCE_SHA="$LATE_TIP" \
+    assert_stale_prune_keeps "$RACE" race-D "$REVIEW_IDS" -D \
+    "-D: a commit added just before the deleting command is kept"
+assert_eq "-D race: the branch stays at the commit added during the deletion" \
+    "$LATE_TIP" "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-D)"
+assert_eq "-D race: the late file is intact" 'written during the deletion' \
+    "$(git -C "$RACE" show refs/heads/race-D:during-delete.txt)"
+assert_eq "-D race: the refused deletion leaves its config in place" "bar" \
+    "$(git -C "$RACE" config branch.race-D.foo)"
+# Control: the same interleaving under the by-name deletion loses the commit,
+# which is what makes the assertions above a regression test.
+git -C "$RACE" branch -f race-D "$LANDED_TIP" || exit 1
+(
+    cd "$RACE" || exit 1
+    ADVANCE_REF=refs/heads/race-D ADVANCE_SHA="$LATE_TIP" PATH="$SCRATCH/doc-bin:$PATH" \
+        git branch -D -- race-D >/dev/null 2>&1
+)
+assert_eq "control: the by-name -D lost the branch at its new commit" "" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-D 2>/dev/null)"
+
+# (b) -d: a branch with no unique commits, tracking one that already holds the
+#     commit the writer adds. `git branch -d` judges against the upstream, so
+#     the by-name deletion took the branch; the compare-and-delete keeps it.
+git -C "$RACE" checkout -q -b race-d-up main || exit 1
+echo 'later work' > "$RACE/later.txt"
+git -C "$RACE" add later.txt && git -C "$RACE" commit -qm "later commit, already on the upstream" || exit 1
+UPSTREAM_TIP="$(git -C "$RACE" rev-parse HEAD)"
+git -C "$RACE" checkout -q main || exit 1
+git -C "$RACE" branch race-d main || exit 1
+git -C "$RACE" config branch.race-d.remote . && git -C "$RACE" config branch.race-d.merge refs/heads/race-d-up || exit 1
+assert_eq "control: race-d has no unique commits at main" "SAFE|no unique commits" \
+    "$(REPO="$RACE" classify race-d)"
+ADVANCE_REF=refs/heads/race-d ADVANCE_SHA="$UPSTREAM_TIP" \
+    assert_stale_prune_keeps "$RACE" race-d "$RACE_MAIN_IDS" -d \
+    "-d: a commit added just before the deleting command is kept"
+assert_eq "-d race: the branch stays at the commit added during the deletion" \
+    "$UPSTREAM_TIP" "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-d)"
+git -C "$RACE" branch -f race-d main || exit 1
+(
+    cd "$RACE" || exit 1
+    ADVANCE_REF=refs/heads/race-d ADVANCE_SHA="$UPSTREAM_TIP" PATH="$SCRATCH/doc-bin:$PATH" \
+        git branch -d -- race-d >/dev/null 2>&1
+)
+assert_eq "control: the by-name -d lost the branch at its new commit" "" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-d 2>/dev/null)"
+
+# (c) -d with no writer: judged exactly as `git branch -d` judges it. race-d
+#     sits at its upstream's tip, not at HEAD's — merged, by the upstream's
+#     evidence — and its branch.<name> config goes with it. (The control's
+#     by-name deletion took the branch.<name> section with it, so set the
+#     upstream again on the recreated branch.)
+git -C "$RACE" branch race-d "$UPSTREAM_TIP" || exit 1
+git -C "$RACE" config branch.race-d.remote . && git -C "$RACE" config branch.race-d.merge refs/heads/race-d-up || exit 1
+if result="$(doc_prune "$RACE" race-d "$(doc_resolve "$RACE" race-d main)" -d 2>&1)"; then
+    assert_contains "-d deletes a branch merged into its upstream" "$result" "DELETED race-d"
+else
+    no "-d deletes a branch merged into its upstream" "$result"
+fi
+assert_not_contains "a deleted branch leaves no branch.<name> config behind" \
+    "$(git -C "$RACE" config --get-regexp '^branch\.race-d\.' 2>/dev/null)" "race-d"
+
+# (c2) -d: the merge target moves after the merge check, right before the
+#      delete (a fetch rewinding the upstream, or HEAD moving under the
+#      fallback). The candidate is unchanged but must be kept.
+git -C "$RACE" branch race-rewound "$UPSTREAM_TIP" || exit 1
+git -C "$RACE" update-ref refs/remotes/origin/race-rewound "$UPSTREAM_TIP" || exit 1
+git -C "$RACE" config branch.race-rewound.remote origin &&
+    git -C "$RACE" config branch.race-rewound.merge refs/heads/race-rewound || exit 1
+rewound_ids=$(doc_resolve "$RACE" race-rewound main) || exit 1
+ADVANCE_REF=refs/remotes/origin/race-rewound ADVANCE_SHA="$RACE_MAIN_SHA" \
+    assert_stale_prune_keeps "$RACE" race-rewound "$rewound_ids" -d \
+    '-d: an upstream rewound just before the delete keeps the branch'
+assert_eq 'rewound upstream: the branch survives' "$UPSTREAM_TIP" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-rewound)"
+assert_eq 'rewound upstream: the branch config survives' origin \
+    "$(git -C "$RACE" config branch.race-rewound.remote)"
+git -C "$RACE" config --remove-section branch.race-rewound || exit 1
+git -C "$RACE" checkout -q --detach "$UPSTREAM_TIP" || exit 1
+ADVANCE_REF=HEAD ADVANCE_SHA="$RACE_MAIN_SHA" \
+    assert_stale_prune_keeps "$RACE" race-rewound "$rewound_ids" -d \
+    '-d: HEAD moved just before the delete keeps the branch'
+assert_eq 'moved HEAD: the branch survives' "$UPSTREAM_TIP" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-rewound)"
+git -C "$RACE" checkout -q main || exit 1
+
+# (c3) an unfilled or unknown delete mode is not force.
+for mode in '<delete-flag>' -f; do
+    assert_prune_keeps "$RACE" race-rewound "$rewound_ids" "$mode" \
+        'KEEP race-rewound: unverifiable: the delete mode' "delete mode $mode keeps the branch"
+done
+assert_eq 'bad delete mode: the branch survives' "$UPSTREAM_TIP" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-rewound)"
+git -C "$RACE" update-ref -d refs/remotes/origin/race-rewound || exit 1
+
+# (c4) each value is filled in once, so a partly filled command cannot
+#      validate one mode and act on another.
+block=$(doc_block_after 'Then delete the branches') || exit 1
+for placeholder in '<delete-flag>' '<branch-sha>'; do
+    assert_eq "the deletion block has one $placeholder to fill" 1 \
+        "$(grep -cF -- "$placeholder" <<< "$block")"
+done
+
+# (c5) -d: a fetch creates the missing upstream, behind the candidate, after
+#      the HEAD fallback was chosen.
+git -C "$RACE" branch race-new-up main || exit 1
+git -C "$RACE" config branch.race-new-up.remote origin &&
+    git -C "$RACE" config branch.race-new-up.merge refs/heads/race-new-up || exit 1
+ADVANCE_REF=refs/remotes/origin/race-new-up ADVANCE_SHA="$(git -C "$RACE" rev-parse main^)" \
+    assert_stale_prune_keeps "$RACE" race-new-up "$RACE_MAIN_IDS" -d \
+    '-d: an upstream created just before the delete keeps the branch'
+assert_eq 'created upstream: the branch survives' "$RACE_MAIN_SHA" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-new-up)"
+assert_eq 'created upstream: the branch config survives' origin \
+    "$(git -C "$RACE" config branch.race-new-up.remote)"
+
+# (c6) -d: the upstream setting cannot be changed between its read and the
+#      delete, and an already locked config keeps the branch.
+git -C "$RACE" branch race-behind main^ || exit 1
+git -C "$RACE" branch race-set-up main || exit 1
+git -C "$RACE" branch --set-upstream-to=main race-set-up >/dev/null || exit 1
+result=$(SET_UPSTREAM_BRANCH=race-set-up SET_UPSTREAM_TO=race-behind \
+    SET_UPSTREAM_STATUS="$SCRATCH/set-upstream-status" \
+    doc_prune "$RACE" race-set-up "$RACE_MAIN_IDS" -d 2>&1)
+assert_contains '-d: deletion proceeds under the upstream it judged' "$result" 'DELETED race-set-up'
+if [ -s "$SCRATCH/set-upstream-status" ] && [ "$(cat "$SCRATCH/set-upstream-status")" != 0 ]; then
+    ok '-d: the upstream setting cannot change before the delete'
+else
+    no '-d: the upstream setting cannot change before the delete' 'the change succeeded or was not attempted'
+fi
+git -C "$RACE" branch --track race-locked-config main >/dev/null || exit 1
+: > "$RACE/.git/config.lock" || exit 1
+assert_prune_keeps "$RACE" race-locked-config "$RACE_MAIN_IDS" -d \
+    'KEEP race-locked-config: unverifiable: the repository config is locked' \
+    '-d keeps a branch when the config is already locked'
+assert_eq "another writer's config lock is left in place" yes \
+    "$([ -f "$RACE/.git/config.lock" ] && echo yes)"
+rm -f "$RACE/.git/config.lock"
+
+# (c7) -d: a lookup that succeeds with nothing to say is not evidence that
+#      there is no upstream. Both candidates are merged into HEAD.
+if [ "$(id -u)" -eq 0 ]; then
+    skip '-d: unreadable ref directories keep the branch' 'root ignores permissions'
+else
+    git -C "$RACE" update-ref refs/remotes/hidden/up "$(git -C "$RACE" rev-parse main^)" || exit 1
+    git -C "$RACE" config remote.hidden.url ./unused.git &&
+        git -C "$RACE" config remote.hidden.fetch '+refs/heads/*:refs/remotes/hidden/*' || exit 1
+    git -C "$RACE" branch race-hidden-up main || exit 1
+    git -C "$RACE" config branch.race-hidden-up.remote hidden &&
+        git -C "$RACE" config branch.race-hidden-up.merge refs/heads/up || exit 1
+    chmod 100 "$RACE/.git/refs/remotes/hidden" || exit 1
+    assert_prune_keeps "$RACE" race-hidden-up "$RACE_MAIN_IDS" -d \
+        'KEEP race-hidden-up: not merged into refs/remotes/hidden/up' '-d: an unlistable upstream directory keeps the branch'
+    chmod 755 "$RACE/.git/refs/remotes/hidden" || exit 1
+    git -C "$RACE" branch unlisted/race main || exit 1
+    chmod 300 "$RACE/.git/refs/heads/unlisted" || exit 1
+    assert_prune_keeps "$RACE" unlisted/race "$RACE_MAIN_IDS" -d \
+        'KEEP unlisted/race: unverifiable: upstream lookup did not list' \
+        '-d: an unlisted candidate keeps the branch'
+    chmod 755 "$RACE/.git/refs/heads/unlisted" || exit 1
+    for b in race-hidden-up unlisted/race; do
+        assert_eq "$b survives an incomplete lookup" "$RACE_MAIN_SHA" \
+            "$(git -C "$RACE" show-ref --verify --hash "refs/heads/$b")"
+    done
+    git -C "$RACE" config --remove-section remote.hidden || exit 1
+fi
+
+# (d) -d keeps what git branch -d refuses: not merged into HEAD, no upstream.
+git -C "$RACE" branch race-unmerged "$UPSTREAM_TIP" || exit 1
+git -C "$RACE" config branch.race-unmerged.foo bar || exit 1
+assert_prune_keeps "$RACE" race-unmerged "$(doc_resolve "$RACE" race-unmerged main)" -d \
+    "KEEP race-unmerged: not merged into HEAD" "-d keeps a branch not merged into HEAD"
+assert_eq "a refused -d leaves the branch in place" "$UPSTREAM_TIP" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-unmerged)"
+assert_eq "a refused -d leaves its config in place" "bar" "$(git -C "$RACE" config branch.race-unmerged.foo)"
+if git -C "$RACE" branch -d race-unmerged >/dev/null 2>&1; then
+    no "parity: git branch -d refuses the same unmerged branch" "git branch -d deleted it"
+    git -C "$RACE" branch race-unmerged "$UPSTREAM_TIP" >/dev/null 2>&1 || true
+else
+    ok "parity: git branch -d refuses the same unmerged branch"
+fi
+
+# (e) -d: an upstream that does not resolve is no evidence, exactly as in
+#     git branch -d — the tip is judged against HEAD.
+git -C "$RACE" branch race-gone-up main || exit 1
+git -C "$RACE" config branch.race-gone-up.remote . &&
+    git -C "$RACE" config branch.race-gone-up.merge refs/heads/no-such-up || exit 1
+if result="$(doc_prune "$RACE" race-gone-up "$RACE_MAIN_IDS" -d 2>&1)"; then
+    assert_contains "-d falls back to HEAD when the configured upstream is gone" \
+        "$result" "DELETED race-gone-up"
+else
+    no "-d falls back to HEAD when the configured upstream is gone" "$result"
+fi
+
+# A tag can have the full spelling of a missing upstream. Only the actual
+# upstream ref can supply the merge target. Here HEAD is behind the candidate.
+git -C "$RACE" branch race-up-tag main || exit 1
+git -C "$RACE" config branch.race-up-tag.remote origin &&
+    git -C "$RACE" config branch.race-up-tag.merge refs/heads/vanished || exit 1
+git -C "$RACE" tag refs/remotes/origin/vanished main || exit 1
+git -C "$RACE" checkout -q --detach main^ || exit 1
+assert_eq 'fixture: the upstream is configured but its exact ref is absent' \
+    'refs/remotes/origin/vanished' "$(git -C "$RACE" for-each-ref --format='%(upstream)' refs/heads/race-up-tag)"
+if git -C "$RACE" branch -d race-up-tag >/dev/null 2>&1; then
+    no 'native deletion refuses the colliding upstream tag' 'deleted the test branch'
+else
+    ok 'native deletion refuses the colliding upstream tag'
+fi
+assert_prune_keeps "$RACE" race-up-tag "$RACE_MAIN_IDS" -d 'KEEP race-up-tag: not merged into HEAD' \
+    'a tag with the full name of the missing upstream cannot authorize deletion'
+assert_eq 'the upstream collision leaves the candidate at the reviewed tip' "$RACE_MAIN_SHA" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-up-tag)"
+git -C "$RACE" checkout -q main || exit 1
+
+# (f) -d with neither an upstream nor a HEAD commit: nothing to merge into.
+git -C "$RACE" branch race-orphan "$UPSTREAM_TIP" || exit 1
+git -C "$RACE" checkout -q --orphan race-unborn || exit 1
+assert_prune_keeps "$RACE" race-orphan "$(doc_resolve "$RACE" race-orphan main)" -d \
+    "KEEP race-orphan: unverifiable:" "-d keeps a branch when HEAD is unborn and there is no upstream"
+if git -C "$RACE" branch -d race-orphan >/dev/null 2>&1; then
+    no "parity: git branch -d refuses the same branch under an unborn HEAD" "git branch -d deleted it"
+    git -C "$RACE" branch race-orphan "$UPSTREAM_TIP" >/dev/null 2>&1 || true
+else
+    ok "parity: git branch -d refuses the same branch under an unborn HEAD"
+fi
+git -C "$RACE" update-ref refs/tags/HEAD "$UPSTREAM_TIP" || exit 1
+assert_prune_keeps "$RACE" race-orphan "$(doc_resolve "$RACE" race-orphan main)" -d \
+    "KEEP race-orphan: unverifiable:" "a tag named HEAD cannot stand in for an unborn HEAD"
+git -C "$RACE" update-ref -d refs/tags/HEAD "$UPSTREAM_TIP" || exit 1
+git -C "$RACE" checkout -q -f main || exit 1
+
+# (g) checked out in any worktree: kept, whichever worktree the block runs in.
+git -C "$RACE" checkout -q -b race-here main || exit 1
+RACE_HERE_IDS="$(doc_resolve "$RACE" race-here main)" || exit 1
+git -C "$RACE" worktree add -q "$SCRATCH/race-wt" -b race-wt main >/dev/null 2>&1 || exit 1
+RACE_WT_IDS="$(doc_resolve "$RACE" race-wt main)" || exit 1
+assert_prune_keeps "$RACE" race-here "$RACE_HERE_IDS" -D "KEEP race-here: checked out in a worktree" \
+    "a branch checked out in the main worktree is kept (block run there)"
+assert_prune_keeps "$SCRATCH/race-wt" race-here "$RACE_HERE_IDS" -D "KEEP race-here: checked out in a worktree" \
+    "a branch checked out in the main worktree is kept (block run in a linked worktree)"
+assert_prune_keeps "$RACE" race-wt "$RACE_WT_IDS" -D "KEEP race-wt: checked out in a worktree" \
+    "a branch checked out in a linked worktree is kept"
+assert_prune_keeps "$SCRATCH/race-wt" race-wt "$RACE_WT_IDS" -D "KEEP race-wt: checked out in a worktree" \
+    "the block keeps the branch of the worktree it runs in"
+assert_eq "a checked-out branch survives the prune block" "$RACE_MAIN_SHA" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-here)"
+if git -C "$RACE" branch -D race-wt >/dev/null 2>&1; then
+    no "parity: git branch -D refuses the branch of a linked worktree" "git branch -D deleted it"
+else
+    ok "parity: git branch -D refuses the branch of a linked worktree"
+fi
+git -C "$RACE" checkout -q main || exit 1
+
+FAIL_WORKTREE_LIST=1 assert_prune_keeps "$RACE" race-wt "$RACE_WT_IDS" -D \
+    'unverifiable: git worktree list failed' 'an unreadable worktree inventory keeps the branch'
+
+# An inspection error must never be mistaken for "no matching branch".
+# Fail just the occupancy grep so other parts of the suite can still use it.
+mkdir "$SCRATCH/fail-inspection" || exit 1
+cat > "$SCRATCH/fail-inspection/grep" <<'SH'
+#!/bin/sh
+exit 2
+SH
+chmod +x "$SCRATCH/fail-inspection/grep"
+PATH="$SCRATCH/fail-inspection:$PATH" assert_prune_keeps "$RACE" race-wt "$RACE_WT_IDS" -D \
+    'KEEP race-wt:' 'a failed matcher cannot delete a checked-out branch'
+assert_eq 'the linked worktree still has its checked-out commit' "${RACE_WT_IDS%% *}" \
+    "$(git -C "$SCRATCH/race-wt" rev-parse --verify HEAD 2>/dev/null)"
+# Repair the fixture on a regression so later tests exercise independent cases.
+git -C "$RACE" show-ref --verify --quiet refs/heads/race-wt ||
+    git -C "$RACE" update-ref refs/heads/race-wt "${RACE_WT_IDS%% *}" '' || exit 1
+
+# (h) a rebase in progress on the branch. One in the main worktree reads the
+#     common git dir; one in a linked worktree reads worktrees/<id>/ under it.
+git -C "$RACE" worktree add -q "$SCRATCH/race-rb" -b race-rb main >/dev/null 2>&1 || exit 1
+echo 'from the rebase branch' > "$SCRATCH/race-rb/conflict.txt"
+git -C "$SCRATCH/race-rb" add conflict.txt &&
+    git -C "$SCRATCH/race-rb" commit -qm "race-rb: add conflict.txt" || exit 1
+echo 'from the other worktree' > "$SCRATCH/race-wt/conflict.txt"
+git -C "$SCRATCH/race-wt" add conflict.txt &&
+    git -C "$SCRATCH/race-wt" commit -qm "race-wt: add conflict.txt" || exit 1
+# A second commit past main: a bisect over main..race-wt then has two commits
+# to weigh, so it checks one out and detaches HEAD (one commit would let it
+# name the bad commit at once and leave HEAD on the branch).
+echo 'one more' > "$SCRATCH/race-wt/more.txt"
+git -C "$SCRATCH/race-wt" add more.txt && git -C "$SCRATCH/race-wt" commit -qm "race-wt: add more.txt" || exit 1
+git -C "$SCRATCH/race-rb" rebase race-wt >/dev/null 2>&1
+RB_GITDIR="$(git -C "$SCRATCH/race-rb" rev-parse --absolute-git-dir)"
+assert_eq "fixture: a rebase on race-rb is in progress in the linked worktree" \
+    "refs/heads/race-rb" "$(cat "$RB_GITDIR/rebase-merge/head-name" 2>/dev/null)"
+RACE_RB_IDS="$(doc_resolve "$RACE" race-rb main)" || exit 1
+assert_prune_keeps "$RACE" race-rb "$RACE_RB_IDS" -D "KEEP race-rb: a rebase on it is in progress" \
+    "a branch under an in-progress rebase in a linked worktree is kept"
+if git -C "$RACE" branch -D race-rb >/dev/null 2>&1; then
+    no "parity: git branch -D refuses the branch of a rebasing worktree" "git branch -D deleted it"
+else
+    ok "parity: git branch -D refuses the branch of a rebasing worktree"
+fi
+git -C "$SCRATCH/race-rb" rebase --abort >/dev/null 2>&1 || exit 1
+git -C "$SCRATCH/race-rb" checkout -q --detach || exit 1
+if result="$(doc_prune "$RACE" race-rb "$RACE_RB_IDS" -D 2>&1)"; then
+    assert_contains "the finished rebase no longer holds the branch" "$result" "DELETED race-rb"
+else
+    no "the finished rebase no longer holds the branch" "$result"
+fi
+git -C "$RACE" checkout -q -b race-rb-main main || exit 1
+echo 'from the main worktree' > "$RACE/conflict.txt"
+git -C "$RACE" add conflict.txt && git -C "$RACE" commit -qm "race-rb-main: add conflict.txt" || exit 1
+git -C "$RACE" rebase race-wt >/dev/null 2>&1
+assert_eq "fixture: a rebase on race-rb-main is in progress in the main worktree" \
+    "refs/heads/race-rb-main" "$(cat "$RACE/.git/rebase-merge/head-name" 2>/dev/null)"
+RACE_RBM_IDS="$(doc_resolve "$RACE" race-rb-main main)" || exit 1
+assert_prune_keeps "$RACE" race-rb-main "$RACE_RBM_IDS" -D "KEEP race-rb-main: a rebase on it is in progress" \
+    "a branch under an in-progress rebase in the main worktree is kept"
+git -C "$RACE" rebase --abort >/dev/null 2>&1 || exit 1
+git -C "$RACE" checkout -q main || exit 1
+git -C "$RACE" branch -D race-rb-main >/dev/null 2>&1 || true
+
+# (i) a bisect in progress on the branch, in either kind of worktree.
+git -C "$SCRATCH/race-rb" checkout -q -b race-bisect main || exit 1
+git -C "$SCRATCH/race-rb" bisect start race-wt main >/dev/null 2>&1
+assert_contains "fixture: a bisect on race-bisect is in progress in the linked worktree" \
+    "$(cat "$RB_GITDIR/BISECT_START" 2>/dev/null)" "race-bisect"
+RACE_BS_IDS="$(doc_resolve "$RACE" race-bisect main)" || exit 1
+assert_prune_keeps "$RACE" race-bisect "$RACE_BS_IDS" -D "KEEP race-bisect: a bisect on it is in progress" \
+    "a branch under an in-progress bisect in a linked worktree is kept"
+if git -C "$RACE" branch -D race-bisect >/dev/null 2>&1; then
+    no "parity: git branch -D refuses the branch of a bisecting worktree" "git branch -D deleted it"
+else
+    ok "parity: git branch -D refuses the branch of a bisecting worktree"
+fi
+git -C "$SCRATCH/race-rb" bisect reset >/dev/null 2>&1 || exit 1
+git -C "$SCRATCH/race-rb" checkout -q --detach || exit 1
+if result="$(doc_prune "$RACE" race-bisect "$RACE_BS_IDS" -D 2>&1)"; then
+    assert_contains "the finished bisect no longer holds the branch" "$result" "DELETED race-bisect"
+else
+    no "the finished bisect no longer holds the branch" "$result"
+fi
+git -C "$RACE" checkout -q -b race-bs-main main || exit 1
+git -C "$RACE" bisect start race-wt main >/dev/null 2>&1
+assert_contains "fixture: a bisect on race-bs-main is in progress in the main worktree" \
+    "$(cat "$RACE/.git/BISECT_START" 2>/dev/null)" "race-bs-main"
+assert_prune_keeps "$RACE" race-bs-main "$(doc_resolve "$RACE" race-bs-main main)" -D \
+    "KEEP race-bs-main: a bisect on it is in progress" \
+    "a branch under an in-progress bisect in the main worktree is kept"
+git -C "$RACE" bisect reset >/dev/null 2>&1 || exit 1
+git -C "$RACE" checkout -q main || exit 1
+# (j) an inventory that cannot be completed. git worktree list exits 0 while
+#     leaving out, or not describing, what it cannot read.
+git -C "$RACE" worktree add -q -b race-hidden "$SCRATCH/race-hidden" main >/dev/null 2>&1 || exit 1
+git -C "$RACE" branch race-spare main || exit 1
+hidden_ids=$(doc_resolve "$RACE" race-hidden main) || exit 1
+spare_ids=$(doc_resolve "$RACE" race-spare main) || exit 1
+hidden_gitdir=$(git -C "$SCRATCH/race-hidden" rev-parse --absolute-git-dir) || exit 1
+if [ "$(id -u)" -ne 0 ]; then
+    for case_ in "${hidden_gitdir%/*}|111|cannot read the linked worktree directory" \
+        "$hidden_gitdir|000|cannot inspect a worktree git dir" \
+        "$hidden_gitdir/HEAD|000|cannot read a worktree HEAD" \
+        "$hidden_gitdir/gitdir|000|incomplete worktree inventory"; do
+        IFS='|' read -r path mode reason <<< "$case_"
+        chmod "$mode" "$path" || exit 1
+        assert_prune_keeps "$RACE" race-hidden "$hidden_ids" -d "KEEP race-hidden: unverifiable: $reason" \
+            "keeps a checked-out branch: $reason"
+        chmod u+rwx "$path" || exit 1
+    done
+    assert_eq 'the hidden worktree still resolves HEAD' "${hidden_ids%% *}" \
+        "$(git -C "$SCRATCH/race-hidden" rev-parse --verify HEAD 2>/dev/null)"
+
+    git -C "$SCRATCH/race-hidden" switch -q --detach || exit 1
+    mkdir "$hidden_gitdir/rebase-merge" &&
+        echo refs/heads/race-spare > "$hidden_gitdir/rebase-merge/head-name" &&
+        chmod 600 "$hidden_gitdir/rebase-merge" || exit 1
+    assert_prune_keeps "$RACE" race-spare "$spare_ids" -d \
+        'KEEP race-spare: unverifiable: cannot inspect worktree state (rebase-merge)' \
+        'an inaccessible rebase state directory keeps the branch'
+    chmod 700 "$hidden_gitdir/rebase-merge" && rm -r "$hidden_gitdir/rebase-merge" || exit 1
+fi
+
+# A listing that succeeds but omits a worktree, independent of permissions.
+mkdir "$SCRATCH/short-list" || exit 1
+cat > "$SCRATCH/short-list/git" <<SHIM
+#!/bin/sh
+if [ "\$1 \$2" = 'worktree list' ]; then
+    printf 'worktree /elsewhere\nHEAD 0\ndetached\n\n'
+    exit 0
+fi
+exec "$SCRATCH/doc-bin/git" "\$@"
+SHIM
+chmod +x "$SCRATCH/short-list/git"
+block=$(doc_block_after 'Then delete the branches') || exit 1
+common=$(cd "$RACE/.git" && pwd -P) || exit 1
+short_block="PATH=\"$SCRATCH/short-list:\$PATH\"
+${block//<delete-flag>/-d}"
+if result=$(REPO_PRUNE_WORKTREE_SCOPE="$common" doc_probe "$RACE" race-spare "$spare_ids" "$short_block" 2>&1); then
+    no 'a successful but incomplete listing keeps the branch' "$result"
+else
+    assert_contains 'a successful but incomplete listing keeps the branch' "$result" \
+        'KEEP race-spare: unverifiable: incomplete worktree inventory'
+fi
+
+# (k) a checkout through a symbolic branch is listed under its target.
+git -C "$RACE" symbolic-ref refs/heads/race-alias refs/heads/race-spare || exit 1
+git -C "$SCRATCH/race-hidden" switch -q race-alias || exit 1
+alias_ids=$(doc_resolve "$RACE" race-alias main) || exit 1
+assert_prune_keeps "$RACE" race-alias "$alias_ids" -d 'KEEP race-alias: unverifiable: a symbolic ref' \
+    'a checked-out symbolic branch is kept'
+assert_eq 'the worktree on the symbolic branch still resolves HEAD' "${alias_ids%% *}" \
+    "$(git -C "$SCRATCH/race-hidden" rev-parse --verify HEAD 2>/dev/null)"
+git -C "$RACE" worktree remove --force "$SCRATCH/race-hidden" || exit 1
+git -C "$RACE" symbolic-ref -d refs/heads/race-alias || exit 1
+
+git -C "$RACE" worktree remove --force "$SCRATCH/race-rb" >/dev/null 2>&1 || true
+git -C "$RACE" worktree remove --force "$SCRATCH/race-wt" >/dev/null 2>&1 || true
+
+# A paused rebase can reserve branches other than the one it started on.
+if [[ $(git rebase -h 2>&1) == *update-refs* ]]; then
+    stack="$SCRATCH/race-stack"
+    git -C "$RACE" worktree add -q -b race-stack "$stack" main || exit 1
+    git -C "$stack" commit --allow-empty -qm 'first stack commit' || exit 1
+    git -C "$stack" branch race-pending-update || exit 1
+    git -C "$stack" commit --allow-empty -qm 'second stack commit' || exit 1
+    cat > "$SCRATCH/pause-rebase" <<'SH'
+#!/bin/sh
+{ printf 'break\n'; cat "$1"; } > "$1.pause" && mv "$1.pause" "$1"
+SH
+    chmod +x "$SCRATCH/pause-rebase"
+    GIT_SEQUENCE_EDITOR="$SCRATCH/pause-rebase" \
+        git -C "$stack" rebase -i --update-refs main >/dev/null 2>&1 || exit 1
+    stack_gitdir=$(git -C "$stack" rev-parse --absolute-git-dir) || exit 1
+    assert_contains 'fixture: the rebase registered a different branch for updating' \
+        "$(cat "$stack_gitdir/rebase-merge/update-refs")" 'refs/heads/race-pending-update'
+    pending_ids=$(doc_resolve "$RACE" race-pending-update main) || exit 1
+    assert_prune_keeps "$RACE" race-pending-update "$pending_ids" -D \
+        'KEEP race-pending-update: a rebase will update it' 'keeps a pending --update-refs target'
+    assert_eq 'the pending ref still points at its original commit' "${pending_ids%% *}" \
+        "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-pending-update)"
+    cat > "$SCRATCH/fail-inspection/cat" <<'SH'
+#!/bin/sh
+case "$1" in */rebase-merge/update-refs) exit 1 ;; esac
+exec /bin/cat "$@"
+SH
+    chmod +x "$SCRATCH/fail-inspection/cat"
+    PATH="$SCRATCH/fail-inspection:$PATH" assert_prune_keeps "$RACE" race-pending-update "$pending_ids" -D \
+        'cannot read worktree state (rebase-merge/update-refs)' 'an unreadable pending-ref list keeps the branch'
+    rm "$SCRATCH/fail-inspection/cat"
+    PATH="$SCRATCH/fail-inspection:$PATH" assert_prune_keeps "$RACE" race-pending-update "$pending_ids" -D \
+        'KEEP race-pending-update:' 'a failed matcher cannot delete a pending --update-refs target'
+    assert_eq 'the pending ref survives the matcher error' "${pending_ids%% *}" \
+        "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-pending-update 2>/dev/null)"
+    git -C "$RACE" show-ref --verify --quiet refs/heads/race-pending-update ||
+        git -C "$RACE" update-ref refs/heads/race-pending-update "${pending_ids%% *}" '' || exit 1
+    git -C "$stack" rebase --abort || exit 1
+    git -C "$RACE" worktree remove "$stack" || exit 1
+fi
+
+# The filter pauses a real switch while HEAD is still detached and the index
+# lock is held. The switch must be able to finish with a resolvable HEAD.
+git -C "$RACE" worktree add -q --detach "$SCRATCH/race-switch" main || exit 1
+printf '%s\n' 'switch-only.txt filter=pause-switch' > "$RACE/.gitattributes"
+printf '%s\n' 'file to check out' > "$RACE/switch-only.txt"
+git -C "$RACE" add .gitattributes switch-only.txt && git -C "$RACE" commit -qm 'checkout filter fixture' || exit 1
+git -C "$RACE" branch race-switch main || exit 1
+switch_ids=$(doc_resolve "$RACE" race-switch main) || exit 1
+cat > "$SCRATCH/pause-switch" <<'SH'
+#!/bin/sh
+touch "$SWITCH_GATE.ready" || exit 1
+attempts=0
+until [ -e "$SWITCH_GATE.release" ]; do
+    [ "$attempts" -lt 400 ] || exit 1
+    sleep 0.1
+    attempts=$((attempts + 1))
+done
+exec cat
+SH
+chmod +x "$SCRATCH/pause-switch"
+git -C "$RACE" config filter.pause-switch.smudge "\"$SCRATCH/pause-switch\"" &&
+    git -C "$RACE" config filter.pause-switch.required true || exit 1
+SWITCH_GATE="$SCRATCH/race-switch-gate" git -C "$SCRATCH/race-switch" switch race-switch > "$SCRATCH/switch.log" 2>&1 &
+switch_pid=$!
+for ((attempts = 0; attempts < 200; attempts++)); do
+    [ ! -e "$SCRATCH/race-switch-gate.ready" ] || break
+    sleep 0.05
+done
+if [ -e "$SCRATCH/race-switch-gate.ready" ]; then
+    assert_eq 'fixture: the switching worktree has not published HEAD yet' '' \
+        "$(git -C "$SCRATCH/race-switch" symbolic-ref -q HEAD)"
+    assert_prune_keeps "$RACE" race-switch "$switch_ids" -d \
+        'KEEP race-switch: unverifiable: a worktree index is locked' 'keeps a branch during an ongoing switch'
+else
+    no 'fixture: switch reached its checkout filter' "$(cat "$SCRATCH/switch.log")"
+fi
+touch "$SCRATCH/race-switch-gate.release" || exit 1
+if wait "$switch_pid"; then
+    ok 'the overlapping switch completed'
+else
+    no 'the overlapping switch completed' "$(cat "$SCRATCH/switch.log")"
+fi
+assert_eq 'the overlapping switch still resolves HEAD to the branch tip' "${switch_ids%% *}" \
+    "$(git -C "$SCRATCH/race-switch" rev-parse --verify HEAD 2>/dev/null)"
+git -C "$RACE" worktree remove --force "$SCRATCH/race-switch" || exit 1
+git -C "$RACE" config --remove-section filter.pause-switch || exit 1
+
+# After committing the index Git runs the hook before it publishes HEAD.
+# Switch between different trees so Git must write the new index.
+git -C "$RACE" worktree add -q --detach "$SCRATCH/hook-switch" main^ || exit 1
+git -C "$RACE" branch race-hook main || exit 1
+hook_ids=$(doc_resolve "$RACE" race-hook main) || exit 1
+mkdir "$SCRATCH/switch-hooks" || exit 1
+cp "$SCRATCH/pause-switch" "$SCRATCH/switch-hooks/post-index-change" || exit 1
+common=$(cd "$RACE" && cd "$(git rev-parse --git-common-dir)" && pwd -P) || exit 1
+writer_lock="$common/repo-worktree-write.lock"
+for access in unmanaged coordinated; do
+    gate="$SCRATCH/hook-gate-$access"
+    (
+        if [ "$access" = coordinated ]; then
+            mkdir "$writer_lock" || exit 1
+            trap 'rmdir "$writer_lock"' EXIT
+        fi
+        SWITCH_GATE="$gate" git -C "$SCRATCH/hook-switch" -c core.hooksPath="$SCRATCH/switch-hooks" \
+            switch race-hook </dev/null
+    ) >"$gate.log" 2>&1 &
+    switch_pid=$!
+    for ((attempts = 0; attempts < 200; attempts++)); do
+        [ ! -e "$gate.ready" ] || break
+        sleep 0.05
+    done
+    if [ -e "$gate.ready" ]; then
+        switch_dir=$(git -C "$SCRATCH/hook-switch" rev-parse --absolute-git-dir) || exit 1
+        [ ! -e "$switch_dir/index.lock" ] || no 'fixture: the switch released index.lock' 'index is locked'
+        assert_eq "$access: post-index-change runs before HEAD publication" '' \
+            "$(git -C "$SCRATCH/hook-switch" symbolic-ref -q HEAD)"
+        if [ "$access" = unmanaged ]; then
+            REPO_PRUNE_WORKTREE_SCOPE= assert_prune_keeps "$RACE" race-hook "$hook_ids" -d \
+                'exclusive access to all worktrees is not established' 'unmanaged switch retains its target'
+        else
+            assert_prune_keeps "$RACE" race-hook "$hook_ids" -d 'worktree writer active' \
+                'coordinated switch retains its target through HEAD publication'
+            [ -d "$writer_lock" ] || no 'prune leaves the active writer lock in place' 'lock removed'
+        fi
+    else
+        no "$access: switch reached post-index-change" "$(cat "$gate.log")"
+    fi
+    touch "$gate.release" || exit 1
+    wait "$switch_pid" || no "$access: switch exits successfully" "$(cat "$gate.log")"
+    assert_eq "$access: the delayed switch publishes the requested branch" 'refs/heads/race-hook' \
+        "$(git -C "$SCRATCH/hook-switch" symbolic-ref HEAD)"
+    assert_eq "$access: HEAD resolves after the post-index-change hook returns" "${hook_ids%% *}" \
+        "$(git -C "$SCRATCH/hook-switch" rev-parse --verify HEAD 2>/dev/null)"
+    git -C "$SCRATCH/hook-switch" switch -q --detach main^ || exit 1
+done
+git -C "$RACE" worktree remove "$SCRATCH/hook-switch" || exit 1
+REPO_PRUNE_WORKTREE_SCOPE="$SCRATCH/other-clone/.git" assert_prune_keeps "$RACE" race-hook "$hook_ids" -d \
+    'exclusive access to all worktrees is not established' 'a different clone cannot authorize pruning here'
+if result=$(doc_prune "$RACE" race-hook "$hook_ids" -d 2>&1); then
+    assert_contains 'the same candidate can be pruned after the writer finishes' "$result" 'DELETED race-hook '
+else
+    no 'the same candidate can be pruned after the writer finishes' "$result"
+fi
+
+# Try the reverse ordering. A switch entering after the occupancy check
+# must contend with the locks already held by prune.
+git -C "$RACE" worktree add -q --detach "$SCRATCH/race-switch-after" main || exit 1
+git -C "$RACE" branch race-switch-after main || exit 1
+switch_ids=$(doc_resolve "$RACE" race-switch-after main) || exit 1
+if result=$(SWITCH_BEFORE_DELETE=race-switch-after SWITCH_WORKTREE="$SCRATCH/race-switch-after" \
+    SWITCH_STATUS="$SCRATCH/switch-status" doc_prune "$RACE" race-switch-after "$switch_ids" -d 2>&1); then
+    assert_contains 'prune can delete the unused branch while holding the index locks' \
+        "$result" 'DELETED race-switch-after '
+else
+    no 'prune can delete the unused branch while holding the index locks' "$result"
+fi
+if [ -s "$SCRATCH/switch-status" ] && [ "$(cat "$SCRATCH/switch-status")" != 0 ]; then
+    ok 'a switch cannot acquire the index between the occupancy check and deletion'
+else
+    no 'a switch cannot acquire the index between the occupancy check and deletion' 'switch succeeded or was not attempted'
+fi
+assert_eq 'the refused switch leaves its original HEAD resolvable' "${switch_ids%% *}" \
+    "$(git -C "$SCRATCH/race-switch-after" rev-parse --verify HEAD 2>/dev/null)"
+git -C "$RACE" worktree remove --force "$SCRATCH/race-switch-after" || exit 1
+
+git -C "$RACE" branch race-bad-upstream main || exit 1
+bad_upstream_ids=$(doc_resolve "$RACE" race-bad-upstream main) || exit 1
+git -C "$RACE" config remote.invalid-fetch.url ./unused.git &&
+    git -C "$RACE" config remote.invalid-fetch.fetch '+refs/heads/*:refs/remotes/invalid-fetch/main' || exit 1
+assert_prune_keeps "$RACE" race-bad-upstream "$bad_upstream_ids" -d \
+    'KEEP race-bad-upstream: unverifiable: upstream lookup failed' 'keeps on a failed upstream lookup'
+assert_eq 'an upstream lookup error preserves the ref' "${bad_upstream_ids%% *}" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-bad-upstream)"
+git -C "$RACE" config --remove-section remote.invalid-fetch || exit 1
+
+main_ids=$(doc_resolve "$RACE" main main) || exit 1
+git -C "$RACE" branch race-replaced main || exit 1
+result=$(RECREATE_AFTER_DELETE=race-replaced doc_prune "$RACE" race-replaced "$main_ids" -D 2>&1)
+assert_eq 'a recreated branch returns the partial exit status' 2 "$?"
+assert_contains 'a recreated branch is reported as a partial result' "$result" 'PARTIAL race-replaced:'
+assert_eq 'the replacement ref still resolves' "${main_ids%% *}" \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-replaced)"
+assert_eq 'the recreated branch keeps the new upstream, even at the same tip' 'refs/heads/main' \
+    "$(git -C "$RACE" config branch.race-replaced.merge)"
+
+git -C "$RACE" branch --track race-cleanup main >/dev/null || exit 1
+config_lock="$(git -C "$RACE" rev-parse --absolute-git-dir)/config.lock"
+: > "$config_lock" || exit 1
+result=$(doc_prune "$RACE" race-cleanup "$main_ids" -D 2>&1)
+assert_eq 'config lock failure returns the partial exit status' 2 "$?"
+assert_contains 'config lock failure is reported as a partial result' "$result" 'PARTIAL race-cleanup:'
+assert_not_contains 'partial cleanup has no DELETED success line' "$result" 'DELETED race-cleanup '
+assert_eq 'the ref was removed despite failed cleanup' '' \
+    "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-cleanup 2>/dev/null)"
+assert_eq 'failed cleanup leaves the config intact' 'refs/heads/main' \
+    "$(git -C "$RACE" config branch.race-cleanup.merge)"
+rm -f "$config_lock"
+
+git -C "$RACE" branch --track race-cleanup-guard main >/dev/null || exit 1
+if result=$(RECREATE_DURING_CLEANUP=race-cleanup-guard RECREATE_STATUS="$SCRATCH/recreate-status" \
+    doc_prune "$RACE" race-cleanup-guard "$main_ids" -D 2>&1); then
+    assert_contains 'uncontended config cleanup succeeds' "$result" 'DELETED race-cleanup-guard '
+else
+    no 'uncontended config cleanup succeeds' "$result"
+fi
+if [ -s "$SCRATCH/recreate-status" ] && [ "$(cat "$SCRATCH/recreate-status")" != 0 ]; then
+    ok 'a creator cannot reuse the branch name during config cleanup'
+else
+    no 'a creator cannot reuse the branch name during config cleanup' 'creation succeeded or was not attempted'
+fi
+if git -C "$RACE" branch --track race-cleanup-guard main >/dev/null; then
+    ok 'the ref lock is released after config cleanup'
+else
+    no 'the ref lock is released after config cleanup' 'the branch name could not be reused'
+fi
+
+# Worktree config may live in the main gitdir or in a different linked
+# worktree. Recreating the name makes these settings effective again.
+git -C "$RACE" config extensions.worktreeConfig true || exit 1
+git -C "$RACE" worktree add -q --detach "$SCRATCH/config-wt" main || exit 1
+for config_tree in "$RACE" "$SCRATCH/config-wt"; do
+    git -C "$RACE" branch --track race-wt-config main >/dev/null || exit 1
+    git -C "$config_tree" config --worktree branch.race-wt-config.remote upstream || exit 1
+    result=$(doc_prune "$RACE" race-wt-config "$main_ids" -d 2>&1)
+    assert_eq 'surviving worktree config returns the partial exit status' 2 "$?"
+    assert_contains 'prune identifies surviving worktree config' "$result" 'PARTIAL race-wt-config:'
+    assert_not_contains 'worktree config precludes a DELETED success line' "$result" 'DELETED race-wt-config '
+    assert_eq 'the ref was removed before checking for surviving config' '' \
+        "$(git -C "$RACE" show-ref --verify --hash refs/heads/race-wt-config 2>/dev/null)"
+    assert_eq 'worktree-specific settings remain available for inspection' upstream \
+        "$(git -C "$config_tree" config --worktree branch.race-wt-config.remote)"
+    git -C "$config_tree" config --worktree --remove-section branch.race-wt-config || exit 1
+done
+git -C "$RACE" worktree remove "$SCRATCH/config-wt" || exit 1
 
 # run_doc_arm_4b <gh-answer> <resolved tip>: source the block in a fresh shell with
 # `gh` standing in for the real one. The answers model stdout, stderr and
@@ -2067,6 +2824,14 @@ assert_contains "branches.md lists branch names from the full ref, not the short
     "$MD" "git for-each-ref --shell --format='branch=%(refname:lstrip=2)' refs/heads/"
 assert_contains "branches.md says why the shortened name is not used" \
     "$MD" '`heads/<name>`'
+
+# The regression cases execute the deletion block. Pin the guide's reporting
+# contract and the remaining concurrency limit, which callers read as prose.
+assert_not_contains "branches.md no longer deletes by name" "$MD" 'git branch <delete-flag>'
+assert_contains "branches.md tells the operator what PARTIAL means" \
+    "$FLAT_MD" 'A `PARTIAL` result means the reviewed ref was deleted and config cleanup could not finish safely.'
+assert_contains "branches.md documents the writer exclusion boundary" \
+    "$FLAT_MD" 'before starting Git'
 
 # repo#103: every forge read in this file goes through REST. `gh pr list` and
 # `gh issue view --json` are GraphQL-backed, and a rate-limited lookup here costs
