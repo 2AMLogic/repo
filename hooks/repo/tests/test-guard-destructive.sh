@@ -2662,6 +2662,27 @@ _rm1624_nocwd 'rm -rf /tmp/a /tmp/b /opt' /opt
 # A literal absolute cd establishes the directory without a payload cwd.
 _rm1624_nocwd 'cd / && rm -rf usr' /usr
 
+# ---- Launcher directory, else after a cd condition, argument assignments,
+# command dispatch. ----
+assert_allow "rm-scope #1624: env -C moves the child back into the checkout" \
+    "cd /usr && env -C $REPO_ROOT rm -f local.note" "$REPO_ROOT"
+assert_allow "rm-scope #1624: env --chdir= moves the child back into the checkout" \
+    "cd /usr && env --chdir=$REPO_ROOT rm -f local.note" "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: env -C outside the checkout is judged there" \
+    'env -C /usr rm -f local.note' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: env -C does not move the parent shell" \
+    "cd /usr && env -C $REPO_ROOT true; rm -f local.note" "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: else after a cd condition is not judged at the old directory" \
+    "cd /usr; if cd $REPO_ROOT || exit; test -f missing.flag; then :; else rm -f local.note; fi" "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: else after a condition without a cd keeps the directory" \
+    'cd /usr; if test -f missing.flag; then :; else rm -f local.note; fi' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: a HOME= argument is not a binding" \
+    "HOME=$REPO_ROOT; clean() { cd && rm -f local.note; } && clean HOME=/usr" "$REPO_ROOT"
+assert_allow "rm-scope #1624: command printf does not replay a function named printf" \
+    'printf() { cd /usr && rm -f local.note; }; command printf ok' "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: a plain call of a function named printf is replayed" \
+    'printf() { cd /usr && rm -f local.note; } && printf ok' "$REPO_ROOT" rm-scope-outside-repo
+
 # =========================================================================
 echo -e "${YELLOW}--- rm-scope: a quoted rm flag, a backslash in the rm word, an env -S payload and a line continuation (#1577) ---${NC}"
 # =========================================================================

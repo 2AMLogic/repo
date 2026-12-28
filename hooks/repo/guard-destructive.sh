@@ -8402,8 +8402,14 @@ extract_rm_targets() {
         for (k = BL_N; k >= 1; k--) if (BL_T[k] == type) return k
         return 0
     }
-    function rm_block_open(type) { BL_N++; BL_T[BL_N] = type; BL_CWD[BL_N] = curcwd; BL_EP[BL_N] = rm_epoch }
-    function rm_block_start(type,   k) { k = rm_block_find(type); curcwd = (k ? BL_CWD[k] : UNK) }
+    function rm_block_open(type) { BL_N++; BL_T[BL_N] = type; BL_CWD[BL_N] = curcwd; BL_EP[BL_N] = BL_CEP[BL_N] = rm_epoch }
+    function rm_block_start(type,   k) { k = rm_block_find(type); curcwd = (k ? BL_CWD[k] : UNK); if (k) BL_CEP[k] = rm_epoch }
+    # then: after a condition that changed directory, where a later elif / else
+    # starts depends on how the condition failed.
+    function rm_block_then(   k) {
+        k = rm_block_find("if")
+        if (k && BL_CEP[k] != rm_epoch) BL_CWD[k] = UNK
+    }
     function rm_block_close(type,   k) {
         k = rm_block_find(type)
         if (!k) { curcwd = UNK; return }
@@ -8476,7 +8482,7 @@ extract_rm_targets() {
         for (k = 1; k <= tm; k++) {
             t = TT[k]
             if (t ~ /\$\{(HOME|CDPATH):?=/) { henv = ""; cdp = 1 }
-            if (t ~ /^(HOME|CDPATH)\+?=/) {
+            if ((decl || k < cmd_at) && t ~ /^(HOME|CDPATH)\+?=/) {
                 eq = index(t, "=")
                 name = substr(t, 1, eq - 1)
                 val = substr(t, eq + 1)
@@ -8613,6 +8619,7 @@ extract_rm_targets() {
             }
             if (t == "done") { rm_block_close("loop"); j++; continue }
             if (t == "esac") { rm_block_close("case"); j++; continue }
+            if (t == "then") rm_block_then()
             if (t == "then" || t == "do" || t == "time") {
                 j++
                 if (t == "time" && toks[j] == "-p") j++
@@ -8633,12 +8640,44 @@ extract_rm_targets() {
         if (j > m) { pending_func = isfunc; pending_name = fname }
         return j
     }
+    # rm_childdir -- the directory set the command of this segment runs in: c,
+    # moved by env -C / sudo -D. Only the child moves, never the shell.
+    function rm_childdir(c,   k, o, raw, base, mode, d, unk) {
+        if (NB < 1) return c
+        base = cmdword_static(BT[1])
+        sub(/.*\//, "", base)
+        if (base !~ /^(env|sudo|nice|nohup|exec|timeout|stdbuf|setsid|ionice)$/) return c
+        for (k = 1; k <= NB; k++) {
+            raw = BT[k]
+            o = cmdword_static(raw)
+            unk = CMDW_UNKNOWN
+            base = o
+            sub(/.*\//, "", base)
+            if (base == "rm") break
+            if (base == "env" || base == "sudo") { mode = base; continue }
+            if (mode == "") continue
+            if (o == "--chdir" || (mode == "env" && o ~ /^-[i0v]*C$/) || (mode == "sudo" && o == "-D"))
+                d = static_path_word(BT[++k], henv)
+            else if (o ~ /^--chdir=/ || (mode == "env" && o ~ /^-[i0v]*C./) || (mode == "sudo" && o ~ /^-D./)) {
+                d = o
+                if (!sub(/^--chdir=/, "", d)) sub(/^-[i0v]*[CD]/, "", d)
+                if (unk) d = UNK
+            } else continue
+            if (d == UNK || d == "") c = UNK
+            else {
+                c = (d ~ /^\//) ? d : rm_join(c, d)
+                # chdir(2) is physical.
+                if (c ~ /^\//) c = rm_phys(c, 1)
+            }
+        }
+        return c
+    }
     # rm_track -- one logical segment: kind is the separator kind before it,
     # seg its raw text (flow_begin reads it) and tseg its text without the
     # comment tail. Leaves segcwd set to the directory the rm operands of
     # this segment are judged against, and segrec / segrel / segval set when
     # they are to be recorded for a function instead.
-    function rm_track(kind, seg, tseg,    j, k, nb, ne, cls, ev, fi, f0) {
+    function rm_track(kind, seg, tseg,    j, k, nb, ne, cls, ev, fi, f0, eff) {
         if (flow_begin(kind, seg)) { curcwd = UNK; pend = ""; pendboth = 0 }
         # A new list runs whether or not the && chain before it did.
         if (tseg !~ /^[ \t]*$/ && (FL_EFF == "N" || FL_EFF == "S") && pend != "") {
@@ -8664,7 +8703,7 @@ extract_rm_targets() {
         tm = shell_words(tseg, TT, 0, kinds, 1)
         rm_redirs(TT, tm)
         tm = rm_drop_redirs(TT, tm)
-        j = rm_prefix(TT, tm)
+        j = cmd_at = rm_prefix(TT, tm)
         fi = rm_fnest()
         nb = 0
         ne = 0
@@ -8680,7 +8719,7 @@ extract_rm_targets() {
         NB = nb - j + 1
         if (NB >= 1) {
             cls = cmdword_static(BT[1])
-            if (cls == "cd" || cls == "pushd" || cls == "popd" || cls == "eval" || cls == "source" || cls == "." || (cls in FN_MOVES))
+            if (cls == "cd" || cls == "pushd" || cls == "popd" || cls == "eval" || cls == "source" || cls == "." || (!rm_bypass && (cls in FN_MOVES)))
                 rm_note_move()
             unread = CMDW_UNKNOWN
         }
@@ -8697,27 +8736,28 @@ extract_rm_targets() {
                 curcwd = UNK
             }
             else {
-                if (cls in FN_N) {
+                if (!rm_bypass && (cls in FN_N)) {
                     if (fi == 0) rm_call(cls)
                     else for (k = 1; k <= FN_N[cls]; k++) FN_MISS[cls, k] = 1
                 }
-                if (fi == 0 && (cls in FN_MOVES)) {
+                if (fi == 0 && !rm_bypass && (cls in FN_MOVES)) {
                     rm_epoch++
                     flow_cd(FL_EFF, "")
                     curcwd = UNK
                 }
             }
         }
+        eff = rm_childdir(curcwd)
         if (fi >= 1) {
             # Inside a body: the caller reads the operand as it always did.
             # A directly enclosing top-level function records it instead,
             # unless an if/loop/case of the body stands over it.
-            if (fi == 1 && BL_N == SC_BLK[1] && rm_known(curcwd)) {
+            if (fi == 1 && BL_N == SC_BLK[1] && rm_known(eff)) {
                 segrec = 1
-                segrel = rm_ishome(curcwd) ? 2 : rm_isrel(curcwd) ? 1 : 0
-                segval = segrel ? substr(curcwd, 5) : curcwd
+                segrel = rm_ishome(eff) ? 2 : rm_isrel(eff) ? 1 : 0
+                segval = segrel ? substr(eff, 5) : eff
             }
-        } else segcwd = (curcwd ~ /^\//) ? rm_record(curcwd) : ""
+        } else segcwd = (eff ~ /^\//) ? rm_record(eff) : ""
         for (k = 1; k <= ne; k++) {
             if (ev[k] == "(") rm_push("S", "")
             else rm_close(")")
