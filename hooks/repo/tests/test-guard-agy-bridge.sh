@@ -1187,6 +1187,33 @@ assert_contains "preflight reports the linked consumer's unignored note" "$LINK_
     "check 4: .claude/handoff.md is not gitignored"
 printf '.claude/handoff.md\n' > "$T_L1/.gitignore"
 
+# A host-only upgrade leaves the consumer's wiring as an earlier release wrote
+# it, with the agy:SessionStart spelling (#1606).
+cp "$LINK_HOOKS" "$SCRATCH/link-hooks.current"
+jq '."repo-skills-handoff".SessionStart[0].command |= sub("agy:HandoffPointer"; "agy:SessionStart")' \
+    "$SCRATCH/link-hooks.current" >"$LINK_HOOKS"
+OLD_CMD="$(jq -r '."repo-skills-handoff".SessionStart[0].command' "$LINK_HOOKS")"
+assert_contains "the upgrade fixture carries the earlier spelling" "$OLD_CMD" '"$d" agy:SessionStart &&'
+linked_preflight >/dev/null 2>&1
+assert_eq "preflight accepts the earlier managed spelling after a host upgrade" "0" "$?"
+OLD_MSG="$(run_linked_hook "$OLD_CMD" "$START_PAYLOAD" | jq -r '.injectSteps[0].systemMessage.systemMessage // empty')"
+assert_contains "the earlier command still announces the note's path" "$OLD_MSG" "$T_L1/.claude/handoff.md"
+assert_not_contains "the earlier command carries no note text" "$OLD_MSG" "Next: verify linked dispatch"
+# The same wiring on a channel without pointer support still fails.
+LINK_HOOK="$LINK_ROOT6/repo/stable/skills/repo/hooks/session-start-handoff.sh"
+cp "$LINK_HOOK" "$SCRATCH/link-handoff.original"
+chmod u+w "$LINK_HOOK"   # the version tree is read-only
+printf '#!/usr/bin/env bash\nexit 0\n' >"$LINK_HOOK"
+linked_preflight >/dev/null 2>&1
+assert_eq "preflight rejects the earlier spelling on an incompatible channel" "1" "$?"
+cat "$SCRATCH/link-handoff.original" >"$LINK_HOOK"
+chmod u-w "$LINK_HOOK"
+jq '."repo-skills-handoff".SessionStart[0].command |= sub("agy:HandoffPointer"; "agy:Unmanaged")' \
+    "$SCRATCH/link-hooks.current" >"$LINK_HOOKS"
+linked_preflight >/dev/null 2>&1
+assert_eq "preflight rejects an unmanaged dispatcher event" "1" "$?"
+cp "$SCRATCH/link-hooks.current" "$LINK_HOOKS"
+
 LINK_META="$T_L1/.repo/install-metadata.json"
 cp "$LINK_META" "$SCRATCH/link-meta.original"
 printf '{}\n' >>"$LINK_META"

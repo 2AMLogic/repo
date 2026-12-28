@@ -325,22 +325,17 @@ reset actually did — any earlier and it is speculative.
 
 **Where it lives (both halves required):**
 
-1. `.claude/handoff.md`, never committed. Just before writing, run
-   `git check-ignore -q` on it, adding the `.gitignore` entry if missing. If
-   it fails (tracked, or a `!` rule wins), write neither half: say why and give
-   the note in chat.
+1. `.claude/handoff.md`, never committed. First run the destination check in
+   `.claude/skills/repo/references/handoff-runtimes.md` (or the `.agents/`
+   copy), on every runtime. If it fails (the reader would skip the note), write
+   neither half: say why and give the note in chat. Otherwise, just before
+   writing, run `git check-ignore -q` on it, adding the `.gitignore` entry if
+   missing. If it still fails (a `!` rule wins), do the same.
 2. **Claude Code only:** a pointer in the agent's auto-memory index
    (`MEMORY.md` in the memory directory, when one exists): a single line —
    `- Handoff note at .claude/handoff.md — READ FIRST, then delete note + this line.`
-   The memory index is read automatically at session start, but it arrives as
-   passive background context, not an instruction — so the pointer is a
-   *best-effort backup*, not a guarantee the note is read (a live handoff has
-   been observed to slip past it). The mechanism that actively announces the
-   note is the `session-start-handoff.sh` **SessionStart hook** — whose
-   presence and wiring step 0 has already verified rather than assumed —
-   which surfaces the note as session context on startup and resume — the
-   full body inlined when the note is small, a header outline plus an
-   oversize warning when it is large.
+   It arrives as passive context, so it is a *best-effort backup*. The
+   **SessionStart hook** verified in step 0 is what announces the note.
 
 **Both halves are repo-scoped, and that is the point** — a note belongs to the
 repo it was written in, and is invisible from any other one. The cost is that

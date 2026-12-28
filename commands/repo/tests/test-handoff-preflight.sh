@@ -627,9 +627,47 @@ fi
 # step 4 asks git immediately before writing and withholds both halves.
 STEP4_FLAT="$(awk '/^### 4\. / { s = 1 } s && /^\*\*What goes in/ { exit } s' "$HANDOFF" | tr '\n' ' ' | tr -s ' ')"
 assert_matches "step 4 checks the effective ignore rule just before writing" "$STEP4_FLAT" \
-    'Just before writing, run `git check-ignore -q` on it'
+    '[Jj]ust before writing, run `git check-ignore -q` on it'
 assert_matches "step 4 withholds the write for a tracked or overridden note" "$STEP4_FLAT" \
-    'If it fails \(tracked, or a `!` rule wins\), write neither half: say why and give the note in chat'
+    'If it fails \(the reader would skip the note\), write neither half: say why and give the note in chat'
+assert_matches "step 4 runs the destination check before writing, on every runtime" "$STEP4_FLAT" \
+    'First run the destination check in `\.claude/skills/repo/references/handoff-runtimes\.md`.*on every runtime'
+assert_matches "step 4 withholds the write when a later rule wins" "$STEP4_FLAT" \
+    'If it still fails \(a `!` rule wins\), do the same'
+assert_matches "a note given in chat ends with the copy reminder, not the restart block" \
+    "$(tr '\n' ' ' <"$HANDOFF")" 'If step 4 gave the note only in chat.*Only print a restart block after step 4 writes the new note to disk'
+
+# The published destination check against the shipped reader: each destination
+# is checked, then a note is written through it and the hook is asked.
+DEST_BLOCK="$(awk '/^## Destination check/ { s = 1 } s && /^```bash$/ { b = 1; next } b && /^```$/ { exit } b' "$RUNTIMES")"
+if command -v python3 >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && [[ -n "$DEST_BLOCK" ]]; then
+    DEST_TMP="$(mktemp -d)"
+    dest_case() {  # <label> <eligible: yes|no> <setup, run in a fresh repository>
+        local repo="$DEST_TMP/$TOTAL" got=no announced=no out
+        git_fixture_init "$repo" -b main >/dev/null 2>&1
+        repo="$(cd "$repo" && pwd -P)"
+        mkdir -p "$repo/sub"
+        (cd "$repo" && eval "$3") >/dev/null 2>&1
+        (cd "$repo/sub" && bash -c "$DEST_BLOCK") >/dev/null 2>&1 && got=yes
+        assert_eq "destination check: $1" "$2" "$got"
+        mkdir -p "$repo/.claude" 2>/dev/null
+        [[ -d "$repo/.claude/handoff.md" ]] || printf 'next\n' >"$repo/.claude/handoff.md"
+        out="$(jq -nc --arg w "$repo" '{cwd:$w, source:"startup"}' \
+            | env -u LOOM_ROLE -u REPO_HANDOFF_SIBLING_ROOT -u ANTIGRAVITY_AGENT bash "$HOOK" 2>/dev/null)"
+        [[ -z "$out" ]] || announced=yes
+        assert_eq "the shipped reader agrees: $1" "$2" "$announced"
+    }
+    dest_case "no note yet" yes ':'
+    dest_case "an ordinary untracked note" yes 'mkdir .claude && echo old >.claude/handoff.md'
+    dest_case "a symlink to an empty local file" no 'mkdir .claude && : >empty && ln -s ../empty .claude/handoff.md'
+    dest_case "a symlinked .claude/" no 'mkdir real && ln -s real .claude'
+    dest_case "a separately initialized .claude/ checkout" no 'git init -q .claude && echo old >.claude/handoff.md'
+    dest_case "a tracked note" no 'mkdir .claude && echo old >.claude/handoff.md && git add -f .claude/handoff.md'
+    dest_case "a directory at the note" no 'mkdir -p .claude/handoff.md'
+    rm -rf "$DEST_TMP"
+else
+    skip "destination check behaviour" "python3, jq or the published block missing"
+fi
 # The command's own Antigravity bullet calls a non-zero exit a blocking
 # failure; it must also say the printed verdict is not one, or an agent
 # reading only handoff.md stops on "not gitignored" exactly as before. The

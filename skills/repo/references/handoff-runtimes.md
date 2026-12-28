@@ -45,10 +45,13 @@ fi
   if [ -n "$AGY_DISPATCH" ]; then
     AGY_QUOTED="$(jq -nr --arg p "$AGY_DISPATCH" '$p | @sh')" || exit 1
     # Match the installed dispatcher invocation without evaluating hook commands.
-    AGY_PREFIX="d=$AGY_QUOTED"'; if [ -x "$d" ]; then "$d" agy:HandoffPointer && exit 0; fi; '
+    AGY_PREFIX="d=$AGY_QUOTED"'; if [ -x "$d" ]; then "$d" '
+    AGY_SUFFIX=' && exit 0; fi; '
+    # Both managed spellings count: consumers linked by an earlier release keep
+    # agy:SessionStart. The channel must pass the pointer check either way.
     while IFS= read -r c; do
       case "$c" in
-        "$AGY_PREFIX"*)
+        "$AGY_PREFIX"agy:HandoffPointer"$AGY_SUFFIX"* | "$AGY_PREFIX"agy:SessionStart"$AGY_SUFFIX"*)
           (cd .agents && "$AGY_DISPATCH" agy:HandoffPointer --check </dev/null) && exit 0
           ;;
       esac
@@ -111,3 +114,18 @@ even under `--force`.
 |---|---|---|---|---|
 | Antigravity CLI | `Ctrl+D Ctrl+D` or `/exit` | `agy update` | `cd <repo-root> && agy` (`agy -c` resumes) | announced by path and age by the `.agents/hooks.json` SessionStart hook when the reader preflight passes; it passes on none of the note, so the next session reads `.claude/handoff.md` itself. After a forced reader failure, run `cat .claude/handoff.md`. |
 | Codex CLI | `Ctrl+C` or `/exit` | `npm update -g @openai/codex` | `cd <repo-root> && codex` | not announced: `cat .claude/handoff.md` |
+
+## Destination check (step 4, every runtime)
+
+The shipped reader skips a note that git tracks, a symlink or non-file, and a
+note under a symlinked or separately checked-out `.claude/`. A write to such a
+destination succeeds and is never announced. Run this before writing either
+half; a non-zero exit sends the note to chat.
+
+```bash
+(cd "$(git rev-parse --show-toplevel)" && n=.claude/handoff.md &&
+  test ! -L .claude && test ! -L "$n" &&
+  { test ! -e "$n" || { test -f "$n" && test -r "$n"; }; } &&
+  test ! -e .claude/.git && test ! -L .claude/.git &&
+  tracked="$(git --icase-pathspecs ls-files -- "$n")" && test -z "$tracked")
+```
