@@ -2482,6 +2482,30 @@ assert_allow "rm-scope #1624: a call the list separates from the definition keep
 assert_allow "rm-scope #1624: an rm under an if inside the body is not judged at the call" \
     'cd /usr && finish() { if true; then rm -f local-note; fi; } && finish' "$REPO_ROOT"
 
+# ---- A cd that fails, a call that moves, CDPATH (PR #1625 review). ----
+for _sep1624 in ';' $'\n'; do
+    assert_allow "rm-scope #1624: a failed cd keeps the repository cwd (${_sep1624//$'\n'/newline})" \
+        "cd /dev/null${_sep1624} rm -f local.note" "$REPO_ROOT"
+    assert_deny_tag "rm-scope #1624: a failed cd keeps the outside cwd (${_sep1624//$'\n'/newline})" \
+        "cd /usr; cd /dev/null${_sep1624} rm -f local.note" "$REPO_ROOT" rm-scope-outside-repo
+done
+assert_allow "rm-scope #1624: a failed && chain leaves the next list in the repository" \
+    'cd /dev/null && echo a; rm -f local.note' "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: a cd to a missing dir keeps the outside cwd as a candidate" \
+    'cd /usr; cd /tmp/loom-1624-missing; rm -f local.note' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: a call of a function that changes directory drops the caller cwd" \
+    'cd /usr; f() { cd /tmp; }; f; rm -f local.note' "$REPO_ROOT"
+assert_allow "rm-scope #1624: a nested call that changes directory drops the caller cwd" \
+    'cd /usr; f() { cd /tmp; }; g() { f; }; g; rm -f local.note' "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: a subshell cd in a body leaves the caller cwd" \
+    'cd /usr; f() { (cd /tmp); }; f; rm -f local.note' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: a resolved body operand is not judged at the definition" \
+    'cd hooks && f() { rm -f ../local.note; } && f' "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: an uncalled body keeps the hook-cwd verdict" \
+    'f() { rm -f ../local.note; }' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow_env "rm-scope #1624: CDPATH makes a bare relative cd unknown" \
+    "CDPATH=$REPO_ROOT/hooks" 'cd /usr && cd repo && rm -f local.note' "$REPO_ROOT"
+
 # ---- rmScope=off adds no rm-scope denial. ----
 assert_allow_env "rm-scope #1624: rmScope=off: cd outside && rm -rf relative allowed" \
     "LOOM_RM_SCOPE=off" 'cd /opt/vendor && rm -rf important' "$REPO_ROOT"
@@ -2524,12 +2548,14 @@ _rm1624_parser "a cd the scan cannot read leaves the record empty" \
     'cd "$D" && rm -rf x' $'\nx'
 _rm1624_parser "a subshell cd does not outlive the subshell" \
     '(cd /opt/vendor); rm -rf x' $'/repo\nx'
-_rm1624_parser "an rm in a function body is read as before, and again at the call" \
-    'cd /usr && finish() { rm -f local-note; } && finish' $'\nlocal-note\n/usr\nlocal-note'
+_rm1624_parser "a relative rm in a function body is read only at the resolved call" \
+    'cd /usr && finish() { rm -f local-note; } && finish' $'/usr\nlocal-note'
 _rm1624_parser "a call the list separates from the definition is not re-read" \
     'cd /usr && finish() { rm -f local-note; }; finish' $'\nlocal-note'
 _rm1624_parser "an empty hook cwd still pairs every operand with a record" \
-    'cd /opt && rm -rf /usr x' $'\n/usr\n\nx' ""
+    'cd /opt && rm -rf /usr x' $'/opt\n/usr\n/opt\nx' ""
+_rm1624_parser "an empty hook cwd leaves an unproven directory empty" \
+    'rm -rf /usr x' $'\n/usr\n\nx' ""
 rm -rf "$RM1624_DIR"
 
 # A payload with no cwd, or an empty one, must not drop operands: the record
@@ -2556,6 +2582,8 @@ _rm1624_nocwd 'rm -rf /usr /etc' /usr
 _rm1624_nocwd 'rm -rf /etc /usr' /etc
 _rm1624_nocwd 'rm -rf /tmp/a /etc' /etc
 _rm1624_nocwd 'rm -rf /tmp/a /tmp/b /opt' /opt
+# A literal absolute cd establishes the directory without a payload cwd.
+_rm1624_nocwd 'cd / && rm -rf usr' /usr
 
 # =========================================================================
 echo -e "${YELLOW}--- rm-scope: a quoted rm flag, a backslash in the rm word, an env -S payload and a line continuation (#1577) ---${NC}"

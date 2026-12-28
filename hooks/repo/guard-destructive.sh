@@ -8188,13 +8188,26 @@ extract_rm_targets() {
     # loop or case that changed directory leaves it unknown at its close.
     # Comment text is skipped (ml_seginco / ml_segcmt).
     #
+    # A cd that may have failed: joined to the next command by && it gates
+    # the chain, otherwise the next command runs either way. A target that is
+    # there but cannot be entered (cd /dev/null) keeps the prior directory; a
+    # target that is not there yet may be created by the command itself, so
+    # both directories stand and each operand is emitted once per directory.
+    # A directory set is newline-joined in curcwd (checked_path() admits no
+    # newline in a path), so the scope and block stacks carry it unchanged.
+    # With CDPATH set, a relative cd that does not start with . or .. is
+    # unknown. A call of a function that changes directory leaves the caller
+    # cwd unknown.
+    #
     # A function body does not run where it is defined: inside one the
     # tracked directory is SYMBOLIC -- the entry directory of the body plus the
     # relative cds since (REL), an absolute cd (ABS), or unknown. An rm
     # directly in a function defined at the top level of the command is not
     # judged at the definition; it is recorded with that symbolic directory
     # and re-emitted at every later call of the function outside any body,
-    # against the directory standing there. So `cd /usr && finish() { rm -f
+    # against the directory standing there. A relative operand of such a body
+    # is emitted against the hook cwd only when no call resolves it, or some
+    # call of it cannot be resolved (rm_flush). So `cd /usr && finish() { rm -f
     # local-note; } && finish` and `probe() { cd /usr && rm -rf lib; };
     # probe` deny, while a function never called, or one called after
     # `cd /tmp`, adds nothing. An rm under an if/loop/case INSIDE the body is
@@ -8215,9 +8228,54 @@ extract_rm_targets() {
     # rm_epoch counts cds.
     function rm_rel(r) { return "\001REL" r }
     function rm_isrel(c) { return substr(c, 1, 1) == "\001" }
-    function rm_join(c, d) {
-        if (c ~ /^\// || rm_isrel(c)) return c "/" d
-        return UNK
+    function rm_join(c, d,   i, n, M, out) {
+        if (!rm_known(c)) return UNK
+        n = split(c, M, "\n")
+        for (i = 1; i <= n; i++) out = out (i > 1 ? "\n" : "") M[i] "/" d
+        return out
+    }
+    # The union of two directory sets; an unknown side adds nothing.
+    function rm_union(a, b,   i, n, M) {
+        if (!rm_known(a)) return b
+        if (!rm_known(b)) return a
+        n = split(b, M, "\n")
+        for (i = 1; i <= n; i++)
+            if (!index("\n" a "\n", "\n" M[i] "\n")) a = a "\n" M[i]
+        # Chained failing cds can double the set: past a few, give up.
+        return (split(a, M, "\n") > 8) ? UNK : a
+    }
+    # 0 the directory can be entered, 1 the path is there but cannot be, 2
+    # nothing is there (yet). The path goes to test as one quoted argument.
+    function rm_dirstate(d,   q, sq) {
+        if (substr(d, 1, 1) != "/") return 0
+        sq = sprintf("%c", 39)
+        q = d
+        gsub(sq, sq "\\" sq sq, q)
+        q = sq q sq
+        if (system("test -d " q " && test -x " q) == 0) return 0
+        return (system("test -e " q) == 0) ? 1 : 2
+    }
+    # Apply a cd to a known target directory, one prior directory at a time.
+    function rm_enter(d, ka,   i, n, M, t, st, out) {
+        n = split(curcwd, M, "\n")
+        if (n == 0) { n = 1; M[1] = UNK }
+        out = UNK
+        for (i = 1; i <= n; i++) {
+            t = (d ~ /^\//) ? d : rm_join(M[i], d)
+            if (t == UNK) continue
+            st = rm_fnest() ? 0 : rm_dirstate(t)
+            if (st && ka == "A") {
+                # The chain runs only if the cd worked; what follows the
+                # list runs either way (rm_track applies the fallback).
+                pend = rm_union(pend, M[i])
+                if (st == 2) pendboth = 1
+                out = rm_union(out, t)
+            } else {
+                if (st != 1) out = rm_union(out, t)
+                if (st) out = rm_union(out, M[i])
+            }
+        }
+        curcwd = out
     }
     function rm_known(c) { return (c ~ /^\// || rm_isrel(c)) }
     function rm_fnest(   k) {
@@ -8227,15 +8285,19 @@ extract_rm_targets() {
     function rm_push(t, name,   i) {
         SC_N++; SC_TYPE[SC_N] = t; SC_CWD[SC_N] = curcwd; SC_BLK[SC_N] = BL_N
         SC_NAME[SC_N] = name
+        SC_PEND[SC_N] = pend; SC_BOTH[SC_N] = pendboth
         SC_LS[SC_N] = listcwd
         SC_COND[SC_N] = FL_COND; SC_LIST[SC_N] = FL_LISTCD; SC_CARRY[SC_N] = FL_CARRY
         if (t == "F") {
             curcwd = rm_rel(".")
             if (SC_N == 1 && name != "") { FN_LIST[name] = rm_listno; FN_NL[name] = 0 }
+            if (name != "") delete FN_MOVES[name]
             # A redefinition replaces the body this scan recorded.
             if (SC_N == 1 && name != "" && (name in FN_N)) {
+                rm_flush(name)
                 for (i = 1; i <= FN_N[name]; i++) {
                     delete FN_K[name, i]; delete FN_V[name, i]; delete FN_T[name, i]
+                    delete FN_HIT[name, i]; delete FN_MISS[name, i]
                 }
                 delete FN_N[name]
             }
@@ -8257,6 +8319,7 @@ extract_rm_targets() {
             # The outer shell is where the scope left it, whatever its own
             # cds did: the list flags those cds raised go with them.
             curcwd = SC_CWD[SC_N]
+            pend = SC_PEND[SC_N]; pendboth = SC_BOTH[SC_N]
             FL_COND = SC_COND[SC_N]; FL_LISTCD = SC_LIST[SC_N]; FL_CARRY = SC_CARRY[SC_N]
         } else if (SC_LIST[SC_N]) FL_LISTCD = 1
         # ^ A `;` inside a brace group is not the end of the list around it:
@@ -8284,19 +8347,43 @@ extract_rm_targets() {
         d = static_path_word(CDW_ARG, home)
         if (d == UNK) curcwd = UNK
         else if (d == "") { if (!rm_known(curcwd)) curcwd = UNK }
-        else if (d ~ /^\//) curcwd = d
-        else curcwd = rm_join(curcwd, d)
+        else if (cdpath_set && d !~ /^(\/|\.\.?(\/|$))/) curcwd = UNK
+        else rm_enter(d, ka)
     }
-    # rm_call -- a function with recorded operands is called at a known
-    # directory: emit each of them against that directory.
-    function rm_call(name,   i, c) {
-        for (i = 1; i <= FN_N[name]; i++) {
-            if (FN_K[name, i] && (FN_NL[name] || FN_LIST[name] != rm_listno)) continue
-            c = FN_V[name, i]
-            if (FN_K[name, i] && c != ".") c = curcwd "/" c
-            else if (FN_K[name, i]) c = curcwd
-            printf "%s%c%s%c", c, 0, FN_T[name, i], 0
+    # A cd-like command in a function body makes a call of that function move
+    # the caller, unless a subshell stands between the two.
+    function rm_note_move(   k) {
+        for (k = SC_N; k >= 1; k--) {
+            if (SC_TYPE[k] == "S") return
+            if (SC_TYPE[k] != "F") continue
+            if (!SC_SUB[k] && SC_NAME[k] != "") FN_MOVES[SC_NAME[k]] = 1
+            return
         }
+    }
+    # rm_call -- a function with recorded operands is called: emit each of
+    # them against the directory standing at the call, and note the ones this
+    # call cannot resolve.
+    function rm_call(name,   i, k, n, M, c) {
+        for (i = 1; i <= FN_N[name]; i++) {
+            if (FN_K[name, i] && (FN_NL[name] || FN_LIST[name] != rm_listno || curcwd !~ /^\//)) {
+                FN_MISS[name, i] = 1
+                continue
+            }
+            FN_HIT[name, i] = 1
+            if (!FN_K[name, i]) { printf "%s%c%s%c", FN_V[name, i], 0, FN_T[name, i], 0; continue }
+            n = split(curcwd, M, "\n")
+            for (k = 1; k <= n; k++) {
+                c = FN_V[name, i]
+                c = (c == ".") ? M[k] : M[k] "/" c
+                printf "%s%c%s%c", c, 0, FN_T[name, i], 0
+            }
+        }
+    }
+    # The operands of a body that no call resolved, or that some call could
+    # not, keep the reading against the hook cwd.
+    function rm_flush(name,   i) {
+        for (i = 1; i <= FN_N[name]; i++)
+            if (FN_MISS[name, i] || !FN_HIT[name, i]) printf "%c%s%c", 0, FN_T[name, i], 0
     }
     # rm_prefix -- walk the shell constructs that stand in front of the
     # command word of one segment, keeping the scope and block stacks.
@@ -8330,7 +8417,8 @@ extract_rm_targets() {
             if (t == "function") { isfunc = 1; fname = cmdword_static(toks[j + 1]); j += 2; if (toks[j] == "(" && toks[j + 1] == ")") j += 2; continue }
             if (toks[j + 1] == "(" && toks[j + 2] == ")") { isfunc = 1; fname = cmdword_static(t); j += 3; continue }
             if (t == "{" || t == "(") {
-                if (isfunc) rm_push("F", fname); else rm_push(t == "{" ? "B" : "S", "")
+                if (isfunc) { rm_push("F", fname); SC_SUB[SC_N] = (t == "(") }
+                else rm_push(t == "{" ? "B" : "S", "")
                 isfunc = 0
                 fname = ""
                 j++
@@ -8374,12 +8462,18 @@ extract_rm_targets() {
     # this segment are judged against, and segrec / segrel / segval set when
     # they are to be recorded for a function instead.
     function rm_track(kind, seg, tseg,    j, k, nb, ne, cls, ev, fi, f0) {
-        if (flow_begin(kind, seg)) curcwd = UNK
+        if (flow_begin(kind, seg)) { curcwd = UNK; pend = ""; pendboth = 0 }
+        # A new list runs whether or not the && chain before it did.
+        if (tseg !~ /^[ \t]*$/ && (FL_EFF == "N" || FL_EFF == "S") && pend != "") {
+            curcwd = pendboth ? rm_union(curcwd, pend) : pend
+            pend = ""
+            pendboth = 0
+        }
         # The list a `&` backgrounds ran in a subshell: the shell is where
         # that list began. `;`, a newline and `&` begin a list; a pipe stage
         # after a cd in its own list is left unknown (that cd may sit in a
         # stage: `cd X && { echo hi; } | rm -rf important`).
-        if (kind == "B") curcwd = listcwd
+        if (kind == "B") { curcwd = listcwd; pend = ""; pendboth = 0 }
         if (kind == "N" || kind == "S" || kind == "B") listcwd = curcwd
         if (kind == "P" && SC_N == 0 && FL_LISTCD) curcwd = UNK
         # rm_listno numbers the lists of the command outside every function
@@ -8408,6 +8502,8 @@ extract_rm_targets() {
         NB = nb - j + 1
         if (NB >= 1) {
             cls = cmdword_static(BT[1])
+            if (cls == "cd" || cls == "pushd" || cls == "popd" || cls == "eval" || cls == "source" || cls == "." || (cls in FN_MOVES))
+                rm_note_move()
             if (CMDW_UNKNOWN) curcwd = UNK
             else if (cls == "cd") rm_cd(FL_EFF, flow_next_kind(kinds, si, segc))
             else if (cls == "pushd" || cls == "popd" || cls == "eval" || cls == "source" || cls == ".") {
@@ -8415,7 +8511,17 @@ extract_rm_targets() {
                 flow_cd(FL_EFF, "")
                 curcwd = UNK
             }
-            else if (fi == 0 && curcwd ~ /^\// && (cls in FN_N)) rm_call(cls)
+            else {
+                if (cls in FN_N) {
+                    if (fi == 0) rm_call(cls)
+                    else for (k = 1; k <= FN_N[cls]; k++) FN_MISS[cls, k] = 1
+                }
+                if (fi == 0 && (cls in FN_MOVES)) {
+                    rm_epoch++
+                    flow_cd(FL_EFF, "")
+                    curcwd = UNK
+                }
+            }
         }
         if (fi >= 1) {
             # Inside a body: the caller reads the operand as it always did.
@@ -8435,12 +8541,14 @@ extract_rm_targets() {
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         startcwd = ENVIRON["RM_START_CWD"]
-        if (startcwd != "") {
+        if (rm_paired) {
             UNK = unknown_cwd()
+            cdpath_set = (ENVIRON["CDPATH"] != "" || index(buf, "CDPATH") > 0)
             home = ENVIRON["HOME"]
             curcwd = (startcwd ~ /^\//) ? checked_path(startcwd) : UNK
             listcwd = curcwd
             FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
+            pend = ""; pendboth = 0
             SC_N = 0; BL_N = 0; rm_epoch = 0; rm_listno = 0; pending_func = 0; pending_name = ""; rm_neg = 0
         }
         segc = ml_segment(buf, segs)
@@ -8455,19 +8563,19 @@ extract_rm_targets() {
             seg = segs[si]
             kind = kinds[si]
             cmt = 0
-            if (startcwd != "") {
+            if (rm_paired) {
                 if (ml_seginco[si]) cmt = 1
                 else if (ml_segcmt[si]) cmt = ml_segcmt[si] - ml_segbeg[si] + 1
             }
             while (si < segc && kinds[si + 1] == "R") {
                 sep = ml_segsep[si]
                 seg = seg (substr(buf, sep + 1, 1) == ">" ? "" : substr(buf, sep, 1)) segs[++si]
-                if (startcwd != "" && !cmt) {
+                if (rm_paired && !cmt) {
                     if (ml_seginco[si]) cmt = length(seg) - length(segs[si]) + 1
                     else if (ml_segcmt[si]) cmt = length(seg) - length(segs[si]) + (ml_segcmt[si] - ml_segbeg[si] + 1)
                 }
             }
-            if (startcwd != "") rm_track(kind, seg, cmt ? substr(seg, 1, cmt - 1) : seg)
+            if (rm_paired) rm_track(kind, seg, cmt ? substr(seg, 1, cmt - 1) : seg)
             m = shell_words(seg, stoks, 0, kinds, 1)
             m = rm_drop_redirs(stoks, m)
             n = cw_rm_body_words(stoks, m, rt)
@@ -8497,19 +8605,25 @@ extract_rm_targets() {
                 else if (!no_flags && substr(cw_decode(rt[j]), 1, 1) == "-") continue
                 if (rt[j] !~ /^-/) {
                     if (rm_paired) {
-                        if (segrec) {
-                            # An rm in a top-level function body: kept for the
-                            # calls (rm_call), with the symbolic cwd of the body.
+                        # A relative operand in a top-level function body waits
+                        # for the calls (rm_call), with the symbolic cwd of the
+                        # body. An absolute one does not depend on a cwd.
+                        if (segrec && cw_decode(rt[j]) !~ /^[\/~$\140]/) {
                             rn = SC_NAME[1]
                             ri = ++FN_N[rn]
                             FN_K[rn, ri] = segrel; FN_V[rn, ri] = segval; FN_T[rn, ri] = rt[j]
+                            continue
                         }
-                        printf "%s%c", segcwd, 0
+                        # One pair for every directory the rm may run in.
+                        nd = split(segcwd, DIRS, "\n")
+                        for (di = 1; di < nd; di++) printf "%s%c%s%c", DIRS[di], 0, rt[j], 0
+                        printf "%s%c", (nd ? DIRS[nd] : ""), 0
                     }
                     printf "%s%c", rt[j], 0
                 }
             }
         }
+        for (rn in FN_N) rm_flush(rn)
     }'
 }
 
