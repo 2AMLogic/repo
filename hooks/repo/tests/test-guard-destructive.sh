@@ -2387,6 +2387,303 @@ _rm1517_parser "a quoted assignment without env is the command word" \
 rm -rf "$RM1517_DIR"
 
 # =========================================================================
+echo -e "${YELLOW}--- rm-scope: a relative forced rm after cd outside the repository (#1624) ---${NC}"
+# =========================================================================
+#
+# guards.rmScope=repo judges a RELATIVE operand against the directory in
+# effect where the rm runs. The scan used to join it to the hook cwd alone, so
+# `cd /opt/vendor && rm -rf important` read as a delete inside the repository
+# while the absolute form of the same delete denied. extract_rm_targets() now
+# follows the cd commands of the command (a statically known directory only:
+# bare cd and cd ~ are \$HOME) and hands each operand the directory its rm
+# runs in. A directory the scan cannot prove keeps the old verdict: the
+# operand is joined to the hook cwd again. Every deny carries the tag; the
+# reason names the resolved path.
+
+# ---- Deny: the directory is known and outside the repository. ----
+assert_deny_tag "rm-scope #1624: cd outside && rm -rf relative denied" \
+    'cd /opt/vendor && rm -rf important' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_reason_matches "rm-scope #1624: the reason names the resolved path" \
+    'cd /opt/vendor && rm -rf important' 'rm target outside repo scope.*: /opt/vendor/important$'
+assert_deny_tag "rm-scope #1624: cd outside; rm -rf relative denied" \
+    'cd /opt/vendor; rm -rf important' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: cd outside, newline, rm -rf relative denied" \
+    $'cd /opt/vendor\nrm -rf important' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: cd outside && rm -f relative denied" \
+    'cd /opt/vendor && rm -f important' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: subshell (cd outside && rm -rf relative) denied" \
+    '(cd /opt/vendor && rm -rf important)' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: brace group { cd outside && rm -rf relative; } denied" \
+    '{ cd /opt/vendor && rm -rf important; }' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_reason_matches "rm-scope #1624: a .. operand resolves against the cd directory" \
+    'cd /opt/vendor/sub && rm -f ../keep.txt' 'rm target outside repo scope.*: /opt/vendor/keep.txt$'
+assert_deny_tag "rm-scope #1624: cd ~ && rm -rf relative denied (HOME is outside the repo)" \
+    'cd ~ && rm -rf scratch' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: bare cd && rm -rf relative denied (HOME)" \
+    'cd && rm -rf scratch' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: function body cd outside && rm -rf, called, denied" \
+    'probe() { cd /usr && rm -rf lib; }; probe' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: cd outside && finish() { rm -f relative; } && finish denied" \
+    'cd /usr && finish() { rm -f local-note; } && finish' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: two cds, the second relative, then rm -rf" \
+    'cd /opt/vendor && cd sub && rm -rf x' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: a quoted cd directory with a blank" \
+    'cd "/opt/my dir" && rm -f missing-file' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: an assignment in front of the cd" \
+    'X=a cd /usr && rm -rf local-note' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: a trailing comment keeps the tracked directory" \
+    'cd /opt && rm -rf x # clean up' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: a subshell cd that closes before the rm does not count twice" \
+    'cd /usr && finish() { (cd /tmp); rm -f local-note; } && finish' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: the catastrophic floor reads the tracked directory" \
+    'cd / && rm -rf tmp' "$REPO_ROOT" rm-protected-path
+
+# ---- Allow: in the repository, under /tmp, or not statically known. ----
+assert_allow "rm-scope #1624: cd to an in-repo subdir && rm -rf allowed" \
+    'cd build && rm -rf x' "$REPO_ROOT"
+assert_allow "rm-scope #1624: cd to an in-repo subdir && rm -rf ../x allowed (was denied)" \
+    'cd hooks && rm -rf ../x' "$REPO_ROOT"
+assert_allow "rm-scope #1624: cd /tmp && rm -rf allowed (ephemeral)" \
+    'cd /tmp && rm -rf important' "$REPO_ROOT"
+assert_allow "rm-scope #1624: cd /tmp/x && rm -rf sub allowed" \
+    'cd /tmp/x && rm -rf sub' "$REPO_ROOT"
+assert_allow "rm-scope #1624: cd /tmp/a && rm -rf ../b allowed (resolves to /tmp/b)" \
+    'cd /tmp/a && rm -rf ../b' "$REPO_ROOT"
+assert_allow "rm-scope #1624: (cd outside); rm -rf allowed (the subshell cd does not persist)" \
+    '(cd /opt/vendor); rm -rf important' "$REPO_ROOT"
+assert_allow "rm-scope #1624: { echo hi; } & rm -rf allowed (the backgrounded list is a subshell)" \
+    'cd /opt/vendor && { echo hi; } & rm -rf important' "$REPO_ROOT"
+assert_allow "rm-scope #1624: cd outside || rm -rf allowed (the rm runs only if the cd failed)" \
+    'cd /opt/vendor || rm -rf important' "$REPO_ROOT"
+assert_allow "rm-scope #1624: ! cd outside && rm -rf allowed (the rm runs only if the cd failed)" \
+    '! cd /opt/vendor && rm -rf important' "$REPO_ROOT"
+assert_allow "rm-scope #1624: a function defined with a cd, never called" \
+    'f() { cd /opt; }; rm -rf x' "$REPO_ROOT"
+assert_allow "rm-scope #1624: a function with a relative rm, called in the repository" \
+    'f() { rm -rf x; }; f' "$REPO_ROOT"
+assert_allow "rm-scope #1624: a comment holding a separator and an rm is text" \
+    'cd /opt && echo a; echo b # rm -rf x' "$REPO_ROOT"
+assert_allow "rm-scope #1624: cd /tmp && cd sub && rm -rf allowed" \
+    'cd /tmp && cd sub && rm -rf x' "$REPO_ROOT"
+
+# ---- Unchanged: a directory the scan cannot prove keeps the old verdict. ----
+assert_allow "rm-scope #1624: cd \"\$D\" && rm -rf is not denied as outside-repo" \
+    'cd "$D" && rm -rf x' "$REPO_ROOT"
+assert_allow "rm-scope #1624: cd - && rm -rf is not denied as outside-repo" \
+    'cd - && rm -rf scratch' "$REPO_ROOT"
+assert_allow "rm-scope #1624: cd \$(mktemp -d) && rm -rf is not denied as outside-repo" \
+    'cd "$(mktemp -d)" && rm -rf scratch' "$REPO_ROOT"
+assert_allow "rm-scope #1624: an unsupported cd option keeps the old verdict" \
+    'cd -Z /opt/vendor && rm -f missing-file' "$REPO_ROOT"
+assert_allow "rm-scope #1624: a relative cd after an unknown cd stays unknown" \
+    'cd "$D" && cd sub && rm -rf x' "$REPO_ROOT"
+assert_allow "rm-scope #1624: a call the list separates from the definition keeps the old verdict" \
+    'cd /usr && finish() { rm -f local-note; }; finish' "$REPO_ROOT"
+assert_allow "rm-scope #1624: an rm under an if inside the body is not judged at the call" \
+    'cd /usr && finish() { if true; then rm -f local-note; fi; } && finish' "$REPO_ROOT"
+
+# ---- A cd that fails, a call that moves, CDPATH (PR #1625 review). ----
+for _sep1624 in ';' $'\n'; do
+    assert_allow "rm-scope #1624: a failed cd keeps the repository cwd (${_sep1624//$'\n'/newline})" \
+        "cd /dev/null${_sep1624} rm -f local.note" "$REPO_ROOT"
+    assert_deny_tag "rm-scope #1624: a failed cd keeps the outside cwd (${_sep1624//$'\n'/newline})" \
+        "cd /usr; cd /dev/null${_sep1624} rm -f local.note" "$REPO_ROOT" rm-scope-outside-repo
+done
+assert_allow "rm-scope #1624: a failed && chain leaves the next list in the repository" \
+    'cd /dev/null && echo a; rm -f local.note' "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: a cd to a missing dir keeps the outside cwd as a candidate" \
+    'cd /usr; cd /tmp/loom-1624-missing; rm -f local.note' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: a call of a function that changes directory drops the caller cwd" \
+    'cd /usr; f() { cd /tmp; }; f; rm -f local.note' "$REPO_ROOT"
+assert_allow "rm-scope #1624: a nested call that changes directory drops the caller cwd" \
+    'cd /usr; f() { cd /tmp; }; g() { f; }; g; rm -f local.note' "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: a subshell cd in a body leaves the caller cwd" \
+    'cd /usr; f() { (cd /tmp); }; f; rm -f local.note' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: a resolved body operand is not judged at the definition" \
+    'cd hooks && f() { rm -f ../local.note; } && f' "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: an uncalled body keeps the hook-cwd verdict" \
+    'f() { rm -f ../local.note; }' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow_env "rm-scope #1624: CDPATH makes a bare relative cd unknown" \
+    "CDPATH=$REPO_ROOT/hooks" 'cd /usr && cd repo && rm -f local.note' "$REPO_ROOT"
+
+# ---- Symlinks, redirected cd, a function named cd, HOME and CDPATH. ----
+RM1624_LINKS="$(scratch_dir)"
+ln -s "$REPO_ROOT/hooks" "$RM1624_LINKS/link"
+ln -s "$REPO_ROOT" "$RM1624_LINKS/repo"
+ln -s /usr "$RM1624_LINKS/out"
+assert_allow "rm-scope #1624: a symlink into the checkout is judged physically" \
+    "cd $RM1624_LINKS/link && rm -f ../local.note" "$REPO_ROOT"
+assert_allow "rm-scope #1624: cd -P through a symlink into the checkout" \
+    "cd -P $RM1624_LINKS/link && rm -f ../local.note" "$REPO_ROOT"
+assert_allow "rm-scope #1624: a relative cd under a symlinked hook cwd" \
+    'cd hooks && rm -f local.note' "$RM1624_LINKS/repo"
+assert_deny_tag "rm-scope #1624: a symlink leading outside is judged physically" \
+    "cd $RM1624_LINKS/out && rm -f local.note" "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: a cd whose input file is missing keeps the prior directory" \
+    'cd /usr </nonexistent-1624; rm -f local.note' "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: a redirected cd that may have run keeps both directories" \
+    'cd /usr >/tmp/loom-1624.log; rm -f local.note' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: cd with 2>/dev/null is still followed" \
+    'cd /opt/vendor 2>/dev/null && rm -rf important' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: a failed cd in a called body keeps the prior directory" \
+    'f() { cd /dev/null; rm -f local.note; }; f' "$REPO_ROOT"
+assert_allow "rm-scope #1624: a function named cd replaces the builtin" \
+    'cd() { :; }; cd /usr && rm -f local.note' "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: builtin cd bypasses a function named cd" \
+    'cd() { :; }; builtin cd /usr && rm -f local.note' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: a prefix HOME is the bare cd target" \
+    "HOME=$REPO_ROOT cd && rm -f local.note" "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: an assigned HOME is the bare cd target" \
+    'HOME=/usr; cd && rm -f local.note' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: an exported HOME is what ~ expands to" \
+    'export HOME=/usr && cd ~ && rm -f local.note' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: CDPATH in a comment changes nothing" \
+    'cd hooks && rm -f ../local.note # CDPATH' "$REPO_ROOT"
+assert_allow "rm-scope #1624: an assigned CDPATH makes a bare relative cd unknown" \
+    "CDPATH=$REPO_ROOT/hooks; cd /usr && cd repo && rm -f local.note" "$REPO_ROOT"
+
+# ---- A new child, physical mode, newline paths, call-time and background HOME. ----
+assert_allow "rm-scope #1624: a child not there yet keeps the parent's physical place" \
+    "cd $RM1624_LINKS/link && mkdir gen-1624 && cd gen-1624 && rm -f local.note" "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: a child not there yet under a link leading outside" \
+    "cd $RM1624_LINKS/out && cd gen-1624 && rm -f local.note" "$REPO_ROOT" rm-scope-outside-repo
+_NLDIR1624="$RM1624_LINKS/co/sub/a"$'\n'"b/c"
+mkdir -p "$_NLDIR1624"
+assert_allow "rm-scope #1624: a body's bare cd takes the HOME of the call" \
+    "f() { cd && rm -f local.note; } && HOME=$REPO_ROOT f" "$REPO_ROOT"
+assert_allow "rm-scope #1624: a body's ~ takes the HOME of the call" \
+    "f() { cd ~/hooks && rm -f local.note; } && HOME=$REPO_ROOT f" "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: an outside HOME at the call is followed" \
+    'f() { cd && rm -f local.note; } && HOME=/usr f' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: a background group's HOME stays in the background" \
+    "HOME=$REPO_ROOT; { HOME=/usr; } & wait; cd && rm -f local.note" "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: the parent HOME survives a background list" \
+    "HOME=/usr; { HOME=$REPO_ROOT; } & wait; cd && rm -f local.note" "$REPO_ROOT" rm-scope-outside-repo
+rm -rf "$RM1624_LINKS"
+
+# ---- rmScope=off adds no rm-scope denial. ----
+assert_allow_env "rm-scope #1624: rmScope=off: cd outside && rm -rf relative allowed" \
+    "LOOM_RM_SCOPE=off" 'cd /opt/vendor && rm -rf important' "$REPO_ROOT"
+assert_allow_env "rm-scope #1624: rmScope=off: cd ~ && rm -rf relative allowed" \
+    "LOOM_RM_SCOPE=off" 'cd ~ && rm -rf scratch' "$REPO_ROOT"
+assert_allow_env "rm-scope #1624: rmScope=off: cd /tmp/a && rm -rf ../b allowed" \
+    "LOOM_RM_SCOPE=off" 'cd /tmp/a && rm -rf ../b' "$REPO_ROOT"
+
+# ---- What the extractor emits. With a second argument every operand is
+# ---- preceded by its tracked directory; an empty record means not known.
+# ---- The one-argument form above (#1507, #1517) is unchanged.
+RM1624_DIR="$(scratch_dir)"
+RM1624_LIB="$RM1624_DIR/extract-rm-targets.sh"
+for _v1624 in _ESCAPE_AWK _HASLIVESUBST_AWK _ML_QSPLIT_AWK _CDWORD_AWK _CMDWORD_AWK; do
+    sed -n "/^${_v1624}='/,/^'\$/p" "$GUARD"
+done > "$RM1624_LIB"
+sed -n '/^extract_rm_targets() {$/,/^}$/p' "$GUARD" >> "$RM1624_LIB"
+_NL1624=$'\n'
+_rm1624_parser() {
+    local got
+    got="$( (
+        # shellcheck disable=SC1090
+        source "$RM1624_LIB"
+        extract_rm_targets "$2" "${4-/repo}" ) 2>&1 | tr '\000' '\n' )" || got="<extract_rm_targets failed>"
+    if [[ "$got" == "$3" ]]; then
+        gi_assert "#1624 parser: $1" 0
+    else
+        gi_assert "#1624 parser: $1" 1 "expected [${3//$_NL1624/ | }], got [${got//$_NL1624/ | }], for: ${2//$_NL1624/<newline>}"
+    fi
+}
+_rm1624_parser "hook cwd: every operand carries a directory record" \
+    'rm -rf /opt/x' $'/repo\n/opt/x'
+_rm1624_parser "hook cwd: a relative operand carries the hook cwd" \
+    'rm -rf build/x' $'/repo\nbuild/x'
+_rm1624_parser "a cd outside is followed" \
+    'cd /opt/vendor && rm -rf important' $'/opt/vendor\nimportant'
+_rm1624_parser "a relative cd is joined" \
+    'cd sub && rm -rf x' $'/repo/sub\nx'
+_rm1624_parser "a cd the scan cannot read leaves the record empty" \
+    'cd "$D" && rm -rf x' $'\nx'
+_rm1624_parser "a subshell cd does not outlive the subshell" \
+    '(cd /opt/vendor); rm -rf x' $'/repo\nx'
+_rm1624_parser "a relative rm in a function body is read only at the resolved call" \
+    'cd /usr && finish() { rm -f local-note; } && finish' $'/usr\nlocal-note'
+_rm1624_parser "a call the list separates from the definition is not re-read" \
+    'cd /usr && finish() { rm -f local-note; }; finish' $'\nlocal-note'
+_rm1624_parser "an empty hook cwd still pairs every operand with a record" \
+    'cd /opt && rm -rf /usr x' $'/opt\n/usr\n/opt\nx' ""
+_rm1624_parser "an empty hook cwd leaves an unproven directory empty" \
+    'rm -rf /usr x' $'\n/usr\n\nx' ""
+# Physical mode and unprintable paths, pinned on the record itself: the links
+# live in scratch space, where the verdict alone cannot tell the readings apart.
+RM1624_PHYS="$(cd "$(scratch_dir)" && pwd -P)"
+mkdir -p "$RM1624_PHYS/real/deep" "$RM1624_PHYS/nl"$'\n'"dir"
+ln -s "$RM1624_PHYS/real/deep" "$RM1624_PHYS/link"
+ln -s "$RM1624_PHYS/nl"$'\n'"dir" "$RM1624_PHYS/nllink"
+_P1624="$RM1624_PHYS"
+for _set1624 in 'set -P' 'set -o physical' 'set -euo physical'; do
+    _rm1624_parser "$_set1624 makes cd .. physical" \
+        "$_set1624; cd $_P1624/link && cd .. && rm -f x" "$_P1624/real"$'\nx'
+done
+_rm1624_parser "a subshell set -P does not outlive the subshell" \
+    "(set -P); cd $_P1624/link && cd .. && rm -f x" "$_P1624"$'\nx'
+_rm1624_parser "cd -L overrides set -P" \
+    "set -P; cd $_P1624/link && cd -L .. && rm -f x" "$_P1624/real"$'\nx'
+_rm1624_parser "set +P restores logical cd" \
+    "set -P; set +P; cd $_P1624/link && cd .. && rm -f x" "$_P1624"$'\nx'
+_rm1624_parser "a set -P that may not have run leaves cd .. unknown" \
+    "if true; then set -P; fi; cd $_P1624/link && cd .. && rm -f x" $'\nx'
+_rm1624_parser "a physical path with a newline is not truncated" \
+    "cd $_P1624/nllink && rm -f x" $'\nx'
+rm -rf "$RM1624_PHYS"
+rm -rf "$RM1624_DIR"
+
+# A payload with no cwd, or an empty one, must not drop operands: the record
+# pairing once followed the cwd value and the read loop desynced (PR #1625
+# review). make_input() always sets a cwd, so these payloads are built here.
+# Each protected operand is named in turn, so a dropped one changes the reason.
+_rm1624_nocwd() {
+    local cmd="$1" want="$2" shape payload reason
+    for shape in '{tool_name:"Bash",tool_input:{command:$c}}' \
+                 '{tool_name:"Bash",tool_input:{command:$c},cwd:""}'; do
+        payload="$(jq -n --arg c "$cmd" "$shape")"
+        reason="$(printf '%s' "$payload" | "$GUARD" 2>/dev/null |
+            jq -r 'select(.hookSpecificOutput.permissionDecision == "deny")
+                   | .hookSpecificOutput.permissionDecisionReason')" || reason=""
+        if [[ "$reason" == *"protected system path: $want"* ]]; then
+            gi_assert "#1624 no cwd: $cmd denies $want" 0
+        else
+            gi_assert "#1624 no cwd: $cmd denies $want" 1 "got [$reason] for $payload"
+        fi
+    done
+}
+_rm1624_nocwd 'rm -rf /usr' /usr
+_rm1624_nocwd 'rm -rf /usr /etc' /usr
+_rm1624_nocwd 'rm -rf /etc /usr' /etc
+_rm1624_nocwd 'rm -rf /tmp/a /etc' /etc
+_rm1624_nocwd 'rm -rf /tmp/a /tmp/b /opt' /opt
+# A literal absolute cd establishes the directory without a payload cwd.
+_rm1624_nocwd 'cd / && rm -rf usr' /usr
+
+# ---- Launcher directory, else after a cd condition, argument assignments,
+# command dispatch. ----
+assert_allow "rm-scope #1624: env -C moves the child back into the checkout" \
+    "cd /usr && env -C $REPO_ROOT rm -f local.note" "$REPO_ROOT"
+assert_allow "rm-scope #1624: env --chdir= moves the child back into the checkout" \
+    "cd /usr && env --chdir=$REPO_ROOT rm -f local.note" "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: env -C outside the checkout is judged there" \
+    'env -C /usr rm -f local.note' "$REPO_ROOT" rm-scope-outside-repo
+assert_deny_tag "rm-scope #1624: env -C does not move the parent shell" \
+    "cd /usr && env -C $REPO_ROOT true; rm -f local.note" "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: else after a cd condition is not judged at the old directory" \
+    "cd /usr; if cd $REPO_ROOT || exit; test -f missing.flag; then :; else rm -f local.note; fi" "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: else after a condition without a cd keeps the directory" \
+    'cd /usr; if test -f missing.flag; then :; else rm -f local.note; fi' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: a HOME= argument is not a binding" \
+    "HOME=$REPO_ROOT; clean() { cd && rm -f local.note; } && clean HOME=/usr" "$REPO_ROOT"
+assert_allow "rm-scope #1624: command printf does not replay a function named printf" \
+    'printf() { cd /usr && rm -f local.note; }; command printf ok' "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: a plain call of a function named printf is replayed" \
+    'printf() { cd /usr && rm -f local.note; } && printf ok' "$REPO_ROOT" rm-scope-outside-repo
+
+# =========================================================================
 echo -e "${YELLOW}--- rm-scope: a quoted rm flag, a backslash in the rm word, an env -S payload and a line continuation (#1577) ---${NC}"
 # =========================================================================
 #
