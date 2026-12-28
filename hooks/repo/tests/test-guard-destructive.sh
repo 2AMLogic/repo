@@ -2541,6 +2541,24 @@ assert_allow "rm-scope #1624: CDPATH in a comment changes nothing" \
     'cd hooks && rm -f ../local.note # CDPATH' "$REPO_ROOT"
 assert_allow "rm-scope #1624: an assigned CDPATH makes a bare relative cd unknown" \
     "CDPATH=$REPO_ROOT/hooks; cd /usr && cd repo && rm -f local.note" "$REPO_ROOT"
+
+# ---- A new child, physical mode, newline paths, call-time and background HOME. ----
+assert_allow "rm-scope #1624: a child not there yet keeps the parent's physical place" \
+    "cd $RM1624_LINKS/link && mkdir gen-1624 && cd gen-1624 && rm -f local.note" "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: a child not there yet under a link leading outside" \
+    "cd $RM1624_LINKS/out && cd gen-1624 && rm -f local.note" "$REPO_ROOT" rm-scope-outside-repo
+_NLDIR1624="$RM1624_LINKS/co/sub/a"$'\n'"b/c"
+mkdir -p "$_NLDIR1624"
+assert_allow "rm-scope #1624: a body's bare cd takes the HOME of the call" \
+    "f() { cd && rm -f local.note; } && HOME=$REPO_ROOT f" "$REPO_ROOT"
+assert_allow "rm-scope #1624: a body's ~ takes the HOME of the call" \
+    "f() { cd ~/hooks && rm -f local.note; } && HOME=$REPO_ROOT f" "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: an outside HOME at the call is followed" \
+    'f() { cd && rm -f local.note; } && HOME=/usr f' "$REPO_ROOT" rm-scope-outside-repo
+assert_allow "rm-scope #1624: a background group's HOME stays in the background" \
+    "HOME=$REPO_ROOT; { HOME=/usr; } & wait; cd && rm -f local.note" "$REPO_ROOT"
+assert_deny_tag "rm-scope #1624: the parent HOME survives a background list" \
+    "HOME=/usr; { HOME=$REPO_ROOT; } & wait; cd && rm -f local.note" "$REPO_ROOT" rm-scope-outside-repo
 rm -rf "$RM1624_LINKS"
 
 # ---- rmScope=off adds no rm-scope denial. ----
@@ -2593,6 +2611,28 @@ _rm1624_parser "an empty hook cwd still pairs every operand with a record" \
     'cd /opt && rm -rf /usr x' $'/opt\n/usr\n/opt\nx' ""
 _rm1624_parser "an empty hook cwd leaves an unproven directory empty" \
     'rm -rf /usr x' $'\n/usr\n\nx' ""
+# Physical mode and unprintable paths, pinned on the record itself: the links
+# live in scratch space, where the verdict alone cannot tell the readings apart.
+RM1624_PHYS="$(cd "$(scratch_dir)" && pwd -P)"
+mkdir -p "$RM1624_PHYS/real/deep" "$RM1624_PHYS/nl"$'\n'"dir"
+ln -s "$RM1624_PHYS/real/deep" "$RM1624_PHYS/link"
+ln -s "$RM1624_PHYS/nl"$'\n'"dir" "$RM1624_PHYS/nllink"
+_P1624="$RM1624_PHYS"
+for _set1624 in 'set -P' 'set -o physical' 'set -euo physical'; do
+    _rm1624_parser "$_set1624 makes cd .. physical" \
+        "$_set1624; cd $_P1624/link && cd .. && rm -f x" "$_P1624/real"$'\nx'
+done
+_rm1624_parser "a subshell set -P does not outlive the subshell" \
+    "(set -P); cd $_P1624/link && cd .. && rm -f x" "$_P1624"$'\nx'
+_rm1624_parser "cd -L overrides set -P" \
+    "set -P; cd $_P1624/link && cd -L .. && rm -f x" "$_P1624/real"$'\nx'
+_rm1624_parser "set +P restores logical cd" \
+    "set -P; set +P; cd $_P1624/link && cd .. && rm -f x" "$_P1624"$'\nx'
+_rm1624_parser "a set -P that may not have run leaves cd .. unknown" \
+    "if true; then set -P; fi; cd $_P1624/link && cd .. && rm -f x" $'\nx'
+_rm1624_parser "a physical path with a newline is not truncated" \
+    "cd $_P1624/nllink && rm -f x" $'\nx'
+rm -rf "$RM1624_PHYS"
 rm -rf "$RM1624_DIR"
 
 # A payload with no cwd, or an empty one, must not drop operands: the record

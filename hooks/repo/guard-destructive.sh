@@ -8237,7 +8237,10 @@ extract_rm_targets() {
     # (if / loop / case) with the cwd and the cd counter at open; FN_* the
     # recorded (symbolic cwd, operand) pairs per top-level function name;
     # rm_epoch counts cds.
+    # A HOME-based cd in a function body is marked HOM: the HOME that counts
+    # is the one bound at the call.
     function rm_rel(r) { return "\001REL" r }
+    function rm_ishome(c) { return substr(c, 1, 4) == "\001HOM" }
     function rm_isrel(c) { return substr(c, 1, 1) == "\001" }
     function rm_join(c, d,   i, n, M, out) {
         if (!rm_known(c)) return UNK
@@ -8272,7 +8275,7 @@ extract_rm_targets() {
         if (n == 0) { n = 1; M[1] = UNK }
         out = UNK
         for (i = 1; i <= n; i++) {
-            t = (d ~ /^\//) ? d : rm_join(M[i], d)
+            t = (d ~ /^\// || rm_isrel(d)) ? d : rm_join(M[i], d)
             if (t == UNK) continue
             st = rm_dirstate(t)
             # A body runs later: a target not there yet may be by then.
@@ -8290,28 +8293,53 @@ extract_rm_targets() {
         }
         curcwd = out
     }
-    # The physical spelling of each directory in a set, resolved as a logical
-    # cd would enter it. The hook cwd itself, and a directory that cannot be
-    # entered (yet), stay as written.
-    function rm_phys(c,   i, n, M, out, q, sq, cmd, line) {
-        n = split(c, M, "\n")
+    # pwd -P after a logical cd (a physical one when phys), "" when p cannot
+    # be entered, UNK when the output is not one whole line.
+    function rm_pwd(p, phys,   q, sq, cmd, line, extra, r, rc) {
         sq = sprintf("%c", 39)
+        q = p
+        gsub(sq, sq "\\" sq sq, q)
+        cmd = "CDPATH= cd " (phys ? "-P" : "-L") " -- " sq q sq " 2>/dev/null && pwd -P"
+        r = (cmd | getline line)
+        extra = ""
+        if (r == 1 && (cmd | getline extra) > 0) r = 2
+        rc = close(cmd)
+        if (r == 2) return UNK
+        if (r != 1 || rc != 0 || line == "") return ""
+        return checked_path(line)
+    }
+    # The physical spelling of one directory. What is not there (yet) keeps its
+    # own names under the physical spelling of the nearest parent that is.
+    function rm_resolve(p, phys,   head, tail, out) {
+        head = p
+        tail = ""
+        while ((out = rm_pwd(head, phys)) == "") {
+            if (!match(head, /\/[^\/]*$/) || RSTART == 1) return p
+            tail = substr(head, RSTART) tail
+            head = substr(head, 1, RSTART - 1)
+        }
+        if (out == UNK) return UNK
+        return (out == "/" && tail != "") ? tail : out tail
+    }
+    # The physical spelling of each directory in a set; UNK when one of them
+    # has none that fits a record. The hook cwd itself stays as written.
+    function rm_phys(c, phys,   i, n, M, out, key) {
+        n = split(c, M, "\n")
         for (i = 1; i <= n; i++) {
             if (M[i] ~ /^\// && M[i] != startcwd) {
-                if (!(M[i] in PHYS)) {
-                    q = M[i]
-                    gsub(sq, sq "\\" sq sq, q)
-                    cmd = "CDPATH= cd -L -- " sq q sq " 2>/dev/null && pwd -P"
-                    line = ""
-                    if ((cmd | getline line) != 1 || checked_path(line) != line) line = M[i]
-                    close(cmd)
-                    PHYS[M[i]] = (line == "") ? M[i] : line
-                }
-                M[i] = PHYS[M[i]]
+                key = (phys ? "P" : "L") M[i]
+                if (!(key in PHYS)) PHYS[key] = rm_resolve(M[i], phys)
+                if (PHYS[key] == UNK) return UNK
+                M[i] = PHYS[key]
             }
             out = out (i > 1 ? "\n" : "") M[i]
         }
         return out
+    }
+    # The record for a directory set: empty when it is not known.
+    function rm_record(c,   out) {
+        out = rm_phys(c, 0)
+        return (out ~ /^\//) ? out : ""
     }
     function rm_known(c) { return (c ~ /^\// || rm_isrel(c)) }
     function rm_fnest(   k) {
@@ -8324,10 +8352,12 @@ extract_rm_targets() {
         SC_PEND[SC_N] = pend; SC_BOTH[SC_N] = pendboth
         SC_LS[SC_N] = listcwd
         SC_HOME[SC_N] = henv; SC_CDP[SC_N] = cdp; SC_CDFN[SC_N] = cdfn
+        SC_PM[SC_N] = pm; SC_LHOME[SC_N] = listhome; SC_LCDP[SC_N] = listcdp; SC_LPM[SC_N] = listpm
         SC_COND[SC_N] = FL_COND; SC_LIST[SC_N] = FL_LISTCD; SC_CARRY[SC_N] = FL_CARRY
         if (t == "F") {
             if (name == "cd") cdfn = (BL_N ? 2 : 1)
             curcwd = rm_rel(".")
+            henv = "\001HOM"
             if (SC_N == 1 && name != "") { FN_LIST[name] = rm_listno; FN_NL[name] = 0 }
             if (name != "") delete FN_MOVES[name]
             # A redefinition replaces the body this scan recorded.
@@ -8353,7 +8383,10 @@ extract_rm_targets() {
         if (SC_N == 0) { curcwd = UNK; return }
         BL_N = SC_BLK[SC_N]
         listcwd = SC_LS[SC_N]
-        if (t == "S") { henv = SC_HOME[SC_N]; cdp = SC_CDP[SC_N]; cdfn = SC_CDFN[SC_N] }
+        listhome = SC_LHOME[SC_N]; listcdp = SC_LCDP[SC_N]; listpm = SC_LPM[SC_N]
+        if (t == "S") { henv = SC_HOME[SC_N]; cdp = SC_CDP[SC_N]; cdfn = SC_CDFN[SC_N]; pm = SC_PM[SC_N] }
+        # A definition binds nothing; a body that names HOME may, when called.
+        if (t == "F") henv = (henv == "\001HOM") ? SC_HOME[SC_N] : ""
         if (t != "B") {
             # The outer shell is where the scope left it, whatever its own
             # cds did: the list flags those cds raised go with them.
@@ -8380,15 +8413,15 @@ extract_rm_targets() {
     # rm_cd -- the body is a cd. BT[1] is the cd word, NB its word count.
     # cmd_home / cmd_cdp are HOME and CDPATH as this command sees them, and
     # rin / rodd describe its redirections (rm_redirs).
-    function rm_cd(kb, ka,   d, prev, t) {
+    function rm_cd(kb, ka,   d, prev, t, phys, k, w) {
         rm_epoch++
         if (rm_neg || !cd_operand(BT, 1, NB)) { flow_cd(kb, ""); curcwd = UNK; return }
         if (flow_cd(kb, ka)) { curcwd = UNK; return }
-        if (CDW_ARG == "") d = (cmd_home ~ /^\//) ? cmd_home : UNK
+        if (CDW_ARG == "") d = (cmd_home ~ /^\// || rm_ishome(cmd_home)) ? cmd_home : UNK
         else d = static_path_word(CDW_ARG, henv)
         if (d == UNK) { curcwd = UNK; return }
         if (d == "") { if (!rm_known(curcwd)) curcwd = UNK; return }
-        if (cmd_cdp && d !~ /^(\/|\.\.?(\/|$))/) { curcwd = UNK; return }
+        if (cmd_cdp && !rm_isrel(d) && d !~ /^(\/|\.\.?(\/|$))/) { curcwd = UNK; return }
         # A failed open skips the builtin. An input file that is not there,
         # and that the command names only here, cannot be opened.
         if (rin != "") {
@@ -8397,8 +8430,17 @@ extract_rm_targets() {
             if (t != UNK && t != "" && index(substr(buf, index(buf, rin) + 1), rin) == 0 && rm_dirstate(t) == 2) return
         }
         prev = curcwd
+        # set -P makes cd physical unless -L says otherwise.
+        phys = CDW_PHYS ? 1 : pm
+        if (!CDW_PHYS)
+            for (k = 2; k <= NB; k++) {
+                w = cmdword_static(BT[k])
+                if (w == "--" || w !~ /^-./) break
+                if (w ~ /L/) phys = 0
+            }
         rm_enter(d, ka)
-        if (CDW_PHYS) curcwd = rm_phys(curcwd)
+        if (phys == 1) curcwd = rm_phys(curcwd, 1)
+        else if (phys == 2 && rm_phys(curcwd, 0) != rm_phys(curcwd, 1)) curcwd = UNK
         if (!rodd) return
         if (rm_fnest()) { if (ka != "A") curcwd = UNK }
         else if (ka == "A") { pend = rm_union(pend, prev); pendboth = 1 }
@@ -8439,7 +8481,8 @@ extract_rm_targets() {
                 name = substr(t, 1, eq - 1)
                 val = substr(t, eq + 1)
                 if (sub(/\+$/, "", name)) { henv = ""; cdp = 1 }
-                else rm_bind(name, val, certain)
+                # A prefix binding surely holds for its own command.
+                else rm_bind(name, val, certain || !decl)
             }
             if (t == "for" && (TT[k + 1] == "HOME" || TT[k + 1] == "CDPATH")) rm_bind(TT[k + 1], "?", 0)
         }
@@ -8458,7 +8501,28 @@ extract_rm_targets() {
                 if (name == "HOME") henv = ""
             }
         }
-        if (cls == "eval" || cls == "source" || cls == ".") { henv = ""; cdp = 1 }
+        if (cls == "set") rm_setopts(certain)
+        if (cls == "setopt" || cls == "shopt" && index(seg_words(), " physical ")) pm = 2
+        if (cls == "eval" || cls == "source" || cls == ".") { henv = ""; cdp = 1; pm = 2 }
+    }
+    function seg_words(   k, out) {
+        for (k = 2; k <= NB; k++) out = out " " cmdword_static(BT[k])
+        return out " "
+    }
+    # set -P / set -o physical and their + forms: pm is 0 logical, 1 physical,
+    # 2 when it may be either.
+    function rm_setpm(val, certain) { pm = (certain || pm == val) ? val : 2 }
+    function rm_setopts(certain,   k, w) {
+        for (k = 2; k <= NB; k++) {
+            w = cmdword_static(BT[k])
+            if (CMDW_UNKNOWN) { pm = 2; return }
+            if (w == "--" || w !~ /^[-+]./) return
+            if (w ~ /^[-+][A-Za-z]*P/) rm_setpm(w ~ /^-/, certain)
+            if (w ~ /^[-+][A-Za-z]*o$/) {
+                k++
+                if (k <= NB && cmdword_static(BT[k]) == "physical") rm_setpm(w ~ /^-/, certain)
+            }
+        }
     }
     # A cd-like command in a function body makes a call of that function move
     # the caller, unless a subshell stands between the two.
@@ -8473,19 +8537,20 @@ extract_rm_targets() {
     # rm_call -- a function with recorded operands is called: emit each of
     # them against the directory standing at the call, and note the ones this
     # call cannot resolve.
-    function rm_call(name,   i, k, n, M, c) {
+    function rm_call(name,   i, k, n, M, c, h) {
         for (i = 1; i <= FN_N[name]; i++) {
-            if (FN_K[name, i] && (FN_NL[name] || FN_LIST[name] != rm_listno || curcwd !~ /^\//)) {
+            h = cmd_home
+            if (FN_K[name, i] && (FN_NL[name] || FN_LIST[name] != rm_listno || (FN_K[name, i] == 1 ? curcwd : h) !~ /^\//)) {
                 FN_MISS[name, i] = 1
                 continue
             }
             FN_HIT[name, i] = 1
-            if (!FN_K[name, i]) { printf "%s%c%s%c", rm_phys(FN_V[name, i]), 0, FN_T[name, i], 0; continue }
-            n = split(curcwd, M, "\n")
+            if (!FN_K[name, i]) { printf "%s%c%s%c", rm_record(FN_V[name, i]), 0, FN_T[name, i], 0; continue }
+            n = split(FN_K[name, i] == 2 ? h : curcwd, M, "\n")
             for (k = 1; k <= n; k++) {
                 c = FN_V[name, i]
                 c = (c == ".") ? M[k] : M[k] "/" c
-                printf "%s%c%s%c", rm_phys(c), 0, FN_T[name, i], 0
+                printf "%s%c%s%c", rm_record(c), 0, FN_T[name, i], 0
             }
         }
     }
@@ -8585,8 +8650,8 @@ extract_rm_targets() {
         # that list began. `;`, a newline and `&` begin a list; a pipe stage
         # after a cd in its own list is left unknown (that cd may sit in a
         # stage: `cd X && { echo hi; } | rm -rf important`).
-        if (kind == "B") { curcwd = listcwd; pend = ""; pendboth = 0 }
-        if (kind == "N" || kind == "S" || kind == "B") listcwd = curcwd
+        if (kind == "B") { curcwd = listcwd; henv = listhome; cdp = listcdp; pm = listpm; pend = ""; pendboth = 0 }
+        if (kind == "N" || kind == "S" || kind == "B") { listcwd = curcwd; listhome = henv; listcdp = cdp; listpm = pm }
         if (kind == "P" && SC_N == 0 && FL_LISTCD) curcwd = UNK
         # rm_listno numbers the lists of the command outside every function
         # body; a newline inside a body marks that body as multi-line.
@@ -8649,10 +8714,10 @@ extract_rm_targets() {
             # unless an if/loop/case of the body stands over it.
             if (fi == 1 && BL_N == SC_BLK[1] && rm_known(curcwd)) {
                 segrec = 1
-                segrel = rm_isrel(curcwd) ? 1 : 0
+                segrel = rm_ishome(curcwd) ? 2 : rm_isrel(curcwd) ? 1 : 0
                 segval = segrel ? substr(curcwd, 5) : curcwd
             }
-        } else segcwd = (curcwd ~ /^\//) ? rm_phys(curcwd) : ""
+        } else segcwd = (curcwd ~ /^\//) ? rm_record(curcwd) : ""
         for (k = 1; k <= ne; k++) {
             if (ev[k] == "(") rm_push("S", "")
             else rm_close(")")
@@ -8667,8 +8732,10 @@ extract_rm_targets() {
             home = ENVIRON["HOME"]
             henv = home
             cdfn = 0
+            pm = index(":" ENVIRON["SHELLOPTS"] ":", ":physical:") ? 1 : 0
             curcwd = (startcwd ~ /^\//) ? checked_path(startcwd) : UNK
             listcwd = curcwd
+            listhome = henv; listcdp = cdp; listpm = pm
             FL_COND = 0; FL_LISTCD = 0; FL_CARRY = ""; FL_OPQ = 0
             pend = ""; pendboth = 0
             SC_N = 0; BL_N = 0; rm_epoch = 0; rm_listno = 0; pending_func = 0; pending_name = ""; rm_neg = 0
