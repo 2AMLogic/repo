@@ -83,6 +83,19 @@
 # file and — under merge.autoStash — a tracked local edit on an incoming
 # path, and with the no-op path's own removal refused; case 15 runs the direct
 # update's post − pre under the same setting.
+#
+# WHY THE REAL REPO SKILLS RESYNC RUNS (repo#1619): the local-modification
+# check selected `would update` lines from the dry run, but Repo Skills'
+# resync-installed.sh never prints that — an overwrite is `would sync`, a new
+# file `would add`, a retirement `would drop` — so for Repo Skills the flagged
+# set was always empty, and a committed local patch to an installed command
+# was erased under "no local modifications". The stub updater printed
+# `would update` in both modes, so it could not catch this. It now spells the
+# repo-skills mode's record as the real script does, and case 16 installs this
+# repo's own surfaces into a scratch consumer and runs the lifted check
+# against the REAL script's dry run; case 17 feeds Loom's record shapes — a
+# parenthesised detail, a create, a removal, a blocked file — through the same
+# block from a transcript stub.
 
 set -uo pipefail
 
@@ -410,6 +423,8 @@ HELPER
 #               the recipe must never reach for.
 #   repo-skills Repo-Skills-shaped: the target is the git top level of cwd;
 #               writes land in the worktree it stands in. No refusal, no --output.
+#               Its dry-run spells the overwrite `would sync`, as the real
+#               script does (repo#1619); the loom shape's is `would update`.
 #   <noop>=1    the loom-shaped stub reports nothing to update and writes
 #               nothing (an already-current tool), staged or not.
 #   <creates>   a repo-relative path the apply creates in addition — new
@@ -456,7 +471,8 @@ if [ "$MODE" = loom ]; then
 fi
 if [ "$DRY" = 1 ]; then
     [ "$NOOP" = 1 ] && exit 0
-    echo "  would update $REL"; exit 2
+    VERB=update; [ "$MODE" = repo-skills ] && VERB=sync
+    echo "  would $VERB $REL"; exit 2
 fi
 [ "$NOOP" = 1 ] && exit 0
 echo "2.0.0" > "$TOP/$REL"
@@ -509,6 +525,48 @@ WRAPPER
     # The real script reads the sidecar from the PRIMARY checkout's .loom/.
     mkdir -p "$main/.loom"
     printf '%s\n' "$src" > "$main/.loom/loom-source-path"
+}
+
+# repo_skills_install <source> <target> — a copy-mode install of this repo's
+# own installable surfaces, as a consumer carries them (the fixture shape of
+# commands/repo/tests/test-resync-installed.sh): <source> is a committed clone
+# of those surfaces, <target> the consumer repo install.sh writes into, with
+# HOME redirected so nothing reaches the developer's own. The installed
+# resync-installed.sh then resolves <source> through the sidecar install.sh
+# records — no --source needed, exactly as the recipe's bare RESYNC row runs it.
+repo_skills_install() {
+    local src="$1" tgt="$2"
+    mkdir -p "$src/lib" "$src/skills/repo" "$src/commands/repo" "$src/hooks/repo" "$src/scripts/repo" "$tgt" "$CASE_DIR/home"
+    cp "$REPO_ROOT/install.sh" "$REPO_ROOT/uninstall.sh" "$REPO_ROOT/VERSION" "$src/"
+    cp "$REPO_ROOT"/lib/*.sh "$src/lib/"
+    cp "$REPO_ROOT/skills/repo/SKILL.md" "$src/skills/repo/"
+    cp -R "$REPO_ROOT/skills/repo/references" "$src/skills/repo/"
+    cp "$REPO_ROOT"/commands/repo/*.md "$src/commands/repo/"
+    cp "$REPO_ROOT"/hooks/repo/*.sh "$src/hooks/repo/"
+    cp "$REPO_ROOT"/scripts/repo/*.sh "$REPO_ROOT"/scripts/repo/*.py "$src/scripts/repo/"
+    chmod +x "$src/install.sh" "$src/uninstall.sh" "$src"/scripts/repo/*.sh "$src"/scripts/repo/*.py
+    git_fixture_init "$src"
+    git -C "$src" add -A >/dev/null 2>&1
+    git -C "$src" -c user.email=test@example.invalid -c user.name="Update Tools Landing Test" commit -qm "fixture"
+    git_fixture_init "$tgt"
+    identify "$tgt"
+    ( cd "$tgt" && HOME="$CASE_DIR/home" bash "$src/install.sh" -y "$tgt" ) >/dev/null 2>&1
+}
+
+# run_localmod <checkout> <resync-script> — only the lifted local-modification
+# block, run in <checkout> with $RESYNC bound to <resync-script>, exactly as
+# the recipe binds it for a bare (non-staged) row. Fills RUN_RC and RUN_OUT;
+# the dry-run transcript and the flagged set are the recipe's own two files
+# under $CASE_DIR.
+run_localmod() {
+    {
+        printf 'LAND=%q\n' "$1"
+        printf 'RESYNC=(%q)\n' "$2"
+        subst "$LIFT_LOCALMOD"
+        printf '%s\n' 'echo "LOCALMOD_END"'
+    } > "$CASE_DIR/localmod.sh"
+    RUN_OUT="$(cd "$1" && hermetic_env bash "$CASE_DIR/localmod.sh" 2>&1)"
+    RUN_RC=$?
 }
 
 # hermetic_env <cmd...> — run with the environment the real helpers need to be
@@ -640,6 +698,14 @@ assert_matches "the local-modification block was lifted" "$LIFT_LOCALMOD" '"\$\{
 assert_contains "…and it runs the SAME resync the preview ran" "$LIFT_LOCALMOD" '"${RESYNC[@]}" --dry-run'
 assert_contains "…accepts in-sync and drift as the only two answers" "$LIFT_LOCALMOD" '0|2) ;;'
 assert_matches "…and stops on anything else instead of filtering an empty set" "$LIFT_LOCALMOD" 'ERROR: the resync --dry-run exited \$rc'
+assert_contains "the filter selects both tools' overwrite records — Loom's \`would update\` and Repo Skills' \`would sync\` (repo#1619)" \
+    "$LIFT_LOCALMOD" 's/^[[:space:]]*would (update|sync)[[:space:]]+([^[:space:]]+).*/\2/p'
+assert_contains "…as the record's first whitespace-delimited field, so a parenthesised detail never enters the set" \
+    "$LIFT_LOCALMOD" '([^[:space:]]+).*/\2/p'
+assert_contains "…and it drops the pointer blocks' version-token restamp, which preserves the rest of the file and has no source path for step 2 to diff" \
+    "$LIFT_LOCALMOD" 'would sync[[:space:]]+(CLAUDE|AGENTS)\.md([[:space:]]|$)/d'
+assert_not_contains "the filter is no longer \`would update\` alone — Repo Skills never prints it, so that set was always empty (repo#1619)" \
+    "$LIFT_LOCALMOD" 's/^[[:space:]]*would update[[:space:]]*//p'
 assert_matches "the separate apply block was lifted" "$LIFT_APPLY" '"\$\{RESYNC\[@\]\}"[[:space:]]+# apply'
 assert_contains "the apply block checks the staged resync's exit status (repo#1614)" "$LIFT_APPLY" 'rc=0; "${RESYNC[@]}" || rc=$?'
 assert_contains "…letting only a complete apply (0, or 75's non-essential check) through" "$LIFT_APPLY" '0|75) ;;'
@@ -1280,7 +1346,7 @@ assert_eq "case 14: preview, flagged-set capture and apply ran in the landing ch
 assert_eq "case 14: \$APPLY stayed \$LAND — the writes landed in the worktree itself" "$OUT_LAND" "$OUT_APPLY"
 assert_eq "case 14: exactly one commit landed on the tooling branch" "1" "$(past_origin_main "$TOOL_BRANCH")"
 assert_eq "case 14: it touches only the installer's footprint" "$REL" "$(files_in_head_commit "$TOOL_BRANCH")"
-assert_eq "case 14: the flagged set was captured" "$REL" "$(would_update)"
+assert_eq "case 14: the flagged set was captured from the repo-skills stub's \`would sync\` record (repo#1619)" "$REL" "$(would_update)"
 assert_eq "case 14: the update was not applied to <this-repo>" "1.0.0" "$(cat "$REPO/$REL")"
 assert_eq "case 14: nothing is staged in <this-repo>" "" "$(git -C "$REPO" diff --cached --name-only)"
 assert_eq "case 14: exactly one worktree was created — and kept" "2" "$(n_worktrees)"
@@ -1311,6 +1377,102 @@ assert_eq "case 15: what stays uncommitted is exactly the pre-existing dirt — 
 ?? notes.txt" "$(git -C "$REPO" status --porcelain --untracked-files=all)"
 assert_eq "case 15: main keeps its original tip" "$MAIN_TIP" "$(tip main)"
 assert_eq "case 15: no worktree was created" "1" "$(n_worktrees)"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 16 (repo#1619, real Repo Skills resync-installed.sh): the published filter captures a locally edited installed file from a real \`would sync\` dry run --"
+# ---------------------------------------------------------------------------
+# The real script, not a stub: this repo's own surfaces freshly installed into
+# a scratch consumer, one line appended to an installed command and committed
+# (a consumer's local patch), the source clone moved on by a version bump
+# (whose only pointer-block effect is the CLAUDE.md token restamp), and three
+# more record shapes in the same dry run that are not content overwrites: a
+# mode-only drift (the record carries a parenthesised detail), a create, and a
+# retirement (a managed per-command Codex skill whose verb is not one of this
+# install's commands).
+TOOL_CASE=repo-skills
+TOOL_ROOT=.claude/skills/repo
+build_fixture c16 feature/topic none open
+RS_SRC="$CASE_DIR/rs-source"; RS_TGT="$CASE_DIR/rs-target"
+repo_skills_install "$RS_SRC" "$RS_TGT"
+RS_SCRIPT="$RS_TGT/.claude/skills/repo/scripts/resync-installed.sh"
+if [[ -x "$RS_SCRIPT" ]]; then ok "case 16: install.sh installed the real resync-installed.sh into the scratch consumer"; else no "case 16: install.sh installed the real resync-installed.sh into the scratch consumer" "missing: $RS_SCRIPT"; fi
+printf '\nlocal patch\n' >>"$RS_TGT/.claude/commands/repo/audit.md"
+git -C "$RS_TGT" add -A
+git -C "$RS_TGT" commit -qm "local: patch audit.md"
+echo "9.9.9" >"$RS_SRC/VERSION"
+git -C "$RS_SRC" add -A
+git -C "$RS_SRC" commit -qm "upstream: 9.9.9"
+chmod -x "$RS_TGT/.claude/skills/repo/hooks/guard-destructive.sh"
+rm -f "$RS_TGT/.claude/commands/repo/help.md"
+cp -R "$RS_TGT/.agents/skills/repo-audit" "$RS_TGT/.agents/skills/repo-zzznotacmd"
+git -C "$RS_TGT" add -A
+git -C "$RS_TGT" commit -qm "drift: create, mode, retirement"
+
+run_localmod "$RS_TGT" "$RS_SCRIPT"
+RS_DRY="$(cat "$CASE_DIR/update-tools-dryrun.txt")"
+RS_SET="$(cat "$CASE_DIR/update-tools-would-update.txt" 2>/dev/null)"
+assert_eq "case 16: the lifted check ran to its end — the real dry-run answered with drift (exit 2), not a refusal" "0" "$RUN_RC"
+assert_contains "case 16: …reaching its last line" "$RUN_OUT" "LOCALMOD_END"
+assert_contains "case 16: the real dry-run reports the locally patched command as \`would sync\`" \
+    "$RS_DRY" "would sync .claude/commands/repo/audit.md"
+assert_not_contains "case 16: …and prints no \`would update\` record at all — the only shape the old filter selected" "$RS_DRY" "would update"
+assert_contains "case 16: the real dry-run offers the pointer-block restamp" "$RS_DRY" "would sync CLAUDE.md"
+assert_contains "case 16: …the mode-only drift, with its parenthesised detail" \
+    "$RS_DRY" "would sync .claude/skills/repo/hooks/guard-destructive.sh  (execute bit missing)"
+assert_contains "case 16: …a create" "$RS_DRY" "would add .claude/commands/repo/help.md"
+assert_contains "case 16: …and a retirement" "$RS_DRY" "would drop .agents/skills/repo-zzznotacmd/"
+assert_eq "case 16: the committed local patch is in the flagged-candidate set — the regression (repo#1619)" \
+    ".claude/commands/repo/audit.md" "$(grep -Fx .claude/commands/repo/audit.md "$CASE_DIR/update-tools-would-update.txt")"
+assert_eq "case 16: the set is exactly the real overwrites, as bare paths" \
+    ".claude/commands/repo/audit.md .claude/skills/repo/hooks/guard-destructive.sh" \
+    "$(LC_ALL=C sort "$CASE_DIR/update-tools-would-update.txt" | tr '\n' ' ' | sed 's/ $//')"
+assert_not_contains "case 16: a parenthesised detail never enters the set — the captured value is a usable path" "$RS_SET" "(execute bit missing)"
+assert_not_contains "case 16: the version-token restamp is not a flagged candidate — an ordinary version bump is no local modification" "$RS_SET" "CLAUDE.md"
+assert_not_contains "case 16: a create is not an overwrite" "$RS_SET" "help.md"
+assert_not_contains "case 16: …nor a retirement" "$RS_SET" "repo-zzznotacmd"
+assert_eq "case 16: the dry-run wrote nothing — the local patch is still in the working tree" \
+    "local patch" "$(tail -n1 "$RS_TGT/.claude/commands/repo/audit.md")"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- case 17 (repo#1619): Loom-shaped records through the published filter — \`would update <rel>\` still selected, a detail dropped, creates, removals and blocked files left out --"
+# ---------------------------------------------------------------------------
+# Case 12 runs Loom's real resync through this block, but its fixture yields
+# only the plain `would update <rel>` shape. The shapes it cannot easily
+# produce — a parenthesised detail, a create, a removal, a blocked file, the
+# summary line that says "would be updated" mid-line — go through the same
+# lifted block here, printed by a transcript stub in Loom's own formats.
+build_fixture c17 feature/topic none open
+{
+    printf '%s\n' '#!/usr/bin/env bash'
+    cat <<'TRANSCRIPT'
+cat <<'EOF'
+[resync] DRY RUN preview (nothing written):
+  would update roles/guide.md
+  would update .loom/labels.yml (Loom-managed label block)
+  would update package.json (remove decoy "version" field, #4285)
+  would create scripts/new.sh
+  would remove roles/old.md (retired from defaults/, #5981)
+  blocked   scripts/blocked.sh (uncommitted edit would be lost — rerun with --force to override)
+  unchanged roles/minimal.md
+EOF
+exit 2
+TRANSCRIPT
+} > "$CASE_DIR/bin/loom-transcript.sh"
+chmod +x "$CASE_DIR/bin/loom-transcript.sh"
+run_localmod "$REPO" "$CASE_DIR/bin/loom-transcript.sh"
+TR_SET="$(cat "$CASE_DIR/update-tools-would-update.txt" 2>/dev/null)"
+assert_eq "case 17: the lifted check ran to its end — exit 2 is an answer" "0" "$RUN_RC"
+assert_contains "case 17: …reaching its last line" "$RUN_OUT" "LOCALMOD_END"
+assert_eq "case 17: Loom's \`would update <rel>\` records are still selected, as bare paths — the detail dropped" \
+    ".loom/labels.yml package.json roles/guide.md" \
+    "$(LC_ALL=C sort "$CASE_DIR/update-tools-would-update.txt" | tr '\n' ' ' | sed 's/ $//')"
+assert_not_contains "case 17: a create is not an overwrite" "$TR_SET" "scripts/new.sh"
+assert_not_contains "case 17: …nor a removal" "$TR_SET" "roles/old.md"
+assert_not_contains "case 17: …nor a blocked file, which Loom's own guard reports" "$TR_SET" "scripts/blocked.sh"
+assert_not_contains "case 17: …nor an unchanged file, nor the summary's mid-line \"would be updated\"" "$TR_SET" "roles/minimal.md"
+assert_not_contains "case 17: no detail survives into the set" "$TR_SET" "("
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -1361,6 +1523,17 @@ assert_contains "the recovery guidance says to inspect retained staging with unt
 assert_contains "the recovery guidance says to move an ignored local overlap aside before retrying" "$MD" 'move the ignored file aside'
 assert_contains "…and to retry with the same protections against autostash and ignored-file overwrite" "$MD" \
     'retry the merge (keep --no-autostash --no-overwrite-ignore)'
+# repo#1619: Repo Skills' dry run spells an overwrite `would sync`, so a
+# `would update`-only filter flagged nothing for it — a committed local patch
+# was erased under "no local modifications".
+assert_not_contains "the published filter no longer selects \`would update\` alone — Repo Skills never prints it" \
+    "$MD" "sed -n 's/^[[:space:]]*would update[[:space:]]*//p'"
+assert_contains "the prose names both tools' overwrite record" "$MD" '`would update <rel>` | `would sync <path>`'
+assert_contains "the prose names how each tool reports a new file" "$MD" '`would create <rel>` | `would add <path>`'
+assert_contains "…and a retirement, so \`would remove\` is no longer the only deletion the guide names" "$MD" \
+    '`would remove <rel>` | `would drop <path>`'
+assert_contains "the prose says why the pointer-block restamp is dropped rather than flagged" "$MD" 'version-token restamp'
+assert_not_contains "step 4 no longer calls the update list a \`would update\` list" "$MD" 'normal `would update` list'
 
 # ---------------------------------------------------------------------------
 echo ""
