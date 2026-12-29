@@ -1148,6 +1148,43 @@ printf '{}\n' > "$T_FRESH/.agents/hooks.json"
 pf_run "$T_FRESH" >/dev/null
 assert_eq "a fresh install with no reader still fails the preflight" "1" "$?"
 
+# 6f. check 4 asks at the note's destination (repo#1618). From a linked
+# worktree /repo:handoff writes the note to the main checkout, because Loom
+# removes a merged worktree and an ignored file does not keep it, so the
+# verdict must come from the MAIN checkout's ignore rules. The worktree here
+# carries the entry and the main checkout does not: the one arrangement where
+# asking in the wrong checkout reports a note safe that is not.
+T_WTM="$(new_target agy-preflight-main)"
+install_into "$T_WTM" >/dev/null
+: > "$T_WTM/.gitignore"
+git -C "$T_WTM" -c user.email=test@example.com -c user.name='Repo Skills Test' \
+    -c commit.gpgsign=false add .gitignore >/dev/null
+git -C "$T_WTM" -c user.email=test@example.com -c user.name='Repo Skills Test' \
+    -c commit.gpgsign=false commit -qm "gitignore" >/dev/null
+T_WTL="$SCRATCH/agy-preflight-wt"
+git -C "$T_WTM" worktree add -q -b wt "$T_WTL" >/dev/null 2>&1
+printf '.claude/handoff.md\n' > "$T_WTL/.gitignore"
+WT_OUT="$(pf_run "$T_WTL")"
+assert_contains "linked worktree: check 4 reports the main checkout's missing rule, not the worktree's entry" \
+    "$WT_OUT" "check 4: .claude/handoff.md is not gitignored"
+assert_not_contains "linked worktree: the worktree's own entry is not consulted" "$WT_OUT" \
+    "check 4: .claude/handoff.md is gitignored"
+printf '.claude/handoff.md\n' > "$T_WTM/.gitignore"
+WT_OUT="$(pf_run "$T_WTL")"
+assert_contains "linked worktree: the main checkout's entry is what makes the note safe" "$WT_OUT" \
+    "check 4: .claude/handoff.md is gitignored"
+mkdir -p "$T_WTM/.claude"
+printf '# Handoff\n' > "$T_WTM/.claude/handoff.md"
+git -C "$T_WTM" -c commit.gpgsign=false add -f .claude/handoff.md
+WT_OUT="$(pf_run "$T_WTL")"
+assert_contains "linked worktree: a note tracked in the main checkout is reported TRACKED" "$WT_OUT" \
+    "check 4: .claude/handoff.md is TRACKED"
+git -C "$T_WTM" rm -q --cached .claude/handoff.md
+# The main checkout itself is unchanged by the rule.
+WT_OUT="$(pf_run "$T_WTM")"
+assert_contains "main checkout: check 4 reads its own rules as before" "$WT_OUT" \
+    "check 4: .claude/handoff.md is gitignored"
+
 # Run the exact hook commands from the linked consumer's .agents directory.
 printf '.claude/handoff.md\n' > "$T_L1/.gitignore"
 printf '# Handoff\nNext: verify linked dispatch\n' > "$T_L1/.claude/handoff.md"

@@ -13,11 +13,22 @@ verdict on `.claude/handoff.md`; only the reader check decides the block's
 exit status.
 
 ```bash
+# Where the note lives (step 4): a linked worktree's note goes to the main
+# checkout, which Loom's cleanup does not remove. NOTE_ROOT is the checkout
+# that holds it, so check 4 asks there.
+NOTE_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || NOTE_ROOT="$PWD"
+COMMON="$(git -C "$NOTE_ROOT" rev-parse --git-common-dir 2>/dev/null)" || COMMON=""
+GITDIR="$(git -C "$NOTE_ROOT" rev-parse --absolute-git-dir 2>/dev/null)" || GITDIR=""
+if test "$COMMON" = "${COMMON#/}"; then COMMON="$NOTE_ROOT/$COMMON"; fi
+case "$COMMON" in */.git)
+  if test -n "$GITDIR" && test "$GITDIR" != "$COMMON"; then NOTE_ROOT="${COMMON%/.git}"; fi ;;
+esac
+
 # Check 4 — is the note safe from being committed? Non-blocking: it
 # auto-fixes (see below), so it prints its verdict and never the exit status.
-if git check-ignore -q .claude/handoff.md; then
+if git -C "$NOTE_ROOT" check-ignore -q .claude/handoff.md; then
   echo "check 4: .claude/handoff.md is gitignored"
-elif git ls-files --error-unmatch .claude/handoff.md >/dev/null 2>&1; then
+elif git -C "$NOTE_ROOT" ls-files --error-unmatch .claude/handoff.md >/dev/null 2>&1; then
   echo "check 4: .claude/handoff.md is TRACKED — no ignore rule protects it"
 else
   echo "check 4: .claude/handoff.md is not gitignored — add the entry"
@@ -83,16 +94,16 @@ activate a compatible version in the recorded channel. If
 The check-4 verdict never blocks; it auto-fixes, exactly as check 4 does in
 the Claude Code path. `install.sh` writes no `.claude/handoff.md` rule, so a
 fresh install reports `not gitignored` until the entry exists: add a
-`.claude/handoff.md` line to `.gitignore`, only if that file does not already
-carry that line, and say that it was added. Then rerun
-`git check-ignore -q .claude/handoff.md`: an existing or new line can lose to
-a later `!` rule. If it still fails, name the winning rule to the operator
-(`git check-ignore -v .claude/handoff.md`) and do not write the note to disk.
-Under `--dry-run`, report the verdict and add nothing. `TRACKED` means the
-note is already in the index, which no ignore rule can protect: do not add
-one, report it, and leave
-`git rm --cached .claude/handoff.md` to the operator. Until then step 4 leaves
-the file as it is and gives the note in the conversation.
+`.claude/handoff.md` line to `$NOTE_ROOT/.gitignore`, only if that file does
+not already carry that line, and say that it was added. Then rerun
+`git -C "$NOTE_ROOT" check-ignore -q .claude/handoff.md`: an existing or new
+line can lose to a later `!` rule. If it still fails, name the winning rule to
+the operator (`git -C "$NOTE_ROOT" check-ignore -v .claude/handoff.md`) and do
+not write the note to disk. Under `--dry-run`, report the verdict and add
+nothing. `TRACKED` means the note is already in the index, which no ignore
+rule can protect: do not add one, report it, and leave
+`git -C "$NOTE_ROOT" rm --cached .claude/handoff.md` to the operator. Until
+then step 4 leaves the file as it is and gives the note in the conversation.
 
 ## Version check (step 3)
 
@@ -112,20 +123,86 @@ even under `--force`.
 
 | Runtime | Quit | Update | Relaunch | Note |
 |---|---|---|---|---|
-| Antigravity CLI | `Ctrl+D Ctrl+D` or `/exit` | `agy update` | `cd <repo-root> && agy` (`agy -c` resumes) | announced by path and age by the `.agents/hooks.json` SessionStart hook when the reader preflight passes; it passes on none of the note, so the next session reads `.claude/handoff.md` itself. After a forced reader failure, run `cat .claude/handoff.md`. |
-| Codex CLI | `Ctrl+C` or `/exit` | `npm update -g @openai/codex` | `cd <repo-root> && codex` | not announced: `cat .claude/handoff.md` |
+| Antigravity CLI | `Ctrl+D Ctrl+D` or `/exit` | `agy update` | `cd <repo-root> && agy` (`agy -c` resumes) | announced by path and age by the `.agents/hooks.json` SessionStart hook when the reader preflight passes; it passes on none of the note, so the next session reads it itself. After a forced reader failure, run `cat <note-path>`. |
+| Codex CLI | `Ctrl+C` or `/exit` | `npm update -g @openai/codex` | `cd <repo-root> && codex` | not announced: `cat <note-path>` (`$NOTE_ROOT/.claude/handoff.md`, expanded) |
 
-## Destination check (step 4, every runtime)
+## Publishing the note (step 4, every runtime)
 
 The shipped reader skips a note that git tracks, a symlink or non-file, and a
-note under a symlinked or separately checked-out `.claude/`. A write to such a
-destination succeeds and is never announced. Run this before writing either
-half; a non-zero exit sends the note to chat.
+note under a symlinked or separately checked-out `.claude/`. A separate check
+followed by a write can land somewhere else, so this block checks and writes in
+one process, bound to the directory it checked. Set `NOTE_ROOT` with check 4's
+lines, put the whole note between the two `REPO_HANDOFF_NOTE_END` markers (pick
+another marker if a line of the note is exactly that) and run it. Exit 0 means
+the note is published: only then add the memory pointer. Any other exit sends
+the note to chat.
 
 ```bash
-(cd "$(git rev-parse --show-toplevel)" && n=.claude/handoff.md &&
-  test ! -L .claude && test ! -L "$n" &&
-  { test ! -e "$n" || { test -f "$n" && test -r "$n"; }; } &&
-  test ! -e .claude/.git && test ! -L .claude/.git &&
-  tracked="$(git --icase-pathspecs ls-files -- "$n")" && test -z "$tracked")
+(cd "${NOTE_ROOT:?}" && python3 -I -S -c '
+import os, stat, subprocess, sys
+
+body = sys.stdin.buffer.read()
+directory = os.path.join(os.getcwd(), ".claude")
+name, temp = "handoff.md", ".handoff.md.%d.tmp" % os.getpid()
+note = ".claude/handoff.md"
+
+def require(ok, why):
+    if not ok:
+        sys.exit("handoff note not published: " + why)
+
+def check():
+    require(os.path.samestat(os.fstat(parent), os.lstat(directory)), ".claude/ changed")
+    require(not os.path.lexists(os.path.join(directory, ".git")), ".claude/ is its own checkout")
+    try:
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        info = None
+    require(info is None or stat.S_ISREG(info.st_mode) and os.access(name, os.R_OK, dir_fd=parent),
+            "the note is not a readable regular file")
+    require(subprocess.call(["git", "check-ignore", "-q", note]) == 0, "git does not ignore it")
+    # The reader identity rule: another case spelling counts only if it is this file.
+    tracked = subprocess.check_output(["git", "--icase-pathspecs", "ls-files", "-z", "--", note])
+    for path in tracked.split(b"\0")[:-1]:
+        require(path != os.fsencode(note), "git tracks it")
+        try:
+            indexed = os.stat(path)
+        except FileNotFoundError:
+            continue
+        require(info is None or not os.path.samestat(info, indexed), "git tracks it")
+    return info
+
+require(body.strip(), "empty note")
+try:
+    os.mkdir(directory)
+except FileExistsError:
+    pass
+parent = os.open(directory, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW)
+check()
+fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=parent)
+try:
+    with os.fdopen(fd, "wb") as out:
+        out.write(body)
+        out.flush()
+        written = os.fstat(out.fileno())
+    check()
+    # Replaces the name itself: a link put there meanwhile is never followed.
+    os.rename(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
+finally:
+    if os.access(temp, os.F_OK, dir_fd=parent, follow_symlinks=False):
+        os.unlink(temp, dir_fd=parent)
+published = False
+try:
+    info = check()
+    require(info is not None and os.path.samestat(info, written), "the note changed")
+    published = True
+finally:
+    if not published:
+        try:
+            if os.path.samestat(written, os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                os.unlink(name, dir_fd=parent)
+        except FileNotFoundError:
+            pass
+') <<'REPO_HANDOFF_NOTE_END'
+<the handoff note>
+REPO_HANDOFF_NOTE_END
 ```

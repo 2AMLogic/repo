@@ -882,6 +882,7 @@ run_hook_sibling_as_role "$BARE" startup "$SIBROOT" "builder"
 assert_eq    "LOOM_ROLE + sibling scan: exit 0"           "0" "$HOOK_EXIT"
 assert_empty "LOOM_ROLE + sibling scan: no output"        "$HOOK_OUT"
 
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- fail-open on malformed / missing input --"
@@ -921,6 +922,236 @@ CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // 
 assert_contains  "non-git cwd: falls back to cwd as root" "$CTX" "$NOGIT/.claude/handoff.md"
 run_hook_pointer "$NOGIT" startup 1
 assert_contains  "non-git cwd: pointer still names the local note" "$HOOK_OUT" "$NOGIT/.claude/handoff.md"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- linked worktree: the note lives in the main checkout (#1618) --"
+# ---------------------------------------------------------------------------
+# The loss this exists for, with git alone: Loom removes a merged worktree
+# once git reports it clean, and an ignored file does not make a worktree
+# dirty, so a note written INTO the worktree went with it and the next session
+# never saw it. /repo:handoff now writes a linked worktree's note to the main
+# checkout, so this hook must find it there - where the next session opens -
+# and from any other checkout of the same repository, while a note at the old
+# path (this checkout's own .claude/handoff.md) is read exactly as before.
+#
+# The writer's destination rule (NOTE_ROOT) is lifted out of the command's own
+# text and RUN here, so this exercises what an operator's agent reads, not a
+# copy that can drift from it; the Antigravity preflight block carries the same
+# lines and is held equal to them.
+source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/handoff-preflight.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/git-fixture.sh"
+git_fixture_scrub_env
+
+hook_ctx() {  # <cwd> [source] -> additionalContext, or empty
+    run_hook "$1" "${2:-startup}"
+    printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null
+}
+hook_path() {  # <cwd> -> the Path line of the banner, or empty
+    hook_ctx "$1" | sed -n 's/^  Path: //p'
+}
+
+NOTE_ROOT_RULE="$(handoff_lift_note_root "$REPO_ROOT/commands/repo/handoff.md")"
+if [[ -n "$NOTE_ROOT_RULE" ]]; then
+    ok "writer: the NOTE_ROOT rule is extractable from handoff.md"
+else
+    no "writer: the NOTE_ROOT rule is extractable from handoff.md" "no NOTE_ROOT lines in commands/repo/handoff.md"
+fi
+# An empty rule names no destination at all, so nothing below can be written
+# anywhere sensible: record the rest as skipped rather than guess a root.
+if [[ -z "$NOTE_ROOT_RULE" ]]; then
+    skip "the linked-worktree cases (the NOTE_ROOT rule is absent from handoff.md)" "NOTE_ROOT rule not lifted"
+else
+
+    assert_eq "writer: the Antigravity preflight block carries the identical NOTE_ROOT lines" \
+        "$NOTE_ROOT_RULE" "$(handoff_lift_note_root "$REPO_ROOT/skills/repo/references/handoff-runtimes.md")"
+
+    note_root_of() {  # <cwd> -> the writer's NOTE_ROOT for that checkout
+        ( cd "$1" 2>/dev/null && eval "$NOTE_ROOT_RULE" && printf '%s' "$NOTE_ROOT" )
+    }
+
+    # A repository with a main checkout and one linked worktree on a branch of its
+    # own - the Loom issue-worktree shape.
+    WTMAIN="$SCRATCH/wtmain"
+    git_fixture_init "$WTMAIN" >/dev/null 2>&1
+    git -C "$WTMAIN" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init >/dev/null 2>&1
+    WT="$SCRATCH/wtmain-issue"
+    git -C "$WTMAIN" worktree add -q -b issue "$WT" >/dev/null 2>&1
+    if [[ -f "$WT/.git" ]]; then
+        ok "fixture: a linked worktree of the main checkout"
+    else
+        no "fixture: a linked worktree of the main checkout" "$(ls -a "$WT" 2>&1)"
+    fi
+
+    # (a) Where the writer puts it: the main checkout from the worktree, unchanged
+    #     anywhere else - and the same place this hook reads from, by parity.
+    mkdir -p "$WTMAIN/sub"
+    assert_eq "writer: main checkout keeps its own note"          "$WTMAIN" "$(note_root_of "$WTMAIN")"
+    assert_eq "writer: ...from a subdirectory too"                "$WTMAIN" "$(note_root_of "$WTMAIN/sub")"
+    assert_eq "writer: a linked worktree's note goes to the main checkout" "$WTMAIN" "$(note_root_of "$WT")"
+
+    # Write the note the way step 4 does from the worktree: the ignore entry and
+    # the note both land at NOTE_ROOT. Nothing is written into the worktree.
+    NR="$(note_root_of "$WT")"
+    printf '.claude/handoff.md\n' > "$NR/.gitignore"
+    mkdir -p "$NR/.claude"
+    printf '%s' "$NOTE_BODY" > "$NR/.claude/handoff.md"
+    assert_eq "written from the worktree: the worktree itself stays clean" "" "$(git -C "$WT" status --porcelain 2>&1)"
+
+    # (b) A session that opens in the worktree, before any removal, already reads
+    #     the main checkout's note - with its real path, so the one-shot deletion
+    #     lands on the file that survives.
+    run_hook "$WT" startup
+    assert_eq        "worktree session: exit 0"                   "0" "$HOOK_EXIT"
+    if printf '%s' "$HOOK_OUT" | jq -e . >/dev/null 2>&1; then
+        ok "worktree session: stdout is well-formed JSON"
+    else
+        no "worktree session: stdout is well-formed JSON" "got [$HOOK_OUT]"
+    fi
+    LINES=$(printf '%s' "$HOOK_OUT" | grep -c . || true)
+    assert_eq        "worktree session: exactly one output line"  "1" "$LINES"
+    CTX=$(hook_ctx "$WT")
+    assert_contains  "worktree session: names the main checkout's note path" "$CTX" "$WTMAIN/.claude/handoff.md"
+    assert_contains  "worktree session: says the note lives in the main checkout" "$CTX" "Home: the main checkout"
+    assert_contains  "worktree session: inlines the body"        "$CTX" "PR #41 awaits review"
+    assert_contains  "worktree session: deletion directive present" "$CTX" "delete both the note and its pointer"
+    assert_not_contains "worktree session: this checkout has no note of its own" "$CTX" "$WT/.claude/handoff.md"
+    assert_not_contains "worktree session: not the sibling scan"  "$CTX" "sibling scan"
+    assert_eq        "hook and writer agree on the note's checkout" "$NR/.claude/handoff.md" "$(hook_path "$WT")"
+    CTX=$(hook_ctx "$WT" resume)
+    assert_contains  "worktree session: fires on resume too"     "$CTX" "$WTMAIN/.claude/handoff.md"
+    # Read-only, wherever the note is read from.
+    WT_SUM=$(cksum < "$WTMAIN/.claude/handoff.md")
+    WT_MTIME=$(mtime_of "$WTMAIN/.claude/handoff.md")
+    run_hook "$WT" startup
+    assert_eq        "worktree session: main note content unchanged" "$WT_SUM" "$(cksum < "$WTMAIN/.claude/handoff.md")"
+    assert_eq        "worktree session: main note mtime unchanged"   "$WT_MTIME" "$(mtime_of "$WTMAIN/.claude/handoff.md")"
+    run_hook_as_role "$WT" startup "builder"
+    assert_empty     "LOOM_ROLE + main-checkout note from a worktree: no output" "$HOOK_OUT"
+    run_hook_sibling "$WT" startup "$SIBROOT"
+    CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
+    assert_contains  "main-checkout note wins over the opt-in sibling scan" "$CTX" "$WTMAIN/.claude/handoff.md"
+    assert_not_contains "...so the sibling scan is not reached"  "$CTX" "sibling scan"
+
+    # (c) The acceptance case: remove the worktree the normal way - no --force -
+    #     then read the note back from the main checkout.
+    git -C "$WTMAIN" worktree remove "$WT" >/dev/null 2>&1
+    assert_eq        "a worktree holding no note is removed the normal way" "0" "$?"
+    if [[ -e "$WT" ]]; then
+        no "the worktree directory is gone" "$WT still exists"
+    else
+        ok "the worktree directory is gone"
+    fi
+    if [[ -f "$WTMAIN/.claude/handoff.md" ]]; then
+        ok "the note survives the removal"
+    else
+        no "the note survives the removal" "$WTMAIN/.claude/handoff.md is gone"
+    fi
+    run_hook "$WTMAIN" startup
+    assert_eq        "after removal: exit 0"                     "0" "$HOOK_EXIT"
+    CTX=$(hook_ctx "$WTMAIN")
+    assert_contains  "after removal: the main checkout surfaces the note" "$CTX" "$WTMAIN/.claude/handoff.md"
+    assert_contains  "after removal: body intact"                "$CTX" "PR #41 awaits review"
+    assert_not_contains "after removal: the ordinary banner, no main-checkout line" "$CTX" "Home:"
+    assert_contains  "after removal: deletion directive present" "$CTX" "delete both the note and its pointer"
+    CTX=$(hook_ctx "$WTMAIN/sub" resume)
+    assert_contains  "after removal: from a subdirectory, on resume" "$CTX" "$WTMAIN/.claude/handoff.md"
+
+    # (d) The old path still wins where it exists: a note in THIS checkout is read
+    #     as before, even when the main checkout has one too.
+    WT2="$SCRATCH/wtmain-second"
+    git -C "$WTMAIN" worktree add -q -b second "$WT2" >/dev/null 2>&1
+    mkdir -p "$WT2/.claude"
+    assert_eq        "writer: ...from a subdirectory of a worktree" "$WTMAIN" "$(note_root_of "$WT2/.claude")"
+    # But a session that has already opened in a worktree of its own reads the
+    # main checkout's note from any of its subdirectories, as in (b).
+    WT3="$SCRATCH/wtmain-third"
+    git -C "$WTMAIN" worktree add -q -b third "$WT3" >/dev/null 2>&1
+    mkdir -p "$WT3/.claude/sub"
+    assert_eq        "main-checkout note: from a subdirectory of a worktree" "$NR/.claude/handoff.md" "$(hook_path "$WT3/.claude")"
+    assert_eq        "main-checkout note: ...one level deeper"  "$NR/.claude/handoff.md" "$(hook_path "$WT3/.claude/sub")"
+    git -C "$WTMAIN" worktree remove --force "$WT3" >/dev/null 2>&1
+    printf 'second-worktree-local-sentinel\n' > "$WT2/.claude/handoff.md"
+    CTX=$(hook_ctx "$WT2")
+    assert_contains     "old path: a note in this checkout is still found" "$CTX" "$WT2/.claude/handoff.md"
+    assert_contains     "old path: its body, not the main checkout's"      "$CTX" "second-worktree-local-sentinel"
+    assert_not_contains "old path: the main checkout's note is not mixed in" "$CTX" "PR #41 awaits review"
+    assert_not_contains "old path: no main-checkout line"                 "$CTX" "Home: the main checkout"
+    run_hook_as_role "$WT2" startup "judge"
+    assert_empty     "old path: role gating unchanged"          "$HOOK_OUT"
+
+    # (e) The premise, with git alone, so the rule above has a reason to exist: an
+    #     ignored note INSIDE a worktree leaves it clean, so the normal removal
+    #     takes the note with it. (The ignore rule comes from the shared
+    #     info/exclude, so the worktree has no change of its own to show.)
+    printf '.claude/handoff.md\n' >> "$WTMAIN/.git/info/exclude"
+    printf 'lost-with-the-worktree-sentinel\n' > "$WT2/.claude/handoff.md"
+    assert_eq        "premise: an ignored note leaves the worktree clean" "" "$(git -C "$WT2" status --porcelain 2>&1)"
+    CTX=$(hook_ctx "$WT2")
+    assert_contains  "premise: ...while it exists, the hook still reads it" "$CTX" "lost-with-the-worktree-sentinel"
+    git -C "$WTMAIN" worktree remove "$WT2" >/dev/null 2>&1
+    assert_eq        "premise: the normal removal succeeds"     "0" "$?"
+    if [[ -e "$WT2" ]]; then
+        no "premise: the worktree-local note went with the worktree" "$WT2 still exists"
+    else
+        ok "premise: the worktree-local note went with the worktree"
+    fi
+    CTX=$(hook_ctx "$WTMAIN")
+    assert_contains  "premise: the main checkout's note is what remains" "$CTX" "$WTMAIN/.claude/handoff.md"
+
+    # (f) Not every repository has a main checkout: a bare repository's worktrees
+    #     share only `x.git`, so there is nowhere to keep a note for them and the
+    #     note stays in this checkout. Writer and reader agree.
+    WTBARE="$SCRATCH/wtbare.git"
+    git clone -q --bare "$WTMAIN" "$WTBARE" >/dev/null 2>&1
+    git_fixture_harden "$WTBARE"
+    WTBW="$SCRATCH/wtbare-wt"
+    git -C "$WTBARE" worktree add -q -b topic "$WTBW" >/dev/null 2>&1
+    if [[ -f "$WTBW/.git" ]]; then
+        ok "fixture: a linked worktree of a bare repository"
+    else
+        no "fixture: a linked worktree of a bare repository" "$(git -C "$WTBARE" worktree add "$WTBW" 2>&1)"
+    fi
+    assert_eq        "bare: the writer keeps the note in this checkout" "$WTBW" "$(note_root_of "$WTBW")"
+    assert_empty     "bare: no note anywhere -> silence"        "$(hook_ctx "$WTBW")"
+    mkdir -p "$WTBW/.claude"
+    printf 'bare-worktree-sentinel\n' > "$WTBW/.claude/handoff.md"
+    CTX=$(hook_ctx "$WTBW")
+    assert_contains  "bare: this checkout's note is read"       "$CTX" "$WTBW/.claude/handoff.md"
+    assert_not_contains "bare: no main-checkout line"           "$CTX" "Home: the main checkout"
+
+    # (g) Parity, on the remaining shapes: wherever the writer would put the note
+    #     is where the hook reads it from.
+    assert_eq        "parity: main checkout"                    "$WTMAIN/.claude/handoff.md" "$(hook_path "$WTMAIN")"
+    assert_eq        "parity: non-git directory (the cwd itself)" "$NOGIT/.claude/handoff.md" "$(hook_path "$NOGIT")"
+    assert_eq        "parity: non-git directory, writer"        "$NOGIT" "$(note_root_of "$NOGIT")"
+
+    # (h) The main checkout's note passes the same eligibility checks as a
+    #     local one, and pointer-only mode names it without its body (#1606).
+    ELMAIN="$SCRATCH/eligible-main"; ELWT="$SCRATCH/eligible-wt"
+    git_fixture_init "$ELMAIN" -b main >/dev/null 2>&1
+    git -C "$ELMAIN" commit -q --allow-empty -m init
+    git -C "$ELMAIN" worktree add -q "$ELWT" -b topic >/dev/null 2>&1
+    ELMAIN="$(cd "$ELMAIN" && pwd -P)"; ELWT="$(cd "$ELWT" && pwd -P)"
+    mkdir -p "$ELMAIN/.claude" "$ELWT/.claude"
+    printf 'main-body-sentinel\n' > "$ELMAIN/.claude/handoff.md"
+    CTX=$(printf '{"cwd":"%s","source":"startup"}' "$ELWT" | env -u LOOM_ROLE -u REPO_HANDOFF_SIBLING_ROOT REPO_HANDOFF_POINTER_ONLY=1 bash "$HOOK" 2>/dev/null)
+    assert_contains     "main note, pointer only: names the path" "$CTX" "$ELMAIN/.claude/handoff.md"
+    assert_not_contains "main note, pointer only: no body"        "$CTX" "main-body-sentinel"
+    printf 'tracked-worktree-sentinel\n' > "$ELWT/.claude/handoff.md"
+    git -C "$ELWT" add -f .claude/handoff.md
+    CTX=$(hook_ctx "$ELWT")
+    assert_contains     "tracked worktree note: the main note is read"   "$CTX" "main-body-sentinel"
+    assert_not_contains "tracked worktree note: its body is not"        "$CTX" "tracked-worktree-sentinel"
+    git -C "$ELWT" rm -q -f .claude/handoff.md
+    git -C "$ELMAIN" add -f .claude/handoff.md
+    assert_empty "tracked main note: silence from the worktree" "$(hook_ctx "$ELWT")"
+    git -C "$ELMAIN" rm -q --cached .claude/handoff.md
+    mv "$ELMAIN/.claude/handoff.md" "$ELMAIN/real-note"
+    ln -s ../real-note "$ELMAIN/.claude/handoff.md"
+    assert_empty "symlinked main note: silence from the worktree" "$(hook_ctx "$ELWT")"
+
+fi  # NOTE_ROOT_RULE lifted
 
 # ---------------------------------------------------------------------------
 echo ""

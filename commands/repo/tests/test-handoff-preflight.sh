@@ -527,8 +527,13 @@ assert_contains "step 5 handles a saved note after a forced reader failure" "$RE
     'Under `--force` past a failed step-0 preflight'
 assert_matches "step 5 says the note will NOT be announced" "$RESTART_SECTION" \
     'NOT be announced|not be announced'
+# repo#1618: the note may live in the main checkout while the operator
+# relaunches in a worktree, so the manual read names step 4's path rather than
+# a relative one. Retargeted, not relaxed: the operator is still told to cat it.
 assert_contains "step 5 tells the operator to read it by hand" "$RESTART_SECTION" \
-    "cat .claude/handoff.md"
+    "read it yourself:  cat <note-path>"
+assert_contains "the manual read names step 4's note path" "$RESTART_SECTION" \
+    "# \$NOTE_ROOT/.claude/handoff.md, expanded"
 
 # ---------------------------------------------------------------------------
 # 9. The advisories
@@ -593,8 +598,10 @@ if [[ -f "$RUNTIMES" ]]; then
         "$AGY_BLOCK" 'check-ignore -q .claude/handoff.md || exit'
     assert_contains "the Antigravity block prints a check-4 verdict" "$AGY_BLOCK" \
         'echo "check 4: .claude/handoff.md is not gitignored'
+    # repo#1618 retargets the probe to the note's checkout, not relaxes it:
+    # the full command is still demanded, `git -C` included.
     assert_contains "the Antigravity block tells a tracked note from an unignored one" "$AGY_BLOCK" \
-        'git ls-files --error-unmatch .claude/handoff.md'
+        'git -C "$NOTE_ROOT" ls-files --error-unmatch .claude/handoff.md'
     assert_matches "only the reader check decides the block's exit status" "$RT_FLAT" \
         'only the reader check decides the block.s exit status'
     assert_matches "the Antigravity check 4 auto-fixes like the Claude Code one" "$RT_FLAT" \
@@ -602,7 +609,7 @@ if [[ -f "$RUNTIMES" ]]; then
     assert_matches "the guide records that install.sh writes no such rule" "$RT_FLAT" \
         'install\.sh` writes no `\.claude/handoff\.md` rule'
     assert_matches "the repair names the entry to add" "$RT_FLAT" \
-        'add a `\.claude/handoff\.md` line to `\.gitignore`'
+        'add a `\.claude/handoff\.md` line to `\$NOTE_ROOT/\.gitignore`'
     assert_matches "a repeated run adds no duplicate entry" "$RT_FLAT" \
         'only if that file does not already carry that line'
     assert_matches "the Antigravity repair is reported, not silent" "$RT_FLAT" \
@@ -612,11 +619,11 @@ if [[ -f "$RUNTIMES" ]]; then
     assert_matches "a tracked note is not made safe by an ignore rule" "$RT_FLAT" \
         'TRACKED` means the note is already in the index, which no ignore rule can protect: do not add one, report it'
     assert_contains "a tracked note is left to the operator" "$RT_BODY" \
-        '`git rm --cached .claude/handoff.md` to the operator'
+        '`git -C "$NOTE_ROOT" rm --cached .claude/handoff.md` to the operator'
     assert_matches "the guide rechecks the effective rule after the repair" "$RT_FLAT" \
-        'Then rerun `git check-ignore -q \.claude/handoff\.md`'
+        'Then rerun `git -C "\$NOTE_ROOT" check-ignore -q \.claude/handoff\.md`'
     assert_matches "an overriding rule is named and the disk write withheld" "$RT_FLAT" \
-        'name the winning rule to the operator \(`git check-ignore -v \.claude/handoff\.md`\) and do not write the note to disk'
+        'name the winning rule to the operator \(`git -C "\$NOTE_ROOT" check-ignore -v \.claude/handoff\.md`\) and do not write the note to disk'
     assert_matches "a tracked note is preserved at the write step" "$RT_FLAT" \
         'step 4 leaves the file as it is and gives the note in the conversation'
 else
@@ -629,17 +636,17 @@ STEP4_FLAT="$(awk '/^### 4\. / { s = 1 } s && /^\*\*What goes in/ { exit } s' "$
 assert_matches "step 4 checks the effective ignore rule just before writing" "$STEP4_FLAT" \
     '[Jj]ust before writing, run `git check-ignore -q` on it'
 assert_matches "step 4 withholds the write for a tracked or overridden note" "$STEP4_FLAT" \
-    'If it fails \(the reader would skip the note\), write neither half: say why and give the note in chat'
-assert_matches "step 4 runs the destination check before writing, on every runtime" "$STEP4_FLAT" \
-    'First run the destination check in `\.claude/skills/repo/references/handoff-runtimes\.md`.*on every runtime'
-assert_matches "step 4 withholds the write when a later rule wins" "$STEP4_FLAT" \
-    'If it still fails \(a `!` rule wins\), do the same'
+    'If it exits non-zero \(tracked, a `!` rule wins, or a destination the reader would skip\), write neither half: say why and give the note in chat'
+assert_matches "step 4 writes through the publish block, on every runtime" "$STEP4_FLAT" \
+    'write it with the publish block, never a file-write tool.*`\.claude/skills/repo/references/handoff-runtimes\.md`.*on every runtime'
+assert_matches "step 4 adds the memory pointer only after publication" "$STEP4_FLAT" \
+    'after publication succeeds: a pointer'
 assert_matches "a note given in chat ends with the copy reminder, not the restart block" \
     "$(tr '\n' ' ' <"$HANDOFF")" 'If step 4 gave the note only in chat.*Only print a restart block after step 4 writes the new note to disk'
 
-# The published destination check against the shipped reader: each destination
-# is checked, then a note is written through it and the hook is asked.
-DEST_BLOCK="$(awk '/^## Destination check/ { s = 1 } s && /^```bash$/ { b = 1; next } b && /^```$/ { exit } b' "$RUNTIMES")"
+# The published publish block against the shipped reader: each destination is
+# written through the block, then the hook is asked.
+DEST_BLOCK="$(awk '/^## Publishing the note/ { s = 1 } s && /^```bash$/ { b = 1; next } b && /^```$/ { exit } b' "$RUNTIMES")"
 if command -v python3 >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && [[ -n "$DEST_BLOCK" ]]; then
     DEST_TMP="$(mktemp -d)"
     dest_case() {  # <label> <eligible: yes|no> <setup, run in a fresh repository>
@@ -647,15 +654,16 @@ if command -v python3 >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && [[ -n 
         git_fixture_init "$repo" -b main >/dev/null 2>&1
         repo="$(cd "$repo" && pwd -P)"
         mkdir -p "$repo/sub"
+        echo '.claude/handoff.md' >>"$repo/.git/info/exclude"
         (cd "$repo" && eval "$3") >/dev/null 2>&1
-        (cd "$repo/sub" && bash -c "$DEST_BLOCK") >/dev/null 2>&1 && got=yes
-        assert_eq "destination check: $1" "$2" "$got"
-        mkdir -p "$repo/.claude" 2>/dev/null
-        [[ -d "$repo/.claude/handoff.md" ]] || printf 'next\n' >"$repo/.claude/handoff.md"
+        (cd "$repo/sub" && NOTE_ROOT="$repo" bash -c "$DEST_BLOCK") >/dev/null 2>&1 && got=yes
+        assert_eq "publish: $1" "$2" "$got"
         out="$(jq -nc --arg w "$repo" '{cwd:$w, source:"startup"}' \
             | env -u LOOM_ROLE -u REPO_HANDOFF_SIBLING_ROOT -u ANTIGRAVITY_AGENT bash "$HOOK" 2>/dev/null)"
-        [[ -z "$out" ]] || announced=yes
+        [[ "$out" != *'<the handoff note>'* ]] || announced=yes
         assert_eq "the shipped reader agrees: $1" "$2" "$announced"
+        assert_eq "publish leaves no temporary file: $1" "" \
+            "$(find "$repo" -name '.handoff.md.*.tmp' 2>/dev/null)"
     }
     dest_case "no note yet" yes ':'
     dest_case "an ordinary untracked note" yes 'mkdir .claude && echo old >.claude/handoff.md'
@@ -664,6 +672,16 @@ if command -v python3 >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && [[ -n 
     dest_case "a separately initialized .claude/ checkout" no 'git init -q .claude && echo old >.claude/handoff.md'
     dest_case "a tracked note" no 'mkdir .claude && echo old >.claude/handoff.md && git add -f .claude/handoff.md'
     dest_case "a directory at the note" no 'mkdir -p .claude/handoff.md'
+    dest_case "a note git does not ignore" no ': >.git/info/exclude'
+    # A case variant is another file only on a case-sensitive volume.
+    mkdir "$DEST_TMP/probe" && : >"$DEST_TMP/probe/a"
+    if [[ ! -e "$DEST_TMP/probe/A" ]]; then
+        dest_case "a separate tracked case variant" yes \
+            'mkdir .claude && echo other >.claude/Handoff.md && git add -f .claude/Handoff.md && echo old >.claude/handoff.md'
+    else
+        dest_case "a tracked case variant of the same file" no \
+            'mkdir .claude && echo old >.claude/Handoff.md && git add -f .claude/Handoff.md'
+    fi
     rm -rf "$DEST_TMP"
 else
     skip "destination check behaviour" "python3, jq or the published block missing"
@@ -675,6 +693,60 @@ fi
 # (hooks/repo/tests/test-install-codex-skill.sh), so its detail lives in the guide.
 assert_matches "step 0's Antigravity bullet says its check-4 line never blocks" "$PRE_SECTION" \
     'the repair\. Its check-4 line never blocks\.'
+
+# ---------------------------------------------------------------------------
+# 9d. The note's destination (repo#1618)
+#
+# /repo:handoff wrote .claude/handoff.md into the current checkout and had the
+# repository ignore it. In a Loom issue worktree that lost the note: the
+# post-merge cleanup removes a worktree git reports clean, an ignored file does
+# not make it dirty, and the note went with the worktree before the next
+# session opened. The note now goes to the main checkout when the session is
+# in a linked worktree, and every git question about it is asked there. The
+# rule is shell, published twice (handoff.md check 4 and the Antigravity
+# preflight block), so its BEHAVIOUR is tested where the reader is:
+# hooks/repo/tests/test-session-start-handoff.sh lifts it, runs it from a
+# linked worktree, removes the worktree and reads the note back. What is
+# pinned here is that the command still SAYS it, because prose is where a
+# rewrite silently drops it:
+#
+#   - check 4 asks at NOTE_ROOT in both blocks -- for the ignore verdict AND
+#     the tracked-note probe, since a rule that moves only the first reports
+#     TRACKED from the wrong checkout
+#   - step 4 writes under NOTE_ROOT, re-running check 4's rule (the step-0
+#     shell is gone by then), checks the ignore rule there, and puts that
+#     absolute path in the memory-index pointer: a relative pointer resolves
+#     against a worktree that is about to be removed
+#   - the two published copies are the same lines
+# ---------------------------------------------------------------------------
+echo
+echo "-- 9d. the note's destination (repo#1618) --"
+# shellcheck source=lib/handoff-preflight.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/handoff-preflight.sh"
+NR_DOC="$(handoff_lift_note_root "$HANDOFF")"
+NR_AGY="$(handoff_lift_note_root "$RUNTIMES")"
+if [[ -n "$NR_DOC" ]]; then
+    ok "handoff.md check 4 computes NOTE_ROOT"
+else
+    no "handoff.md check 4 computes NOTE_ROOT" "no NOTE_ROOT lines in $HANDOFF"
+fi
+assert_eq "the Antigravity preflight carries the same NOTE_ROOT lines" "$NR_DOC" "$NR_AGY"
+assert_contains "check 4 asks for the ignore verdict at NOTE_ROOT" "$PRE_SECTION" \
+    'git -C "$NOTE_ROOT" check-ignore -q .claude/handoff.md'
+assert_contains "the Antigravity block asks for the ignore verdict at NOTE_ROOT" "$AGY_BLOCK" \
+    'git -C "$NOTE_ROOT" check-ignore -q .claude/handoff.md'
+assert_matches "step 0 says where the root moves: a linked worktree's note goes to the main checkout" "$PRE_FLAT" \
+    'from a linked worktree the main checkout'
+assert_contains "step 4 writes the note under NOTE_ROOT" "$STEP4_FLAT" \
+    '1. `$NOTE_ROOT/.claude/handoff.md`'
+assert_matches "step 4 re-runs check 4's rule rather than trusting a dead shell" "$STEP4_FLAT" \
+    're-run check 4.s lines for `NOTE_ROOT`'
+assert_matches "step 4's own check runs at NOTE_ROOT" "$STEP4_FLAT" \
+    'run `git check-ignore -q` on it — in `\$NOTE_ROOT`'
+assert_contains "the memory-index pointer carries the note's absolute path" "$STEP4_FLAT" \
+    '- Handoff note at $NOTE_ROOT/.claude/handoff.md — READ FIRST, then delete note + this line.'
+assert_not_contains "no relative pointer survives" "$STEP4_FLAT" \
+    'Handoff note at .claude/handoff.md'
 
 # ---------------------------------------------------------------------------
 # 9b. Both spellings of the installed command (repo#789, repo#971)
