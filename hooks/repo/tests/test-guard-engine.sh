@@ -400,7 +400,7 @@ assert_rust_log_mode() {
     assert_rust_verdict "$1" "$2" "$3" 'allow|worktree-write-confinement|deny|understood|'
 }
 
-assert_rust_v011_parse_failed() {
+assert_rust_parse_failed() {
     REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny assert_rust_verdict "$1" "$2" "$3" 'allow|null|null|failed|parse-error'
 }
 
@@ -580,30 +580,42 @@ else
         assert_rust_hook_allow "pinned $PINNED_VER #944 allow: stdin redirect from <( )" \
             "tee /tmp/loom-944-ok.txt < <(echo hi)" "$PIN_MAIN"
 
-        if [[ "$PINNED_VER" == "0.1.1" ]]; then
+        # 0.1.1 allowed both (2AMLogic/loom#17242) and they were gap pins there;
+        # 0.2.0 denies them, so from here on they are asserted at every pin.
+        assert_rust_hook_deny "pinned $PINNED_VER #944: cp <(echo hi) <main>/evil.sh denies (allowed by 0.1.1)" \
+            "cp <(echo hi) $PIN_MAIN/evil.sh" "$PIN_WT"
+        assert_rust_hook_deny "pinned $PINNED_VER #944: cp <(cat) <main>/evil.sh denies (allowed by 0.1.1)" \
+            "cp <(cat) $PIN_MAIN/evil.sh" "$PIN_WT"
+
+        # Release-specific record (2AMLogic/loom#17242). The assertions below
+        # re-verify the gaps against the release they were recorded on, 0.2.0
+        # (#1337). A pin bump re-runs them against the new release: change the
+        # recorded version in the conditional in a disposable copy, keep the
+        # rows that still reproduce, move the ones the release fixed out to
+        # the unconditional deny block above, and update the recorded version
+        # and labels. Until then the mismatch is a visible skip, never silence.
+        if [[ "$PINNED_VER" != "0.2.0" ]]; then
+            skip "0.2.0 gap pins (2AMLogic/loom#17242)" \
+                "the pin is loom-guard $PINNED_VER; re-verify these gap assertions against it and re-record them"
+        else
             REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny assert_rust_verdict \
-                "pinned 0.1.1 gap (2AMLogic/loom#17242): hook reason and verdict omit resolved destination path" \
+                "pinned 0.2.0 gap (2AMLogic/loom#17242): hook reason and verdict omit resolved destination path" \
                 "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT" "$RUST_DENY_VERDICT" "$PIN_MAIN/evil.sh"
 
-            assert_rust_v011_parse_failed "pinned 0.1.1 gap (2AMLogic/loom#17242): first-arm ;; esac) fails to parse and allows" \
+            assert_rust_parse_failed "pinned 0.2.0 gap (2AMLogic/loom#17242): first-arm ;; esac) fails to parse and allows" \
                 "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac)" "$PIN_WT"
-            assert_rust_v011_parse_failed "pinned 0.1.1 gap (2AMLogic/loom#17242): later-arm ;; esac) fails to parse and allows" \
+            assert_rust_parse_failed "pinned 0.2.0 gap (2AMLogic/loom#17242): later-arm ;; esac) fails to parse and allows" \
                 "cat <(case b in a) echo ok;; b) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac)" "$PIN_WT"
-            assert_rust_v011_parse_failed "pinned 0.1.1 gap (2AMLogic/loom#17242): quoted-pattern ;; esac) fails to parse and allows" \
+            assert_rust_parse_failed "pinned 0.2.0 gap (2AMLogic/loom#17242): quoted-pattern ;; esac) fails to parse and allows" \
                 "cat <(case \"x)\" in \"x)\") cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac)" "$PIN_WT"
-            assert_rust_v011_parse_failed "pinned 0.1.1 #944 design diff: unclosed <( fails to parse and allows" \
+            assert_rust_parse_failed "pinned 0.2.0 #944 design diff: unclosed <( fails to parse and allows" \
                 "cat <(cp /tmp/src.txt $PIN_MAIN/evil.sh" "$PIN_WT"
-            assert_rust_v011_parse_failed "pinned 0.1.1 #944 allow via parse-error: ls >>(true)" \
+            assert_rust_parse_failed "pinned 0.2.0 #944 allow via parse-error: ls >>(true)" \
                 "ls >>(true)" "$PIN_MAIN"
-            assert_rust_v011_parse_failed "pinned 0.1.1 #944 allow via parse-error: ls &>(true)" \
+            assert_rust_parse_failed "pinned 0.2.0 #944 allow via parse-error: ls &>(true)" \
                 "ls &>(true)" "$PIN_MAIN"
-            assert_rust_v011_parse_failed "pinned 0.1.1 #944 allow via parse-error: >(true) cd /tmp" \
+            assert_rust_parse_failed "pinned 0.2.0 #944 allow via parse-error: >(true) cd /tmp" \
                 ">(true) cd /tmp" "$PIN_MAIN"
-
-            assert_rust_hook_allow "pinned 0.1.1 gap (2AMLogic/loom#17242): #944 cp <(echo hi) <main>/evil.sh allows" \
-                "cp <(echo hi) $PIN_MAIN/evil.sh" "$PIN_WT"
-            assert_rust_hook_allow "pinned 0.1.1 gap (2AMLogic/loom#17242): #944 cp <(cat) <main>/evil.sh allows" \
-                "cp <(cat) $PIN_MAIN/evil.sh" "$PIN_WT"
         fi
     fi
 fi
