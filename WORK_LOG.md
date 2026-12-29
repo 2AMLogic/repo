@@ -11,6 +11,13 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-29
+
+- **PR #1627**: test: re-record the guard-engine gap pins against loom-guard 0.2.0; check the suite's shard weight
+- **PR #1336**: test: verify pinned loom-guard confinement for case in procsubs
+- **Issue #1337** (closed): test-guard-engine.sh: restore the gap assertions dropped by the loom-guard 0.2.0 pin, and check the suite's shard weight
+- **Issue #1233** (closed): Verify Rust guard confinement for case clauses in process substitutions
+
 ### 2026-12-28
 
 - **PR #1625**: fix(guard): judge a relative forced rm against the directory a cd put it in (#1624)
@@ -729,7 +736,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 ### 2026-10-31
 - **PR #724**: fix: skip SQL DDL scan of heredoc bodies fed to inert consumers
 - **Issue #721** (closed): guards.sqlDdl blocks a gh comment or issue body whose prose contains a DDL phrase; match only commands that can execute SQL
-
-### 2026-10-29
-- **PR #677**: feat(codex): install each command as its own repo-<verb> skill
 

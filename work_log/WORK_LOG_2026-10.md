@@ -2,6 +2,8 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-29
+- **PR #677**: feat(codex): install each command as its own repo-<verb> skill
 ### 2026-10-23
 - **PR #672**: fix(install): warn on legacy .agents mirror and ignore its sidecar
 - **Issue #670** (closed): Installing over a legacy .agents mirror layout gives a non-canonical tree and leaves .install-local.json un-ignored
