@@ -349,14 +349,12 @@ reset actually did — any earlier and it is speculative.
    auto-memory index (`MEMORY.md` in the memory directory, when one exists): a
    single line, the path absolute so it leads to the surviving file —
    `- Handoff note at $NOTE_ROOT/.claude/handoff.md — READ FIRST, then delete note + this line.`
-   It is passive context, so only a *best-effort backup*. The
-   **SessionStart hook** verified in step 0 is what announces the note.
+   A *best-effort backup*: the step-0 **SessionStart hook** announces the note.
 
 **Both halves are repo-scoped:** a note belongs to the repository it was
 written in, from any of its worktrees, and is invisible from any other one.
-`REPO_HANDOFF_SIBLING_ROOT` (step 0) opts into a list of the sibling checkouts
-that have one — **path and age only, never the body**, and only when this
-repository has no note; absorb one by starting a session there.
+`REPO_HANDOFF_SIBLING_ROOT` (step 0) lists sibling checkouts that have one —
+**path and age only, never the body**, only when this repository has none.
 
 **What goes in — only what is not recoverable from the repo:**
 
