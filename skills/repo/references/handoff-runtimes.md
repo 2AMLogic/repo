@@ -131,7 +131,9 @@ even under `--force`.
 The shipped reader skips a note that git tracks, a symlink or non-file, and a
 note under a symlinked or separately checked-out `.claude/`. A separate check
 followed by a write can land somewhere else, so this block checks and writes in
-one process, bound to the directory it checked. Set `NOTE_ROOT` with check 4's
+one process, bound to the directory it checked. The note is owner-only, and is
+staged in a directory that ignores its own contents, so a run killed part-way
+leaves nothing for `git add` to pick up. Set `NOTE_ROOT` with check 4's
 lines, put the whole note between the two `REPO_HANDOFF_NOTE_END` markers (pick
 another marker if a line of the note is exactly that) and run it. Exit 0 means
 the note is published: only then add the memory pointer. Any other exit sends
@@ -143,7 +145,8 @@ import os, stat, subprocess, sys
 
 body = sys.stdin.buffer.read()
 directory = os.path.join(os.getcwd(), ".claude")
-name, temp = "handoff.md", ".handoff.md.%d.tmp" % os.getpid()
+name = "handoff.md"
+staging = ".handoff-staging.%d.%s" % (os.getpid(), os.urandom(4).hex())
 note = ".claude/handoff.md"
 
 def require(ok, why):
@@ -178,18 +181,33 @@ except FileExistsError:
     pass
 parent = os.open(directory, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW)
 check()
-fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=parent)
+os.mkdir(staging, 0o700, dir_fd=parent)
+stage = None
 try:
-    with os.fdopen(fd, "wb") as out:
+    stage = os.open(staging, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    create = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    # Before any note byte exists: the single-file rule does not cover a second name.
+    with os.fdopen(os.open(".gitignore", create, 0o600, dir_fd=stage), "wb") as out:
+        out.write(b"*\n")
+    with os.fdopen(os.open(name, create, 0o600, dir_fd=stage), "wb") as out:
         out.write(body)
         out.flush()
+        info = check()
+        # A replacement is never more open than the note it replaces.
+        if info is not None:
+            os.fchmod(out.fileno(), info.st_mode & 0o600)
         written = os.fstat(out.fileno())
-    check()
     # Replaces the name itself: a link put there meanwhile is never followed.
-    os.rename(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
+    os.rename(name, name, src_dir_fd=stage, dst_dir_fd=parent)
 finally:
-    if os.access(temp, os.F_OK, dir_fd=parent, follow_symlinks=False):
-        os.unlink(temp, dir_fd=parent)
+    if stage is not None:
+        # The note goes first, so it is never left without the ignore file.
+        for leftover in (name, ".gitignore"):
+            try:
+                os.unlink(leftover, dir_fd=stage)
+            except FileNotFoundError:
+                pass
+    os.rmdir(staging, dir_fd=parent)
 published = False
 try:
     info = check()

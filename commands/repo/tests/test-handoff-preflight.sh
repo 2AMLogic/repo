@@ -662,8 +662,8 @@ if command -v python3 >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && [[ -n 
             | env -u LOOM_ROLE -u REPO_HANDOFF_SIBLING_ROOT -u ANTIGRAVITY_AGENT bash "$HOOK" 2>/dev/null)"
         [[ "$out" != *'<the handoff note>'* ]] || announced=yes
         assert_eq "the shipped reader agrees: $1" "$2" "$announced"
-        assert_eq "publish leaves no temporary file: $1" "" \
-            "$(find "$repo" -name '.handoff.md.*.tmp' 2>/dev/null)"
+        assert_eq "publish leaves no staging directory: $1" "" \
+            "$(find "$repo" -name '.handoff-staging.*' 2>/dev/null)"
     }
     dest_case "no note yet" yes ':'
     dest_case "an ordinary untracked note" yes 'mkdir .claude && echo old >.claude/handoff.md'
@@ -682,6 +682,43 @@ if command -v python3 >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && [[ -n 
         dest_case "a tracked case variant of the same file" no \
             'mkdir .claude && echo old >.claude/Handoff.md && git add -f .claude/Handoff.md'
     fi
+
+    # The note's permissions (umask 022), for a new note and each replacement.
+    mode_case() {  # <label> <expected mode> <existing mode, or none>
+        local repo="$DEST_TMP/$TOTAL"
+        git_fixture_init "$repo" -b main >/dev/null 2>&1
+        echo '.claude/handoff.md' >"$repo/.gitignore"
+        [[ "$3" == none ]] ||
+            { mkdir "$repo/.claude" && echo old >"$repo/.claude/handoff.md" && chmod "$3" "$repo/.claude/handoff.md"; }
+        (cd "$repo" && umask 022 && NOTE_ROOT="$repo" bash -c "$DEST_BLOCK") >/dev/null 2>&1
+        assert_eq "publish mode: $1" "$2" \
+            "$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o7777)[2:])' "$repo/.claude/handoff.md")"
+    }
+    mode_case "a new note is owner-only" 600 none
+    mode_case "a 0600 note stays 0600" 600 600
+    mode_case "a 0400 note stays 0400" 400 400
+    mode_case "a 0644 note is narrowed to the owner" 600 644
+
+    # A publish killed after the body is written, before the rename. The stub
+    # kills its caller on the second ignore check, which follows the write.
+    KILL_REPO="$DEST_TMP/killed"
+    git_fixture_init "$KILL_REPO" -b main >/dev/null 2>&1
+    echo '.claude/handoff.md' >"$KILL_REPO/.gitignore"
+    mkdir "$DEST_TMP/stub"
+    cat >"$DEST_TMP/stub/git" <<STUB
+#!/usr/bin/env bash
+if [[ "\$1" == check-ignore ]]; then
+    echo x >>"$DEST_TMP/checks"
+    [[ \$(grep -c x "$DEST_TMP/checks") -lt 2 ]] || { kill -9 "\$PPID"; exit 1; }
+fi
+exec "$(command -v git)" "\$@"
+STUB
+    chmod +x "$DEST_TMP/stub/git"
+    (cd "$KILL_REPO" && PATH="$DEST_TMP/stub:$PATH" NOTE_ROOT="$KILL_REPO" bash -c "$DEST_BLOCK") >/dev/null 2>&1
+    assert_eq "killed publish: the note's bytes are left behind" "1" \
+        "$(grep -rlF '<the handoff note>' "$KILL_REPO/.claude" 2>/dev/null | wc -l | tr -d ' ')"
+    assert_eq "killed publish: git add would stage nothing under .claude/" "" \
+        "$(git -C "$KILL_REPO" add --dry-run -A -- .claude 2>&1)"
     rm -rf "$DEST_TMP"
 else
     skip "destination check behaviour" "python3, jq or the published block missing"
