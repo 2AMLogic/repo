@@ -3801,10 +3801,11 @@ parse_force_ops() {
                     # Keep arguments available to a command string that can
                     # expand them. A literal command string is its own span.
                     if (!CMDW_UNKNOWN && code !~ /^-|[$`;|&<>(){}"\\\n]|\047/) {
-                        # A literal simple command string: only its first word
-                        # holds command position. Later words are its data.
+                        # A literal simple command string that runs a known
+                        # output command: every later word is its data.
+                        sub(/^[ \t]+/, "", code)
                         split(code, cw, /[ \t]+/)
-                        if (cw[1] != "" && cw[1] !~ /=/ && cw[1] !~ /(^|\/)(git|eval|source|\.|xargs|busybox|timeout|doas|flock|setsid|ionice|stdbuf|unbuffer|sudo|env|command|exec|nice|nohup|time|builtin|noglob|sh|bash|dash|ash|ksh|zsh)$/) return 0
+                        if (cw[1] ~ /^((\/usr)?\/bin\/)?(echo|printf)$/) return 0
                     }
                     return fo_undec_hit(T, (CMDW_UNKNOWN || code ~ /^-|[$`]/) ? m : j, j)
                 }
@@ -9437,6 +9438,42 @@ function sudo_next_tok(T, m, k, masked_redir, sr_in, sr_out,   next_word) {
     }
     return k
 }
+# True when the word always yields exactly one argument: literal text,
+# single quotes, and double quotes holding only scalar or command
+# substitutions. "$@" and array expansions can yield any number of words.
+function sudo_one_word(s,   i, SQ) {
+    SQ = sprintf("%c", 39)
+    while (s != "") {
+        if (substr(s, 1, 1) == SQ) {
+            i = index(substr(s, 2), SQ)
+            if (!i) return 0
+            s = substr(s, i + 2)
+            continue
+        }
+        if (!match(s, /^"([^"$`\\]|\$([A-Za-z_][A-Za-z0-9_]*|[0-9!*?#$-])|\$\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[!*?#$-])\}|\$\([^()$`"\\]*\)|`[^`"$\\]*`)*"/) &&
+            !match(s, /^[A-Za-z0-9_.:\/=+,@%-]+/)) return 0
+        s = substr(s, RLENGTH + 1)
+    }
+    return 1
+}
+# True when the literal prefix o of a dynamic option word proves that the
+# word holds its own value. An attached short value may expand to nothing,
+# which makes sudo take the next word. That is accepted only for user and
+# group names, where a dash-leading word is an error and nothing runs.
+function sudo_opt_bounded(o, sflag, sarg, larg,   j, c, eq, name) {
+    if (substr(o, 1, 2) == "--") {
+        eq = index(o, "=")
+        name = substr(o, 1, eq - 1)
+        return eq && (name == "--preserve-env" || index(larg, " " name " "))
+    }
+    if (substr(o, 1, 1) != "-") return 0
+    for (j = 2; j <= length(o); j++) {
+        c = substr(o, j, 1)
+        if (index(sflag "le", c)) continue
+        return index(sarg, c) && (j < length(o) || index("ugU", c))
+    }
+    return 0
+}
 function sudo_walk_opts(T, m, w, masked_redir, sr_in, sr_out,   o, dynamic, allow_dash, j, n, c, eq, name, val, nv, sflag, sarg, lflag, larg) {
     # Keep walking when the option arity is known and its value is not.
     # A literal prefix can identify an option with an attached expansion.
@@ -9460,7 +9497,8 @@ function sudo_walk_opts(T, m, w, masked_redir, sr_in, sr_out,   o, dynamic, allo
         dynamic = CMDW_UNKNOWN
         if (dynamic && T[w] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) return w
         if (dynamic) {
-            SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1
+            SUDO_UNDEC = 1
+            if (!sudo_one_word(T[w]) || !sudo_opt_bounded(o, sflag, sarg, larg)) SUDO_BOUNDARY_UNDEC = 1
             if (o == "" || o == "-") {
                 if (SUDO_EDIT || SUDO_SHELL) return w
                 SUDO_OPTION_MAY_TAKE_VALUE = 1
@@ -9497,7 +9535,7 @@ function sudo_walk_opts(T, m, w, masked_redir, sr_in, sr_out,   o, dynamic, allo
             if (eq > 0) {
                 val = substr(o, eq + 1)
                 if (name != "--preserve-env" && (!index(larg, " " name " ") ||
-                    (name != "--prompt" && (val == "" || substr(val, 1, 1) == "-")))) SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1
+                    (name != "--prompt" && ((val == "" && !dynamic) || substr(val, 1, 1) == "-")))) SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1
                 w++; continue
             }
             if (index(lflag, " " name " ")) { w++; continue }
@@ -9527,9 +9565,8 @@ function sudo_walk_opts(T, m, w, masked_redir, sr_in, sr_out,   o, dynamic, allo
         nv = sudo_next_tok(T, m, w + 1, masked_redir, sr_in, sr_out)
         if (nv == -1 || nv > m) { SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1; return m + 1 }
         val = cmdword_static(T[nv])
-        if (CMDW_UNKNOWN && T[nv] ~ /^"[^"]*"$/) {
-            # A fully double-quoted word is exactly one operand: its value is
-            # unknown, but the option boundary is not.
+        if (CMDW_UNKNOWN && sudo_one_word(T[nv])) {
+            # The value is unknown, but the option boundary is not.
             SUDO_UNDEC = 1
         } else if (CMDW_UNKNOWN || (!allow_dash && (val == "" || substr(val, 1, 1) == "-"))) SUDO_UNDEC = SUDO_BOUNDARY_UNDEC = 1
         w = nv + 1

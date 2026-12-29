@@ -12815,6 +12815,15 @@ assert_952_allow "#952: sudo grouped -nl after a quoted -p value only queries po
 assert_952_deny "#952: sudo quoted option value still checks calling-shell redirections" \
     'sudo -u "$RUN_AS" -l touch '"$_E952 > $_E952" "$WTC952_WT" "$_T952" "$_E952"
 
+for _O952 in '-u"$RUN_AS"' '--user="$RUN_AS"' '-nu"${RUN_AS}"'; do
+    assert_952_allow "#952: sudo attached scalar $_O952 then -l only queries policy" \
+        "sudo $_O952 -l touch $_E952" "$WTC952_WT"
+done
+for _O952 in '-u "$@"' '-u "${A[@]}"' '-u"$@"' '--user="${A[@]}"' '-p"$P"'; do
+    assert_952_deny "#952: sudo multi-word $_O952 does not prove a policy query" \
+        "sudo $_O952 -l touch $_E952" "$WTC952_WT" "$_T952" "$_E952"
+done
+unset _O952
 git -C "$WTC952_MAIN" worktree remove --force "$WTC952_WT" >/dev/null 2>&1 || true
 if [[ -n "$WTC952_MAIN" && "$WTC952_MAIN" != "/" && -d "$WTC952_MAIN" ]]; then
     rm -rf "$WTC952_MAIN"

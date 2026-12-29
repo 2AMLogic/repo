@@ -1880,6 +1880,22 @@ for force_repo in "$FORCE_ALL_REPO" "$FORCE_PROT_FEATURE"; do
         "REPO_GUARD_ENGINE=bash" 'sudo -U "$ACCOUNT" --list git reset --hard HEAD~1' "$force_repo"
     assert_allow_env "#952: sudo quoted -p value then -nl only queries a Git force operation" \
         "REPO_GUARD_ENGINE=bash" 'sudo -p "$PROMPT" -nl git reset --hard HEAD~1' "$force_repo"
+    for ws in "  " "$(printf '\t')"; do
+        assert_allow_env "#952: sudo -s sh -c indented printf keeps force text as output" \
+            "REPO_GUARD_ENGINE=bash" "sudo -s sh -c '${ws}printf %s git reset --hard'" "$force_repo"
+        assert_ask_env "#952: sudo -s sh -c indented git force operation still asks" \
+            "REPO_GUARD_ENGINE=bash" "sudo -s sh -c '${ws}git reset --hard HEAD~1'" "$force_repo"
+    done
+    assert_ask_env "#952: sudo -s sh -c unrecognized first word stays conservative" \
+        "REPO_GUARD_ENGINE=bash" "sudo -s sh -c 'if git reset --hard HEAD~1'" "$force_repo"
+    for opt in '-u"$RUN_AS"' '--user="$RUN_AS"' '-nu"${RUN_AS}"' '-u "$1"' '--prompt="$P"'; do
+        assert_allow_env "#952: sudo scalar $opt then -l only queries a Git force operation" \
+            "REPO_GUARD_ENGINE=bash" "sudo $opt -l git reset --hard HEAD~1" "$force_repo"
+    done
+    for opt in '-u "$@"' '-u "${A[@]}"' '-u"$@"' '--user="${A[@]}"' '-u "${!R}"' '-p"$P"' '-n"$X"'; do
+        assert_ask_env "#952: sudo multi-word $opt does not prove a policy query" \
+            "REPO_GUARD_ENGINE=bash" "sudo $opt -l git reset --hard HEAD~1" "$force_repo"
+    done
     assert_allow_env "#952: sudo -l only queries policy for a Git force operation" \
         "REPO_GUARD_ENGINE=bash" "sudo -l git reset --hard HEAD~1" "$force_repo"
     assert_allow_env "#952: sudo --list only queries policy for a Git force operation" \
