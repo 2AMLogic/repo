@@ -156,6 +156,24 @@ jobs:
         if: matrix.shard == 1
         run: PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" /bin/bash hooks/repo/tests/test-guard-destructive-primary-checkout.sh --timing-only
 
+      # TEMPORARY (#1337): standalone macOS duration of test-guard-engine.sh,
+      # with the pinned-release download enabled, for its run.sh shard weight.
+      # Dropped again before review; the figure goes into the PR.
+      - name: TEMP (#1337) time test-guard-engine.sh standalone, 3 runs
+        if: matrix.shard == 1
+        run: |
+          PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+          export PATH
+          echo "TGE_TIMING target=$(uname -s)/$(uname -m) bash=$(/bin/bash -c 'echo $BASH_VERSION') cpus=$(sysctl -n hw.ncpu)"
+          for i in 1 2 3; do
+            _s="$(perl -MTime::HiRes=time -e 'printf "%.2f\n", time')"
+            /bin/bash hooks/repo/tests/test-guard-engine.sh >"/tmp/tge-$i.log" 2>&1
+            _rc=$?
+            _e="$(perl -MTime::HiRes=time -e 'printf "%.2f\n", time')"
+            echo "TGE_TIMING run=$i rc=$_rc wall=$(perl -e "printf '%.2f', $_e - $_s")s"
+            grep -a -E 'Total:|Passed|Failed|Skipped:' "/tmp/tge-$i.log" | perl -pe 's/\e\[[0-9;]*m//g; s/^/TGE_TIMING   /'
+          done
+
       - name: Run hooks/repo/tests/run.sh with system bash, awk and sed
         run: |
           # Put /usr/bin first so awk/sed resolve to the BSD ones even if
