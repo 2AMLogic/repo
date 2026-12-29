@@ -536,7 +536,7 @@ add_suite "test-shell-wrapper.sh" \
 
 add_suite "test-guard-engine.sh" \
     "$TESTS_DIR/test-guard-engine.sh" \
-    "bash" 21 "guard engine switch" \
+    "bash" 44 "guard engine switch" \
     "-- guard engine switch (delegated suite) --"
 
 add_suite "test-guard-engine-heredoc-confinement.sh" \
