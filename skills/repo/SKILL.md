@@ -87,7 +87,7 @@ Resolution order: `REPO_*` env var (wins) → legacy `LOOM_*` env var → `guard
 2. `.claude/skills/repo/config.json` — copy-mode's own home.
 3. `.loom/config.json` — legacy.
 
-Exception: `guards.engine` is not yet read from `.repo/config.json` unless another tier file also contains the text `"engine"` (the engine switch's trigger scan skips `.repo/config.json`, #1182). In a linked install, select the engine with `REPO_GUARD_ENGINE`.
+`guards.engine` / `REPO_GUARD_ENGINE` picks the implementation: `bash` (default), or the opt-in `rust` / `shadow` ([guard-config.md](references/guard-config.md)).
 
 | Toggle | Env var (wins) | Legacy env var | Config key | Default |
 |--------|----------------|----------------|------------|---------|

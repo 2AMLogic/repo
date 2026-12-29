@@ -556,18 +556,24 @@ _fastpath_tiered_get_array() {
 #   (install.sh --guard-engine=rust) and loom-guard on PATH.
 #   Time limit: REPO_GUARD_BIN_TIMEOUT seconds (whole number, default 2).
 #
-# The binary fails when it exits non-zero, runs past the limit, or prints
-# anything but nothing (allow) or decision JSON whose permissionDecision is
-# ask or deny. A failure is logged to hook-errors.log and this bash guard
-# answers (shadow records it as rust "error"): bash stays authoritative until
-# the Rust guard passes shadow mode. With the env unset, the config read is a
+# The binary runs as `loom-guard --verdict` (2AMLogic/repo#1628). Its hook
+# protocol cannot prove that it decided: it exits 0 and prints nothing for an
+# allow, and also after a panic or on input it cannot read. So an allow counts
+# only as one verdict object with decision "allow" and parse "understood" or
+# "unresolved". An ask or deny stands whatever parse says. Anything else is a
+# failure: a non-zero exit, a run past the limit, no verdict object (which is
+# also what a build without --verdict prints) or an allow of a command it
+# could not parse. A failure is logged to hook-errors.log and this bash guard
+# answers (shadow records it as rust "error"): bash stays authoritative, and
+# the default, until the Rust guard passes shadow mode
+# (docs/guard-shadow-comparison.md). With the env unset, the config read is a
 # builtin scan of the same tiers the fast path reads; jq runs only when a tier
 # mentions "engine", so the default path forks nothing new.
 # =============================================================================
 GUARD_ENGINE="${REPO_GUARD_ENGINE:-}"
 if [[ -z "$GUARD_ENGINE" ]]; then
     fastpath_config_root >/dev/null
-    for _ge_cfg in "$_FASTPATH_CFG_ROOT/.claude/skills/repo/config.json" "$_FASTPATH_CFG_ROOT/.loom-project/project.json" "$_FASTPATH_CFG_ROOT/.loom/config.json"; do
+    for _ge_cfg in "$_FASTPATH_CFG_ROOT/.repo/config.json" "$_FASTPATH_CFG_ROOT/.claude/skills/repo/config.json" "$_FASTPATH_CFG_ROOT/.loom-project/project.json" "$_FASTPATH_CFG_ROOT/.loom/config.json"; do
         [[ -n "$_FASTPATH_CFG_ROOT" && -f "$_ge_cfg" ]] || continue
         _ge_text=""
         { IFS= read -r -d '' _ge_text <"$_ge_cfg"; } 2>/dev/null || true
@@ -578,8 +584,9 @@ if [[ -z "$GUARD_ENGINE" ]]; then
     done
 fi
 
-# _ge_run <bin> — run the binary on $INPUT under the time limit. Sets _ge_out
-# to its validated output and _ge_err to "" on success, else to why it failed.
+# _ge_run <bin> — run the binary on $INPUT under the time limit. On a completed
+# verdict, sets _ge_out to the hook answer (empty for allow) and _ge_err to "",
+# else _ge_err to why there is none.
 # The limit is perl's alarm, which survives the exec (perl ships with macOS and
 # is essential on Ubuntu), else a background watchdog; both work on bash 3.2.
 # Output goes to a temp file, not a pipe, so a child the binary leaves behind
@@ -593,9 +600,9 @@ _ge_run() {
         _ge_err="could not create a temp file"
     elif command -v perl >/dev/null 2>&1; then
         # The group's stderr also swallows bash's own "Alarm clock" notice.
-        { perl -e 'alarm shift; exec { $ARGV[0] } @ARGV or exit 127' "$limit" "$bin" <<<"$INPUT" >"$tmp"; } 2>/dev/null || rc=$?
+        { perl -e 'alarm shift; exec { $ARGV[0] } @ARGV or exit 127' "$limit" "$bin" --verdict <<<"$INPUT" >"$tmp"; } 2>/dev/null || rc=$?
     else
-        "$bin" <<<"$INPUT" >"$tmp" 2>/dev/null &
+        "$bin" --verdict <<<"$INPUT" >"$tmp" 2>/dev/null &
         pid=$!
         ( sleep "$limit"; kill -ALRM "$pid" ) </dev/null >/dev/null 2>&1 &
         wd=$!
@@ -612,8 +619,23 @@ _ge_run() {
         _ge_err="timed out after ${limit}s"
     elif [[ "$rc" -ne 0 ]]; then
         _ge_err="exited $rc"
-    elif [[ -n "$_ge_out" ]] && ! jq -e '.hookSpecificOutput.permissionDecision | (. == "ask" or . == "deny")' <<<"$_ge_out" >/dev/null 2>&1; then
-        _ge_err="printed output that is not ask/deny decision JSON"
+    else
+        _ge_out=$(jq -rcs '
+            select(length == 1) | .[0] | objects
+            | if .decision == "ask" or .decision == "deny" then
+                  {hookSpecificOutput: {hookEventName: "PreToolUse",
+                      permissionDecision: .decision,
+                      permissionDecisionReason: (.reason // "")}}
+              elif .decision != "allow" then empty
+              elif .parse == "understood" or .parse == "unresolved" then "allow"
+              elif .parse == "failed" then "unparsed"
+              else empty end' <<<"$_ge_out" 2>/dev/null) || _ge_out=""
+        case "$_ge_out" in
+            '{'*)     ;;
+            allow)    _ge_out="" ;;
+            unparsed) _ge_err="could not parse the command" ;;
+            *)        _ge_err="gave no completed verdict" ;;
+        esac
     fi
     if [[ -n "$_ge_err" ]]; then
         _ge_out=""

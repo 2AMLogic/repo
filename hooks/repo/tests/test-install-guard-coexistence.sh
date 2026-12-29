@@ -119,6 +119,25 @@ assert_contains "the foreign guard's own command is preserved verbatim" \
     "$SETTINGS_BODY1" '.loom/hooks/guard-destructive.sh'
 
 # ---------------------------------------------------------------------------
+# repo#1628: with another guard wired, asking for the Rust engine must not give
+# the repo a second enforcing guard. Nothing is downloaded (the release base
+# names no directory, so a fetch would fail the install).
+echo ""
+echo "-- another guard already wired: --guard-engine=rust installs no engine --"
+
+T1R="$(new_target foreign-guard-rust)"
+seed_foreign_guard "$T1R"
+OUT1R="$(REPO_LOOM_GUARD_RELEASE_BASE="file:///nonexistent/loom-guard" bash "$INSTALL_SH" -y --guard-engine=rust "$T1R" 2>&1)"; RC1R=$?
+
+assert_eq "install exits 0" "0" "$RC1R"
+assert_contains "says the flag was ignored" "$OUT1R" "--guard-engine=rust ignored"
+if [[ ! -e "$T1R/.claude/skills/repo/bin" && ! -e "$T1R/$GUARD_DEST" ]]; then
+    ok "neither the loom-guard binary nor the Repo Skills hook is installed"
+else
+    no "neither the loom-guard binary nor the Repo Skills hook is installed"
+fi
+
+# ---------------------------------------------------------------------------
 echo ""
 echo "-- no existing guard: unchanged happy path --"
 

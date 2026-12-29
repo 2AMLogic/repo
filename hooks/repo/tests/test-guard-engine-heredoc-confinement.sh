@@ -34,6 +34,8 @@
 #     verdict reader agrees on decision, rule, parse status and unresolved
 #     constructs, and hook-errors.log stays empty (no bash fallback). Both the
 #     hook and the verdict reader must exit 0 before either output is read.
+#   - The one exception is an allow of a command loom-guard could not parse
+#     (repo#1628): the bash guard answers it and the failure is logged.
 #
 # Parity record, loom-guard 0.2.0 (x86_64-unknown-linux-musl, 2026-12-27)
 # against the bash guard at 57057e8a. "Bash" is the bash guard's verdict:
@@ -49,9 +51,9 @@
 #   payload names the primary    allow (the     allow: the payload is opaque
 #   checkout, worktree cwd       original       (2AMLogic/loom#17242)
 #                                report)
-#   repo#722 reference redirect  deny (fails    parse failed, so logged only:
-#   string, unterminated heredoc closed)        standard rules leave a parse
-#                                               error in log mode
+#   repo#722 reference redirect  deny (fails    parse failed, so loom-guard only
+#   string, unterminated heredoc closed)        logs; the hook hands the call to
+#                                               bash, which denies it
 #   a denial's reason            names the      names no path
 #                                target         (2AMLogic/loom#17242)
 #
@@ -177,6 +179,33 @@ hd_log_mode() { hd_expect "$@"; }
 hd_enforced() {
     REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny \
         REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT_OPAQUE_HEREDOC=deny hd_expect "$@"
+}
+
+# hd_bash_answers <label> <command> <cwd> <verdict tuple> — enforced, loom-guard
+# gives that unparsed allow, and the hook's answer is the bash guard's denial.
+hd_bash_answers() {
+    local label="$1" cmd="$2" cwd="$3" expected="$4" payload hook_out reason verdict_json tuple
+    rm -f "$HD_ERR_LOG"
+    payload="$(hd_input "$cmd" "$cwd")" || { no "$label" "could not encode the PreToolUse payload"; return; }
+    hook_out="$(REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny \
+        REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT_OPAQUE_HEREDOC=deny "$HD_IGUARD" <<<"$payload")"
+    verdict_json="$(REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny \
+        REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT_OPAQUE_HEREDOC=deny "$HD_BIN" --verdict <<<"$payload")"
+    tuple="$(hd_tuple "$verdict_json")"
+    if [[ "$tuple" != "$expected" ]]; then
+        no "$label" "expected verdict [$expected], got [${verdict_json:-<no output>}]"
+        return
+    fi
+    reason="$(hd_hook_reason "$hook_out" deny)"
+    if [[ -z "$reason" || "$reason" == "BLOCKED by loom-guard"* ]]; then
+        no "$label" "expected the bash guard's denial, got hook output [${hook_out:-<silent>}]"
+        return
+    fi
+    if ! grep -qF "could not parse the command" "$HD_ERR_LOG" 2>/dev/null; then
+        no "$label" "no parse failure in hook-errors.log"
+        return
+    fi
+    ok "$label"
 }
 
 echo "--- failure controls: a verdict counts only when both processes succeeded ---"
@@ -478,7 +507,7 @@ EOF"
                 "$HD_SUBPROCESS_CMD" "$HD_WT" "$T_PY_ALLOW"
             hd_enforced "0.2.0 gap: a perl system heredoc naming the primary checkout allows from the managed worktree" \
                 "$HD_PERL_SYSTEM_CMD" "$HD_WT" "$T_PY_ALLOW"
-            hd_enforced "0.2.0 design difference: the repo#722 reference redirect string (an unterminated heredoc) fails to parse and allows" \
+            hd_bash_answers "0.2.0 design difference: the repo#722 reference redirect string (an unterminated heredoc) fails to parse; bash denies it" \
                 "$HD722_REDIR_CMD" "$HD_MAIN" \
                 'allow|worktree-write-confinement-opaque-heredoc|deny|failed|parse-error,interpreter-payload'
             hd_enforced "0.2.0 gap: a denial does not tell the caller which destination it judged" \

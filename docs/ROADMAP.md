@@ -59,10 +59,11 @@ Done and evidenced on `main`:
 - **Rust guard engine (opt-in).** `install.sh --guard-engine=rust` downloads the
   `loom-guard` release pinned in `lib/guard-engine.sh` and installs it at
   `.claude/skills/repo/bin/loom-guard`. Installing it changes nothing on its
-  own: `REPO_GUARD_ENGINE`, or `guards.engine` in a copy install's
-  `config.json`, selects `rust` or `shadow`, and the flag is not persisted.
-  The bash guard stays the default and the authority (README, "Rust guard
-  engine (opt-in)").
+  own: `REPO_GUARD_ENGINE` or `guards.engine` selects `rust` or `shadow`
+  (`bash`, the default, undoes it, in copy and linked installs alike), and the
+  flag is not persisted. The bash guard answers whenever the binary gives no
+  completed verdict. It stays the default and the authority (README, "Rust
+  guard engine (opt-in)"; #1628).
 - **Dependabot-first organization policy.** All five phases of #638
   (#652-#656) are closed; `policies/default.json` is the canonical source that
   `/repo:org-policy` reads, and a 403 on the policy repository is named as
@@ -107,9 +108,12 @@ Separate from the fixes, the Antigravity surface is in flight: a hook bridge
 - **The Rust guard engine replaces the bash guard.** The README states the
   direction in "Rust guard engine (opt-in)": the bash guard is being replaced
   by `loom-guard`, a Rust guard shared with Loom, and until it passes shadow
-  mode bash stays the default and the authority (`README.md:198` at
-  `4cee8b0`). On 2026-12-10 the operator closed #1118 and #1182 as superseded
-  by that replacement. Done when: `loom-guard` passes shadow mode.
+  mode bash stays the default and the authority. On 2026-12-10 the operator
+  closed #1118 and #1182 as superseded by that replacement. #1628 tracks the
+  switch; `loom-guard` 0.2.0 does not pass
+  ([comparison](guard-shadow-comparison.md)). Done when: the comparison shows no
+  verdict weaker than bash, `guards.engine` unset selects `rust`, and each
+  parked guard issue has been run against what ships.
 
 ## Later
 
