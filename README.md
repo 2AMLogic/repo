@@ -203,31 +203,45 @@ without `--no-guard`; the default (coexistence-aware) behavior returns.
 
 The bash guard is being replaced by [`loom-guard`](https://github.com/2AMLogic/loom-guard),
 a Rust guard shared with Loom ([loom#17177](https://github.com/2AMLogic/loom/issues/17177)).
-Until it passes shadow mode, bash stays the default and the authority.
+Until it passes shadow mode, bash stays the default and the authority. The
+pinned release does not pass yet: most of its rules only log, and it still
+answers weaker than bash with every rule switched on
+([comparison](docs/guard-shadow-comparison.md)). Selecting `rust` today gives up
+protection you have with `bash`.
 
 `./install.sh --guard-engine=rust <target>` downloads the `loom-guard` release
 pinned in `lib/guard-engine.sh` for the host (Linux x86_64/arm64, macOS arm64),
 checks it against the sha256 pinned there for that target and against the
 release's `SHA256SUMS`, installs it at
 `.claude/skills/repo/bin/loom-guard` and gitignores it. Installing it changes
-nothing on its own; select it with `REPO_GUARD_ENGINE` or `guards.engine` in
-`.claude/skills/repo/config.json` (copy-mode installs). A linked install has no
-such file, and `guards.engine` in `.repo/config.json` is not yet honored by the
-engine switch's trigger scan (#1182), so `REPO_GUARD_ENGINE` is the selector
-that works there today:
+nothing on its own; select it with `REPO_GUARD_ENGINE` or with `guards.engine`
+in `.repo/config.json` (copy and linked installs) or
+`.claude/skills/repo/config.json` (copy installs):
 
-- `rust`: the binary answers each call.
+- `rust`: the binary answers each call. It reads its settings from the
+  environment and `.loom/config.json` only, so guard settings in
+  `.repo/config.json` or `.claude/skills/repo/config.json` do not reach it.
 - `shadow`: the bash guard answers without waiting on the binary; a detached
   job runs the binary and appends each disagreement to
   `.claude/skills/repo/logs/guard-shadow.log` as the two verdicts and the
   command's sha256 (never its text).
+- `bash` (or unset): the bash guard alone, as if the binary were not installed.
+  To go back, set `"guards": {"engine": "bash"}` in either config file above, or
+  `REPO_GUARD_ENGINE=bash`, which outranks both.
 
-The binary gets `REPO_GUARD_BIN_TIMEOUT` seconds (default 2), and must print
-nothing (allow) or decision JSON whose `permissionDecision` is `ask` or `deny`.
-If it is missing, exits non-zero, runs past the limit or prints anything else,
-the bash guard answers and the failure goes to `hook-errors.log`. The flag is
-not persisted: the binary is machine-local, so each clone that wants it runs the
-installer with the flag.
+The hook copies a binary from any location into a private temporary directory,
+checks the copy's SHA-256 against the executables in the pinned release, and
+runs that copy as `loom-guard --verdict` with a timeout of
+`REPO_GUARD_BIN_TIMEOUT` seconds (default 2). Every decision requires a
+completed parse, and an ask or deny also requires a string reason. Bash answers
+if the binary is missing, has a different digest, fails to run, cannot parse the
+command or returns an unusable verdict. Runtime failures other than an absent binary go to `hook-errors.log`.
+
+A failed download or verification leaves the Bash hook installed and registered,
+including on a fresh install. The installer exits nonzero so callers can detect
+the unsatisfied Rust request. Each clone that wants the binary runs the installer
+with the flag. A linked install (`--link`) can use a pinned release executable
+from `PATH` or `REPO_GUARD_BIN`.
 
 ### Updating an existing install
 

@@ -24,6 +24,20 @@ The canonical guard uses `guards.positionalMaskAllowlist` (empty by default, ins
 - Opt-in JSONL decision-telemetry log (`guards.decisionLog` / `REPO_GUARD_DECISION_LOG`).
 - Hook fires under `--dangerously-skip-permissions` (skipped under `--permission-mode bypassPermissions`).
 
+## Guard engine: `guards.engine` / `REPO_GUARD_ENGINE` (`#1628`)
+
+| Value | Who answers |
+|-------|-------------|
+| `bash` or unset (default) | The bash guard alone. |
+| `shadow` | The bash guard. The `loom-guard` binary runs detached and disagreements go to `guard-shadow.log`. |
+| `rust` | The `loom-guard` binary, when it completes a verdict; else the bash guard. |
+
+Set `guards.engine` in `.repo/config.json` (copy and linked installs) or `.claude/skills/repo/config.json` (copy installs); `REPO_GUARD_ENGINE` outranks both. **`bash` restores the bash guard's behaviour** in every install mode. Only a copy install's `install.sh --guard-engine=rust` fetches the binary; a linked install uses one from `REPO_GUARD_BIN` or `PATH`.
+
+`bash` stays the default because the pinned release answers weaker than the bash guard (`docs/guard-shadow-comparison.md` in the Repo Skills repository). Selecting `rust` also leaves the guard settings in the two files above unread: the binary reads the environment and `.loom/config.json`.
+
+The hook verifies the executable digest against the pinned release, including for `REPO_GUARD_BIN` and `PATH`. An allow counts only when `loom-guard --verdict` reports that it parsed the command. An ask or deny requires a string reason. A missing, unsupported or unrunnable binary, non-zero exit, signal, timeout (`REPO_GUARD_BIN_TIMEOUT`, default 2 s), absent or invalid verdict, or unparsed allow is answered by the bash guard.
+
 ## `tmpfsScratch`: mount-type classification & ambient resolution (`#454`, `#462`)
 
 A build/scratch dir on `tmpfs` writes build output into RAM and persists until deleted (e.g., `rjwalters/loom#8512` left 6.2 GB in `/dev/shm`, causing OOM kills).

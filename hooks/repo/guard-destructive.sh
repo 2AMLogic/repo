@@ -556,18 +556,21 @@ _fastpath_tiered_get_array() {
 #   (install.sh --guard-engine=rust) and loom-guard on PATH.
 #   Time limit: REPO_GUARD_BIN_TIMEOUT seconds (whole number, default 2).
 #
-# The binary fails when it exits non-zero, runs past the limit, or prints
-# anything but nothing (allow) or decision JSON whose permissionDecision is
-# ask or deny. A failure is logged to hook-errors.log and this bash guard
-# answers (shadow records it as rust "error"): bash stays authoritative until
-# the Rust guard passes shadow mode. With the env unset, the config read is a
+# Only a pinned release binary may answer. The hook copies the candidate into a
+# private directory, then checks and runs that copy, so a replacement of the
+# original cannot change what runs. Its hook mode prints nothing for
+# both an allow and an internal failure, so use `loom-guard --verdict`.
+# Require one verdict object with parse "understood" or "unresolved", whatever
+# the decision; an ask or deny also needs a string reason. On an unsupported
+# binary, timeout, nonzero exit or unusable verdict, log the failure and let
+# Bash answer (shadow records Rust as "error"). With the env unset, config is a
 # builtin scan of the same tiers the fast path reads; jq runs only when a tier
 # mentions "engine", so the default path forks nothing new.
 # =============================================================================
 GUARD_ENGINE="${REPO_GUARD_ENGINE:-}"
 if [[ -z "$GUARD_ENGINE" ]]; then
     fastpath_config_root >/dev/null
-    for _ge_cfg in "$_FASTPATH_CFG_ROOT/.claude/skills/repo/config.json" "$_FASTPATH_CFG_ROOT/.loom-project/project.json" "$_FASTPATH_CFG_ROOT/.loom/config.json"; do
+    for _ge_cfg in "$_FASTPATH_CFG_ROOT/.repo/config.json" "$_FASTPATH_CFG_ROOT/.claude/skills/repo/config.json" "$_FASTPATH_CFG_ROOT/.loom-project/project.json" "$_FASTPATH_CFG_ROOT/.loom/config.json"; do
         [[ -n "$_FASTPATH_CFG_ROOT" && -f "$_ge_cfg" ]] || continue
         _ge_text=""
         { IFS= read -r -d '' _ge_text <"$_ge_cfg"; } 2>/dev/null || true
@@ -578,33 +581,53 @@ if [[ -z "$GUARD_ENGINE" ]]; then
     done
 fi
 
-# _ge_run <bin> — run the binary on $INPUT under the time limit. Sets _ge_out
-# to its validated output and _ge_err to "" on success, else to why it failed.
+# v0.2.0 has no version query, and v0.1.1 returns the same verdict shape.
+# Match the executable itself for all three lookup paths. These are the
+# unpacked binaries from the archives pinned in lib/guard-engine.sh.
+_ge_supported_binary() {
+    local digest
+    if command -v sha256sum >/dev/null 2>&1; then
+        digest=$(sha256sum <"$1") || return 1
+    else
+        digest=$(shasum -a 256 <"$1") || return 1
+    fi
+    case "${digest%% *}" in
+        42738e3a1b6b20f9be59abb3169c3b44d6240c482fff5e85e43837c10e30d491) return 0 ;; # Linux x86_64
+        6910dab62dd5dff11159294d93059bbc5a62c1a06efecb3b77b10f98b05e7f50) return 0 ;; # Linux aarch64
+        b7ddb552f15e993ec89d85165688124632d5391815e3240c67ca58620e4bb6cf) return 0 ;; # macOS arm64
+        *) return 1 ;;
+    esac
+}
+
+# _ge_run <bin> — run the binary on $INPUT under the time limit. On a completed
+# verdict, sets _ge_out to the hook answer (empty for allow) and _ge_err to "",
+# else _ge_err to why there is none.
 # The limit is perl's alarm, which survives the exec (perl ships with macOS and
 # is essential on Ubuntu), else a background watchdog; both work on bash 3.2.
 # Output goes to a temp file, not a pipe, so a child the binary leaves behind
 # cannot hold this hook open past the limit.
 _ge_run() {
-    local bin="$1" limit="${REPO_GUARD_BIN_TIMEOUT:-2}" rc=0 tmp pid wd
+    local bin="$1" limit="${REPO_GUARD_BIN_TIMEOUT:-2}" rc=0 dir="" run tmp pid wd
     _ge_out=""; _ge_err=""
     [[ "$limit" =~ ^[1-9][0-9]*$ ]] || limit=2
-    tmp=$(mktemp "${TMPDIR:-/tmp}/loom-guard.XXXXXX" 2>/dev/null) || tmp=""
-    if [[ -z "$tmp" ]]; then
-        _ge_err="could not create a temp file"
+    # $run always has a slash, so exec cannot resolve the name through PATH.
+    if ! dir=$(mktemp -d "${TMPDIR:-/tmp}/loom-guard.XXXXXX" 2>/dev/null); then
+        _ge_err="could not create a temp directory"
+    elif run="$dir/loom-guard" tmp="$dir/verdict"
+         ! { cp -- "$bin" "$run" && chmod u+x "$run"; } 2>/dev/null; then
+        _ge_err="could not be copied for verification"
+    elif ! _ge_supported_binary "$run" 2>/dev/null; then
+        _ge_err="does not match a supported loom-guard release binary"
     elif command -v perl >/dev/null 2>&1; then
         # The group's stderr also swallows bash's own "Alarm clock" notice.
-        { perl -e 'alarm shift; exec { $ARGV[0] } @ARGV or exit 127' "$limit" "$bin" <<<"$INPUT" >"$tmp"; } 2>/dev/null || rc=$?
+        { perl -e 'alarm shift; exec { $ARGV[0] } @ARGV or exit 127' "$limit" "$run" --verdict <<<"$INPUT" >"$tmp"; } 2>/dev/null || rc=$?
     else
-        "$bin" <<<"$INPUT" >"$tmp" 2>/dev/null &
+        "$run" --verdict <<<"$INPUT" >"$tmp" 2>/dev/null &
         pid=$!
         ( sleep "$limit"; kill -ALRM "$pid" ) </dev/null >/dev/null 2>&1 &
         wd=$!
         { wait "$pid"; } 2>/dev/null || rc=$?
         kill "$wd" 2>/dev/null || true
-    fi
-    if [[ -n "$tmp" ]]; then
-        _ge_out=$(cat "$tmp" 2>/dev/null) || _ge_out=""
-        rm -f "$tmp" 2>/dev/null || true
     fi
     if [[ -n "$_ge_err" ]]; then
         :
@@ -612,9 +635,26 @@ _ge_run() {
         _ge_err="timed out after ${limit}s"
     elif [[ "$rc" -ne 0 ]]; then
         _ge_err="exited $rc"
-    elif [[ -n "$_ge_out" ]] && ! jq -e '.hookSpecificOutput.permissionDecision | (. == "ask" or . == "deny")' <<<"$_ge_out" >/dev/null 2>&1; then
-        _ge_err="printed output that is not ask/deny decision JSON"
+    else
+        _ge_out=$(jq -rcs '
+            select(length == 1) | .[0] | objects
+            | select(.decision == "allow" or .decision == "ask" or .decision == "deny")
+            | if .parse == "failed" then "unparsed"
+              elif .parse != "understood" and .parse != "unresolved" then empty
+              elif .decision == "allow" then "allow"
+              else select(.reason | type == "string")
+                  | {hookSpecificOutput: {hookEventName: "PreToolUse",
+                      permissionDecision: .decision,
+                      permissionDecisionReason: .reason}}
+              end' "$tmp" 2>/dev/null) || _ge_out=""
+        case "$_ge_out" in
+            '{'*)     ;;
+            allow)    _ge_out="" ;;
+            unparsed) _ge_err="could not parse the command" ;;
+            *)        _ge_err="gave no completed verdict" ;;
+        esac
     fi
+    if [[ -n "$dir" ]]; then rm -rf "$dir" 2>/dev/null || true; fi
     if [[ -n "$_ge_err" ]]; then
         _ge_out=""
         log_hook_error "loom-guard ($bin) $_ge_err; the bash guard answered"

@@ -12,21 +12,24 @@
 #   - rust selected, binary present -> the binary's output is the answer, found
 #     through REPO_GUARD_BIN, through <skill>/bin/loom-guard with guards.engine
 #     in config, or on PATH
-#   - rust selected, binary exits non-zero, prints anything but nothing or
-#     ask/deny decision JSON, or runs past REPO_GUARD_BIN_TIMEOUT (with perl's
-#     alarm, and with the no-perl watchdog) -> the bash guard answers and the
-#     failure is logged
+#   - rust selected, binary exits non-zero, dies on a signal, cannot run on
+#     this host, gives no completed `--verdict` object (a panic, a build without
+#     --verdict, junk, two objects), allows a command it could not parse, or
+#     runs past REPO_GUARD_BIN_TIMEOUT (with perl's alarm, and with the no-perl
+#     watchdog) -> the bash guard answers and the failure is logged
+#   - guards.engine is read from .repo/config.json too, and REPO_GUARD_ENGINE=bash
+#     (what Loom's dispatcher exports when it falls back) keeps the binary out
 #   - shadow -> the bash guard's output, plus one guard-shadow.log line per
 #     disagreement holding the verdict pair and the command's sha256, never its
 #     text; no line when they agree; a failing, junk-printing or hung binary is
 #     recorded as rust "error", and a hung one never delays bash's answer
 #   - install.sh --guard-engine=rust installs a verified binary from a stub
 #     release, gitignores it, and refuses a checksum mismatch, a missing or doubled SHA256SUMS line, or an
-#     unreleased pin before writing anything
+#     unreleased pin while leaving the Bash hook installed and registered
 #
-# The loom-guard binary is a stub script: no loom-guard release exists yet.
-# Each stub prints a fixed decision whose reason names the stub, so a case can
-# tell which engine answered.
+# The switch is driven by stub scripts that answer `--verdict` with a fixed
+# object whose reason names the stub, so a case can tell which engine answered.
+# The pinned release itself is exercised at the end.
 
 set -uo pipefail
 
@@ -55,19 +58,42 @@ ASK_CMD="git reset --hard HEAD~1"
 # A command the bash guard allows.
 ALLOW_CMD="git status"
 
-# make_stub <path> <decision|allow|fail> — a fake loom-guard.
+# verdict_stub <path> <text> — a fake loom-guard that prints <text> to
+# --verdict and, like the real hook mode on an allow or a panic, nothing
+# otherwise.
+verdict_stub() {
+    mkdir -p "${1%/*}"
+    printf '#!/bin/sh\ncat >/dev/null\n[ "$1" = --verdict ] || exit 0\nprintf '\''%%s\\n'\'' '\''%s'\''\n' "$2" >"$1"
+    chmod +x "$1"
+}
+
+# make_stub <path> <kind> — ask|deny|allow and the ways a binary can fail.
 make_stub() {
     mkdir -p "${1%/*}"
     case "$2" in
-        allow) printf '#!/bin/sh\ncat >/dev/null\nexit 0\n' >"$1" ;;
-        fail)  printf '#!/bin/sh\ncat >/dev/null\nexit 3\n' >"$1" ;;
-        junk)  printf '#!/bin/sh\ncat >/dev/null\necho not json at all\n' >"$1" ;;
-        allowjson) printf '#!/bin/sh\ncat >/dev/null\necho %s\n' \
-                   "'{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"maybe\"}}'" >"$1" ;;
+        ask|deny) verdict_stub "$1" "{\"decision\":\"$2\",\"parse\":\"understood\",\"reason\":\"stub-rust\"}" ;;
+        allow)      verdict_stub "$1" '{"decision":"allow","parse":"understood"}' ;;
+        unresolved) verdict_stub "$1" '{"decision":"allow","parse":"unresolved"}' ;;
+        unparsed)   verdict_stub "$1" '{"decision":"allow","parse":"failed"}' ;;
+        unparsedask) verdict_stub "$1" '{"decision":"ask","parse":"failed","reason":"stub-rust"}' ;;
+        askunknownparse) verdict_stub "$1" '{"decision":"ask","reason":"stub-rust"}' ;;
+        unparseddeny) verdict_stub "$1" '{"decision":"deny","parse":"failed","reason":"stub-rust"}' ;;
+        noreason)   verdict_stub "$1" '{"decision":"ask","parse":"understood"}' ;;
+        badreason)  verdict_stub "$1" '{"decision":"ask","parse":"understood","reason":{"text":"stub-rust"}}' ;;
+        falsereason) verdict_stub "$1" '{"decision":"deny","parse":"understood","reason":false}' ;;
+        noparse)    verdict_stub "$1" '{"decision":"allow"}' ;;
+        maybe)      verdict_stub "$1" '{"decision":"maybe","parse":"understood"}' ;;
+        twice)      verdict_stub "$1" '{"decision":"allow","parse":"understood"} {"decision":"allow","parse":"understood"}' ;;
+        junk)       verdict_stub "$1" 'not json at all' ;;
+        # A panic, unreadable input, or a build without --verdict.
+        silent)     printf '#!/bin/sh\ncat >/dev/null\nexit 0\n' >"$1" ;;
+        fail)       printf '#!/bin/sh\ncat >/dev/null\nexit 3\n' >"$1" ;;
+        crash)      printf '#!/bin/sh\ncat >/dev/null\nkill -ABRT $$\n' >"$1" ;;
+        # A binary for another platform: the kernel refuses to run it.
+        foreign)    printf '\177ELF\0\0\0\0\n' >"$1" ;;
         # Not exec'd on purpose: the orphaned sleep must not hold the hook open.
-        hang)  printf '#!/bin/sh\ncat >/dev/null\nsleep 20\n' >"$1" ;;
-        *)     printf '#!/bin/sh\ncat >/dev/null\necho %s\n' \
-                   "'{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"$2\",\"permissionDecisionReason\":\"stub-rust\"}}'" >"$1" ;;
+        hang)       printf '#!/bin/sh\ncat >/dev/null\nsleep 20\n' >"$1" ;;
+        *) echo "unknown stub kind $2" >&2; exit 1 ;;
     esac
     chmod +x "$1"
 }
@@ -89,10 +115,25 @@ reason()   { jq -r '.hookSpecificOutput.permissionDecisionReason // ""' <<<"${1:
 REPO="$(new_repo plain)"
 make_stub "$SCRATCH/bin-deny/loom-guard" deny
 make_stub "$SCRATCH/bin-allow/loom-guard" allow
-make_stub "$SCRATCH/bin-fail/loom-guard" fail
-make_stub "$SCRATCH/bin-junk/loom-guard" junk
-make_stub "$SCRATCH/bin-badjson/loom-guard" allowjson
-make_stub "$SCRATCH/bin-hang/loom-guard" hang
+for _k in ask unresolved unparsed unparsedask unparseddeny askunknownparse noreason badreason falsereason noparse maybe twice junk silent fail crash foreign hang; do
+    make_stub "$SCRATCH/bin-$_k/loom-guard" "$_k"
+done
+
+# Exercise the production digest check and verdict reader with test binaries.
+# Add their exact digests only to the fixture copy, never to a runtime setting.
+source "$REPO_ROOT/lib/guard-engine.sh"
+stub_cases="$SCRATCH/stub-cases"
+for stub in "$SCRATCH"/bin-*/loom-guard; do
+    digest=$(guard_engine_sha256 "$stub") || exit 1
+    printf '        %s) return 0 ;;\n' "$digest" >>"$stub_cases"
+done
+mkdir -p "$SCRATCH/test-hook/hooks"
+awk -v cases="$stub_cases" '
+    { print }
+    /case "\$\{digest%% \*}" in/ { while ((getline line < cases) > 0) print line; close(cases) }
+' "$GUARD" >"$SCRATCH/test-hook/hooks/guard-destructive.sh"
+GUARD="$SCRATCH/test-hook/hooks/guard-destructive.sh"
+chmod +x "$GUARD"
 
 # wait_lines <file> <n> — wait up to 10 s for <file> to hold <n> lines (the
 # shadow comparison runs detached, after the hook has answered).
@@ -105,8 +146,8 @@ wait_lines() {
     return 0
 }
 
-# A PATH with every tool on the current one except perl, to drive the
-# watchdog fallback.
+# A PATH without perl (to exercise the watchdog) or an ambient loom-guard
+# (to exercise missing-binary fallback).
 NOPERL="$SCRATCH/noperl-bin"
 mkdir -p "$NOPERL"
 _old_ifs="$IFS"; IFS=:
@@ -114,7 +155,7 @@ for _d in $PATH; do
     [[ -d "$_d" ]] || continue
     for _f in "$_d"/*; do
         _n="${_f##*/}"
-        case "$_n" in perl*) continue ;; esac
+        case "$_n" in perl*|loom-guard) continue ;; esac
         [[ -e "$NOPERL/$_n" || ! -x "$_f" ]] || ln -s "$_f" "$NOPERL/$_n" 2>/dev/null
     done
 done
@@ -127,7 +168,7 @@ OUT="$(input "$ASK_CMD" "$REPO" | PATH="$SCRATCH/bin-deny:$BASE_PATH" "$GUARD")"
 assert_eq "default: the bash guard answers (binary on PATH ignored)" "ask" "$(decision "$OUT")"
 assert_not_contains "default: the stub was not consulted" "$OUT" "stub-rust"
 
-OUT="$(input "$ASK_CMD" "$REPO" | REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$SCRATCH/none" "$GUARD")"
+OUT="$(input "$ASK_CMD" "$REPO" | REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$SCRATCH/none" PATH="$NOPERL" "$GUARD")"
 assert_eq "rust, no binary: the bash guard answers" "ask" "$(decision "$OUT")"
 assert_not_contains "rust, no binary: no stub reason" "$OUT" "stub-rust"
 
@@ -156,13 +197,83 @@ assert_eq "rust, binary exits non-zero: the bash guard answers" "ask" "$(decisio
 assert_contains "rust, binary exits non-zero: logged to hook-errors.log" \
     "$(cat "$INST/.claude/skills/repo/logs/hook-errors.log" 2>/dev/null)" "exited 3"
 
-for _b in junk badjson; do
-    OUT="$(input "$ASK_CMD" "$REPO" | REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$SCRATCH/bin-$_b/loom-guard" "$IGUARD")"
-    assert_eq "rust, binary prints $_b: the bash guard answers" "ask" "$(decision "$OUT")"
-    assert_not_contains "rust, binary prints $_b: its output is not passed through" "$OUT" "not json"
+ERR_LOG="$INST/.claude/skills/repo/logs/hook-errors.log"
+
+# rust_falls_back <stub kind> <logged reason>
+rust_falls_back() {
+    local out
+    rm -f "$ERR_LOG"
+    out="$(input "$ASK_CMD" "$REPO" | REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$SCRATCH/bin-$1/loom-guard" "$IGUARD")"
+    assert_eq "rust, $1: the bash guard answers" "ask" "$(decision "$out")"
+    assert_not_contains "rust, $1: the binary's output is not passed through" "$out" "not json"
+    assert_contains "rust, $1: logged to hook-errors.log" "$(cat "$ERR_LOG" 2>/dev/null)" "$2"
+}
+
+# A plausible but unpinned verdict producer on PATH never gets to decide.
+# Unlike the historical release download below, this control also runs offline.
+mkdir -p "$SCRATCH/unknown"
+verdict_stub "$SCRATCH/unknown/loom-guard" '{"decision":"allow","parse":"understood","reason":"unknown"}'
+OUT="$(input "$ASK_CMD" "$REPO" | REPO_GUARD_ENGINE=rust PATH="$SCRATCH/unknown:$BASE_PATH" "$GUARD")"
+assert_eq "unsupported PATH binary: Bash answers" "ask" "$(decision "$OUT")"
+assert_contains "unsupported PATH binary: digest mismatch logged" \
+    "$(cat "$SCRATCH/test-hook/logs/hook-errors.log" 2>/dev/null)" "does not match a supported"
+
+for _k in silent junk noparse maybe twice noreason badreason falsereason askunknownparse; do
+    rust_falls_back "$_k" "gave no completed verdict"
 done
-assert_contains "rust, invalid output: logged to hook-errors.log" \
-    "$(cat "$INST/.claude/skills/repo/logs/hook-errors.log" 2>/dev/null)" "not ask/deny decision JSON"
+for _k in unparsed unparsedask unparseddeny; do   # allow, ask, deny
+    rust_falls_back "$_k" "could not parse the command"
+done
+rust_falls_back crash "exited 134"
+rust_falls_back foreign "exited 12"   # 126 or 127: how exec reports it
+
+rm -f "$ERR_LOG"
+OUT="$(input "$ASK_CMD" "$REPO" | REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$SCRATCH/bin-unresolved/loom-guard" "$IGUARD")"
+assert_eq "rust, allow with unresolved constructs: a completed verdict" "" "$OUT"
+if [[ ! -s "$ERR_LOG" ]]; then ok "rust, completed verdicts: nothing logged"; else no "rust, completed verdicts: nothing logged" "$(cat "$ERR_LOG")"; fi
+
+# A name without a slash must run the file that was checked, not a PATH hit.
+for _name in loom-guard ./loom-guard; do
+    OUT="$(cd "$SCRATCH/bin-deny" && input "$ASK_CMD" "$REPO" | REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$_name" PATH="$NOPERL" "$GUARD")"
+    assert_eq "rust, relative REPO_GUARD_BIN=$_name: the checked file answers" "deny stub-rust" "$(decision "$OUT") $(reason "$OUT")"
+    OUT="$(cd "$SCRATCH/bin-deny" && input "$ASK_CMD" "$REPO" | REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$_name" "$GUARD")"
+    assert_eq "rust, relative REPO_GUARD_BIN=$_name with perl: the checked file answers" "deny stub-rust" "$(decision "$OUT") $(reason "$OUT")"
+done
+
+# Replace the binary right after the hook hashes it: a sha256sum shim does the
+# swap, so the race is deterministic.
+SWAP="$SCRATCH/swap"
+mkdir -p "$SWAP/path"
+cp "$SCRATCH/bin-deny/loom-guard" "$SWAP/loom-guard"
+verdict_stub "$SWAP/replacement" '{"decision":"allow","parse":"understood","reason":"swapped"}'
+if command -v sha256sum >/dev/null 2>&1; then _hash="$(command -v sha256sum)"; else _hash="$(command -v shasum) -a 256"; fi
+printf '#!/bin/sh\n%s "$@" || exit\ncp "%s" "%s"\n' "$_hash" "$SWAP/replacement" "$SWAP/loom-guard" >"$SWAP/path/sha256sum"
+chmod +x "$SWAP/path/sha256sum"
+OUT="$(input "$ASK_CMD" "$REPO" | PATH="$SWAP/path:$BASE_PATH" REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$SWAP/loom-guard" "$GUARD")"
+assert_eq "rust, binary replaced after the check: the checked bytes answer" "deny stub-rust" "$(decision "$OUT") $(reason "$OUT")"
+assert_contains "rust, binary replaced after the check: the swap happened" "$(cat "$SWAP/loom-guard")" "swapped"
+
+# Loom's dispatcher exports REPO_GUARD_ENGINE=bash when it falls back, so a
+# repo whose config says "rust" is not asked twice (repo#1628).
+printf '#!/bin/sh\ntouch %s\n' "$SCRATCH/binary-ran" >"$SCRATCH/marker-bin"
+chmod +x "$SCRATCH/marker-bin"
+OUT="$(input "$ASK_CMD" "$INST" | REPO_GUARD_ENGINE=bash REPO_GUARD_BIN="$SCRATCH/marker-bin" "$IGUARD")"
+assert_eq "env bash over config rust: the bash guard answers" "ask" "$(decision "$OUT")"
+if [[ ! -e "$SCRATCH/binary-ran" ]]; then ok "env bash over config rust: the binary never runs"; else no "env bash over config rust: the binary never runs"; fi
+
+# .repo/config.json, the only config home of a linked install, both selects the
+# engine and outranks the lower tiers.
+LINKCFG="$(new_repo repo-tier)"
+mkdir -p "$LINKCFG/.repo"
+printf '%s\n' '{"guards":{"engine":"rust"}}' >"$LINKCFG/.repo/config.json"
+OUT="$(input "$ALLOW_CMD" "$LINKCFG" | REPO_GUARD_BIN="$SCRATCH/bin-deny/loom-guard" "$GUARD")"
+assert_eq ".repo/config.json alone selects rust" "stub-rust" "$(reason "$OUT")"
+printf '%s\n' '{"guards":{"engine":"bash"}}' >"$LINKCFG/.repo/config.json"
+mkdir -p "$LINKCFG/.loom"
+printf '%s\n' '{"guards":{"engine":"rust"}}' >"$LINKCFG/.loom/config.json"
+OUT="$(input "$ASK_CMD" "$LINKCFG" | REPO_GUARD_BIN="$SCRATCH/bin-deny/loom-guard" "$GUARD")"
+assert_eq ".repo/config.json bash outranks .loom rust" "ask" "$(decision "$OUT")"
+assert_not_contains ".repo/config.json bash: the binary does not answer" "$OUT" "stub-rust"
 
 for _p in perl noperl; do
     _path="$BASE_PATH"; [[ "$_p" == noperl ]] && _path="$NOPERL"
@@ -216,6 +327,11 @@ wait_lines "$SHADOW_LOG" 1
 assert_eq "shadow, binary prints junk: recorded as rust=error" "error" "$(jq -r '.rust' "$SHADOW_LOG" 2>/dev/null)"
 
 rm -f "$SHADOW_LOG"
+OUT="$(input "$ASK_CMD" "$INST" | REPO_GUARD_ENGINE=shadow REPO_GUARD_BIN="$SCRATCH/bin-silent/loom-guard" "$IGUARD")"
+wait_lines "$SHADOW_LOG" 1
+assert_eq "shadow, binary gives no verdict: recorded as rust=error, not allow" "error" "$(jq -r '.rust' "$SHADOW_LOG" 2>/dev/null)"
+
+rm -f "$SHADOW_LOG"
 _t0=$SECONDS
 OUT="$(input "$ASK_CMD" "$INST" | REPO_GUARD_ENGINE=shadow REPO_GUARD_BIN_TIMEOUT=3 REPO_GUARD_BIN="$SCRATCH/bin-hang/loom-guard" "$IGUARD")"
 _dt=$((SECONDS - _t0))
@@ -224,11 +340,79 @@ if [[ $_dt -le 1 ]]; then ok "shadow, binary hangs: bash answers without waiting
 wait_lines "$SHADOW_LOG" 1
 assert_eq "shadow, binary hangs: recorded as rust=error" "error" "$(jq -r '.rust' "$SHADOW_LOG" 2>/dev/null)"
 
+echo "--- shadow corpus recorder ---"
+# A tiny checkout exercises the real recorder, including its installed hook
+# dispatch probe and the status returned to the calling suite.
+corpus="$SCRATCH/corpus"
+mkdir -p "$corpus/hooks/repo/tests" "$corpus/scripts"
+cp "$GUARD" "$corpus/hooks/repo/guard-destructive.sh"
+cp "$REPO_ROOT/scripts/guard-shadow-corpus.sh" "$REPO_ROOT/scripts/guard-shadow-summary.py" "$corpus/scripts/"
+cat >"$corpus/hooks/repo/tests/measure.sh" <<'SUITE'
+set -eu
+[[ -z ${LOOM_GUARD_STASH_SCOPE+x} ]]
+hook="$(dirname "$0")/../guard-destructive.sh"
+call() {
+    jq -cn --arg cmd "$1" --arg cwd "$(dirname "$hook")" \
+        '{tool_name:"Bash",tool_input:{command:$cmd},cwd:$cwd}' |
+        REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$TEST_ASK_BIN" "$hook" |
+        jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null
+}
+call 'git status'
+call 'git reset --hard tmp.abcdefghij'
+call 'git reset --hard tmp.0123456789'
+call 'git diff'
+BASH_ENV=/dev/null call 'git log'
+GUARD_SHADOW_FAULT=1 BASH_ENV=/dev/null call 'git status'
+SUITE
+cat >"$corpus/probe" <<'PROBE'
+#!/bin/sh
+case "$(cat)" in
+    *'git status'*) echo '{"decision":"ask","parse":"understood","reason":"measured"}' ;;
+    *'git diff'*) echo '{"decision":"deny","parse":"failed","reason":"unparsed"}' ;;
+    *) if [ "$REPO_GUARD_MODE_FORCE_OP_ALL" = log ]; then parse=failed; else parse=understood; fi
+       printf '{"decision":"allow","parse":"%s"}\n' "$parse" ;;
+esac
+PROBE
+chmod +x "$corpus/probe"
+echo 'exit 9' >"$corpus/hooks/repo/tests/failed.sh"
+echo 'exit 0' >"$corpus/hooks/repo/tests/empty.sh"
+git -C "$corpus" init -q
+git -C "$corpus" add .
+runner="$corpus/scripts/guard-shadow-corpus.sh"
+report="$(LOOM_GUARD_STASH_SCOPE=1 TEST_ASK_BIN="$SCRATCH/bin-ask/loom-guard" "$runner" "$corpus/probe" "$SCRATCH/measured" measure.sh 2>&1)"
+assert_eq "corpus: the suite received its configured Rust answer" "0" "$?"
+assert_contains "corpus: repeated fixture paths normalize before deduplication" "$report" \
+    "5 measured calls, 4 distinct evaluations, 1 distinct Bash ask/deny"
+assert_contains "corpus: only a marked fault injection is excluded" "$report" "1 under fault injection"
+assert_contains "corpus: shipped uses the Bash baseline and its own parse status" "$report" "| shipped | 1 | 0 | 2 | 1 |"
+assert_contains "corpus: enforced uses the Bash baseline and its own parse status" "$report" "| enforced | 1 | 1 | 2 | 1 |"
+for suite in missing failed empty; do
+    report="$("$runner" "$corpus/probe" "$SCRATCH/out-$suite" "$suite.sh" 2>&1)"
+    assert_eq "corpus: $suite suite exits nonzero" "1" "$?"
+    assert_not_contains "corpus: $suite suite produces no totals" "$report" "| shipped |"
+done
+
 echo "--- install.sh --guard-engine=rust ---"
 
 invalid_engine_output="$(bash "$INSTALL_SH" -y --no-codex --guard-engine=bash "$REPO" 2>&1)"
 assert_eq "unknown --guard-engine value: install fails" "1" "$?"
 assert_contains "unknown --guard-engine value is refused" "$invalid_engine_output" "Unknown --guard-engine value 'bash'"
+
+assert_bash_install() {  # <label> <target>
+    local label="$1" target="$2" rel=".claude/skills/repo/hooks/guard-destructive.sh" out rc
+    assert_eq "$label: registered once for Bash" "1" "$(jq -r --arg suffix "/$rel" '
+        [.hooks.PreToolUse[] | select(.matcher == "Bash") | .hooks[] |
+         select(.type == "command" and (.command | contains($suffix)))] | length
+    ' "$target/.claude/settings.json" 2>/dev/null)"
+    if [[ ! -e "$target/.claude/skills/repo/bin/loom-guard" ]]; then
+        ok "$label: no unverified binary placed"
+    else
+        no "$label: no unverified binary placed"
+    fi
+    out="$(input "$ASK_CMD" "$target" | REPO_GUARD_ENGINE=rust PATH="$NOPERL" "$target/$rel")"
+    rc=$?
+    assert_eq "$label: installed Bash guard answers" "0 ask" "$rc $(decision "$out")"
+}
 
 # Build a stub release for this host's target.
 TARGET_TRIPLE="$(source "$REPO_ROOT/lib/guard-engine.sh" && guard_engine_target)" || TARGET_TRIPLE=""
@@ -254,6 +438,7 @@ else
     awk -v t="$TARGET_TRIPLE" -v d="$STUB_SHA" '
         index($0, "    " t ")") == 1 { sub(/echo [0-9a-f]+/, "echo " d) } { print }
     ' "$REPO_ROOT/lib/guard-engine.sh" >"$STUB_SRC/lib/guard-engine.sh"
+    cp "$GUARD" "$STUB_SRC/hooks/repo/guard-destructive.sh"
     STUB_INSTALL_SH="$STUB_SRC/install.sh"
 
     T1="$(new_repo install-ok)"
@@ -286,8 +471,14 @@ else
     RC6=$?
     assert_eq "release-base override, real pin: install fails" "1" "$RC6"
     assert_contains "release-base override, real pin: names the pinned digest" "$OUT6" "lib/guard-engine.sh pins"
-    if [[ ! -e "$T6/.claude" ]]; then ok "release-base override, real pin: nothing written"; else no "release-base override, real pin: nothing written" "$(ls -R "$T6/.claude")"; fi
+    assert_bash_install "release-base override, real pin" "$T6"
     assert_eq "failed install: temp dir removed" "" "$(ls -A "$SCRATCH/tmpdir")"
+
+    T9="$(new_repo install-offline)"
+    OUT9="$(REPO_LOOM_GUARD_RELEASE_BASE="file://$SCRATCH/no-release" bash "$STUB_INSTALL_SH" -y --no-codex --guard-engine=rust "$T9" 2>&1)"
+    assert_eq "fresh install, download unavailable: Rust request fails" "1" "$?"
+    assert_contains "fresh install, download unavailable: explains the fallback" "$OUT9" "The Bash guard is installed"
+    assert_bash_install "fresh install, download unavailable" "$T9"
 
     T2="$(new_repo install-mismatch)"
     cp "$REL/SHA256SUMS" "$SCRATCH/SHA256SUMS.good"
@@ -298,7 +489,29 @@ else
     cp "$SCRATCH/SHA256SUMS.good" "$REL/SHA256SUMS"
     assert_eq "checksum mismatch: install fails" "1" "$RC2"
     assert_contains "checksum mismatch: says so" "$OUT2" "checksum mismatch"
-    if [[ ! -e "$T2/.claude" ]]; then ok "checksum mismatch: nothing written"; else no "checksum mismatch: nothing written" "$(ls -R "$T2/.claude")"; fi
+    assert_bash_install "checksum mismatch" "$T2"
+
+    # The same failures over an existing install leave its bash guard working.
+    T7="$(new_repo install-keeps-bash)"
+    bash "$STUB_INSTALL_SH" -y --no-codex "$T7" >/dev/null 2>&1
+    awk '{ print "0000000000000000000000000000000000000000000000000000000000000000  " $2 }' \
+        "$SCRATCH/SHA256SUMS.good" >"$REL/SHA256SUMS"
+    REPO_LOOM_GUARD_RELEASE_BASE="file://$REL" bash "$STUB_INSTALL_SH" -y --no-codex --guard-engine=rust "$T7" >/dev/null 2>&1
+    RC7=$?
+    cp "$SCRATCH/SHA256SUMS.good" "$REL/SHA256SUMS"
+    assert_eq "failed verification over an install: install fails" "1" "$RC7"
+    if [[ ! -e "$T7/.claude/skills/repo/bin" ]]; then ok "failed verification over an install: no binary"; else no "failed verification over an install: no binary"; fi
+    OUT="$(input "$ASK_CMD" "$T7" | REPO_GUARD_ENGINE=rust PATH="$NOPERL" "$T7/.claude/skills/repo/hooks/guard-destructive.sh")"
+    assert_eq "failed verification over an install: the bash guard still answers" "ask" "$(decision "$OUT")"
+
+    mkdir -p "$SCRATCH/other-uname"
+    printf '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo x86_64 ;; *) echo Darwin ;; esac\n' >"$SCRATCH/other-uname/uname"
+    chmod +x "$SCRATCH/other-uname/uname"
+    T8="$(new_repo install-unsupported)"
+    OUT8="$(PATH="$SCRATCH/other-uname:$BASE_PATH" bash "$STUB_INSTALL_SH" -y --no-codex --guard-engine=rust "$T8" 2>&1)"
+    assert_eq "unsupported platform: install fails" "1" "$?"
+    assert_contains "unsupported platform: says so" "$OUT8" "no loom-guard release binary for Darwin x86_64"
+    assert_bash_install "unsupported platform" "$T8"
 
     # A SHA256SUMS with no line for the asset must fail, not verify nothing:
     # macOS's BSD sha256sum -c exits 0 on empty input, so a grep | sha256sum -c
@@ -315,13 +528,37 @@ else
         cp "$SCRATCH/SHA256SUMS.good" "$REL/SHA256SUMS"
         assert_eq "SHA256SUMS $_case line: install fails" "1" "$RC5"
         assert_contains "SHA256SUMS $_case line: says so" "$OUT5" "has no single entry"
-        if [[ ! -e "$T5/.claude" ]]; then ok "SHA256SUMS $_case line: nothing written"; else no "SHA256SUMS $_case line: nothing written" "$(ls -R "$T5/.claude")"; fi
+        assert_bash_install "SHA256SUMS $_case line" "$T5"
     done
+
+    # The prior pin accepts --verdict and returns a well-formed allow. Check
+    # that release itself using its archive pin from repo commit 6f4f30a7^.
+    case "$TARGET_TRIPLE" in
+        x86_64-unknown-linux-musl) prior_sha=2afa96225da6fb1d41c7c7c92b8558aba41f0723e22652441c7ce3658e0b9bb7 ;;
+        aarch64-unknown-linux-musl) prior_sha=166ba12edb5f06097b7ee8bdd6e5d6d60dba3986d82c3a6334f5ca0ce725f254 ;;
+        aarch64-apple-darwin) prior_sha=26958285b21bd4d531960e02389e65633efd321d4396b01a7079a3f9acdebe3a ;;
+    esac
+    prior="$SCRATCH/prior-release"
+    mkdir -p "$prior"
+    if ! curl -fsSL "https://github.com/2AMLogic/loom-guard/releases/download/v0.1.1/loom-guard-$TARGET_TRIPLE.tar.gz" -o "$prior/archive"; then
+        skip "prior release v0.1.1" "release download unavailable"
+    elif [[ "$(guard_engine_sha256 "$prior/archive")" != "$prior_sha" ]] || ! tar -xzf "$prior/archive" -C "$prior" loom-guard; then
+        no "prior release v0.1.1: verify and unpack the historical pin"
+    else
+        chmod +x "$prior/loom-guard"
+        prior_verdict="$(input "$ALLOW_CMD" "$REPO" | "$prior/loom-guard" --verdict)"
+        assert_eq "prior release v0.1.1 produces a completed verdict" "allow understood" \
+            "$(jq -r '[.decision, .parse] | join(" ")' <<<"$prior_verdict")"
+        rm -f "$ERR_LOG"
+        OUT="$(input "$ASK_CMD" "$REPO" | REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$prior/loom-guard" "$IGUARD")"
+        assert_eq "prior release v0.1.1: Bash answers" "ask" "$(decision "$OUT")"
+        assert_contains "prior release v0.1.1: logs unsupported binary" "$(cat "$ERR_LOG" 2>/dev/null)" "does not match a supported"
+    fi
 
     # The refusal guards a pin that names no release; stub the pin to one.
     OUT3="$( (error() { echo "$*"; exit 1; }; info() { :; }
               source "$REPO_ROOT/lib/guard-engine.sh"
-              LOOM_GUARD_VERSION="0.0.0-unreleased"; guard_engine_fetch) 2>&1)"
+              LOOM_GUARD_VERSION="0.0.0-unreleased"; guard_engine_install "$T1") 2>&1)"
     RC3=$?
     assert_eq "unreleased placeholder pin: install fails" "1" "$RC3"
     assert_contains "unreleased placeholder pin: says so" "$OUT3" "no loom-guard release is pinned yet"
@@ -359,6 +596,18 @@ assert_rust_verdict() {
 
     if ! actual="$(verdict_tuple "$verdict_json")" || [[ "$actual" != "$expected" ]]; then
         no "$label" "expected verdict [$expected], got [$verdict_json]"
+        return
+    fi
+    if [[ "$expected" == 'allow|null|null|failed|parse-error' ]]; then
+        # loom-guard could not parse it, so the hook's answer is bash's.
+        local bash_output
+        bash_output="$(REPO_GUARD_ENGINE=bash "$PIN_IGUARD" <<<"$payload")"
+        if [[ "$hook_output" != "$bash_output" ]] \
+           || ! grep -qF "could not parse the command" "$PIN_ERR_LOG" 2>/dev/null; then
+            no "$label" "expected the bash answer [$bash_output] and a logged parse failure, got [$hook_output]"
+            return
+        fi
+        ok "$label"
         return
     fi
     if [[ -s "$PIN_ERR_LOG" ]]; then
@@ -602,19 +851,19 @@ else
                 "pinned 0.2.0 gap (2AMLogic/loom#17242): hook reason and verdict omit resolved destination path" \
                 "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT" "$RUST_DENY_VERDICT" "$PIN_MAIN/evil.sh"
 
-            assert_rust_parse_failed "pinned 0.2.0 gap (2AMLogic/loom#17242): first-arm ;; esac) fails to parse and allows" \
+            assert_rust_parse_failed "pinned 0.2.0 gap (2AMLogic/loom#17242): first-arm ;; esac) fails to parse; bash answers" \
                 "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac)" "$PIN_WT"
-            assert_rust_parse_failed "pinned 0.2.0 gap (2AMLogic/loom#17242): later-arm ;; esac) fails to parse and allows" \
+            assert_rust_parse_failed "pinned 0.2.0 gap (2AMLogic/loom#17242): later-arm ;; esac) fails to parse; bash answers" \
                 "cat <(case b in a) echo ok;; b) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac)" "$PIN_WT"
-            assert_rust_parse_failed "pinned 0.2.0 gap (2AMLogic/loom#17242): quoted-pattern ;; esac) fails to parse and allows" \
+            assert_rust_parse_failed "pinned 0.2.0 gap (2AMLogic/loom#17242): quoted-pattern ;; esac) fails to parse; bash answers" \
                 "cat <(case \"x)\" in \"x)\") cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac)" "$PIN_WT"
-            assert_rust_parse_failed "pinned 0.2.0 #944 design diff: unclosed <( fails to parse and allows" \
+            assert_rust_parse_failed "pinned 0.2.0 #944 design diff: unclosed <( fails to parse; bash answers" \
                 "cat <(cp /tmp/src.txt $PIN_MAIN/evil.sh" "$PIN_WT"
-            assert_rust_parse_failed "pinned 0.2.0 #944 allow via parse-error: ls >>(true)" \
+            assert_rust_parse_failed "pinned 0.2.0 #944 parse-error falls back to bash: ls >>(true)" \
                 "ls >>(true)" "$PIN_MAIN"
-            assert_rust_parse_failed "pinned 0.2.0 #944 allow via parse-error: ls &>(true)" \
+            assert_rust_parse_failed "pinned 0.2.0 #944 parse-error falls back to bash: ls &>(true)" \
                 "ls &>(true)" "$PIN_MAIN"
-            assert_rust_parse_failed "pinned 0.2.0 #944 allow via parse-error: >(true) cd /tmp" \
+            assert_rust_parse_failed "pinned 0.2.0 #944 parse-error falls back to bash: >(true) cd /tmp" \
                 ">(true) cd /tmp" "$PIN_MAIN"
         fi
     fi
