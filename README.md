@@ -229,14 +229,18 @@ in `.repo/config.json` (copy and linked installs) or
   To go back, set `"guards": {"engine": "bash"}` in either config file above, or
   `REPO_GUARD_ENGINE=bash`, which outranks both.
 
-The binary runs as `loom-guard --verdict` with `REPO_GUARD_BIN_TIMEOUT` seconds
-(default 2). An allow counts only when its verdict says it parsed the command.
-If the binary is missing, cannot run here, exits non-zero, dies, runs past the
-limit, gives no verdict or allows a command it could not parse, the bash guard
-answers; every case but a missing binary also goes to `hook-errors.log`. The
-flag is not persisted: the binary is machine-local, so each clone that wants it
-runs the installer with the flag. A linked install (`--link`) fetches no binary:
-put a `loom-guard` on `PATH` or name one in `REPO_GUARD_BIN`.
+Before running a binary from any location, the hook checks its SHA-256 against
+the executables in the pinned release. It then runs `loom-guard --verdict` with
+a timeout of `REPO_GUARD_BIN_TIMEOUT` seconds (default 2). An allow requires a
+completed parse. An ask or deny requires a string reason. Bash answers if the
+binary is missing, has a different digest, fails to run or returns an unusable
+verdict. Runtime failures other than an absent binary go to `hook-errors.log`.
+
+A failed download or verification leaves the Bash hook installed and registered,
+including on a fresh install. The installer exits nonzero so callers can detect
+the unsatisfied Rust request. Each clone that wants the binary runs the installer
+with the flag. A linked install (`--link`) can use a pinned release executable
+from `PATH` or `REPO_GUARD_BIN`.
 
 ### Updating an existing install
 

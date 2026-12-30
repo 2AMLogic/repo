@@ -31,7 +31,9 @@
 #                     against the release's SHA256SUMS, and gitignore it. The
 #                     guard uses it only when guards.engine (or
 #                     REPO_GUARD_ENGINE) is "rust" or "shadow"; otherwise the
-#                     bash guard runs as before. Pin: lib/guard-engine.sh.
+#                     bash guard runs as before. A failed fetch or verification
+#                     leaves Bash installed and returns a nonzero exit status.
+#                     Pin: lib/guard-engine.sh.
 #   --dev             Symlink source files instead of copying (for dogfooding);
 #                     allows installing into the source repo itself. A later
 #                     install without --dev replaces each link with a rendered
@@ -2295,16 +2297,11 @@ else
   GUARD_HOOK_INSTALLED=true
 fi
 
-# --guard-engine=rust: download and verify the binary now, before anything is
-# written, so a failed fetch leaves the target untouched. Only when our guard
-# is installed: with the guard disabled or deferred, nothing would run it.
-if [[ "$GUARD_ENGINE_BIN" == true ]]; then
-  if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
-    guard_engine_fetch
-  else
-    warning "--guard-engine=rust ignored: the Repo Skills guard is not installed here, so nothing would run loom-guard"
-    GUARD_ENGINE_BIN=false
-  fi
+# Report an unsatisfied explicit binary request after completing the Bash install.
+GUARD_ENGINE_STATUS=0
+if [[ "$GUARD_ENGINE_BIN" == true && "$GUARD_HOOK_INSTALLED" != true ]]; then
+  warning "--guard-engine=rust ignored: the Repo Skills guard is not installed here, so nothing would run loom-guard"
+  GUARD_ENGINE_BIN=false
 fi
 
 # 1. Skill file
@@ -2465,9 +2462,12 @@ if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
   success_installed ".claude/skills/repo/hooks/guard-destructive.sh"
   merge_settings_hook
   if [[ "$GUARD_ENGINE_BIN" == true ]]; then
-    guard_engine_place "$TARGET"
+    if ! guard_engine_install "$TARGET"; then
+      GUARD_ENGINE_STATUS=1
+      warning "Could not install the requested Rust engine. The Bash guard is installed."
+    fi
     # A machine-local binary, never committed. Dev mode already ignores .claude/.
-    if [[ "$DEV" != true ]] && ! git -C "$TARGET" check-ignore -q "$GUARD_ENGINE_BIN_REL" 2>/dev/null; then
+    if [[ "$GUARD_ENGINE_STATUS" == 0 && "$DEV" != true ]] && ! git -C "$TARGET" check-ignore -q "$GUARD_ENGINE_BIN_REL" 2>/dev/null; then
       GITIGNORE="$TARGET/.gitignore"
       BIN_IGNORE="${GUARD_ENGINE_BIN_REL%/*}/"
       if [[ ! -f "$GITIGNORE" ]] || ! grep -qxF "$BIN_IGNORE" "$GITIGNORE"; then
@@ -2785,7 +2785,7 @@ if [[ "$DEV" == true ]]; then
   if [[ "$CODEX_INSTALLED" == true ]]; then clear_agents_md_block; fi
   echo ""
   success "Repo Skills v$VERSION dev-installed (symlinked). Edits to source are live. Try /repo:help in Claude Code.$CODEX_HINT"
-  exit 0
+  exit "$GUARD_ENGINE_STATUS"
 fi
 
 CLAUDE_MD="$TARGET/CLAUDE.md"
@@ -2845,7 +2845,7 @@ if dest_is_gitignored; then
   run_gitignore_sweep
   echo ""
   success "Repo Skills v$VERSION installed. Try /repo:help in Claude Code.$CODEX_HINT"
-  exit 0
+  exit "$GUARD_ENGINE_STATUS"
 fi
 
 # The block is intentionally lightweight: a pointer to the real docs, not an
@@ -2872,3 +2872,4 @@ run_gitignore_sweep
 
 echo ""
 success "Repo Skills v$VERSION installed. Try /repo:help in Claude Code.$CODEX_HINT"
+exit "$GUARD_ENGINE_STATUS"

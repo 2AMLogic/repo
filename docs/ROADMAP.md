@@ -61,8 +61,9 @@ Done and evidenced on `main`:
   `.claude/skills/repo/bin/loom-guard`. Installing it changes nothing on its
   own: `REPO_GUARD_ENGINE` or `guards.engine` selects `rust` or `shadow`
   (`bash`, the default, undoes it, in copy and linked installs alike), and the
-  flag is not persisted. The bash guard answers whenever the binary gives no
-  completed verdict. It stays the default and the authority (README, "Rust
+  flag is not persisted. The bash guard answers whenever the selected binary
+  differs from the pinned release or gives no completed verdict. A failed Rust
+  download or verification still leaves Bash installed and wired. It stays the default and the authority (README, "Rust
   guard engine (opt-in)"; #1628).
 - **Dependabot-first organization policy.** All five phases of #638
   (#652-#656) are closed; `policies/default.json` is the canonical source that

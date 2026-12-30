@@ -6,8 +6,8 @@
 # Usage: scripts/guard-shadow-corpus.sh <loom-guard binary> <new output dir> [suite...]
 #
 # The suites run unchanged against a throwaway copy of this repository, where
-# guard-destructive.sh carries a recorder above its own code: it runs the bash
-# guard and hands its output back byte for byte, then asks loom-guard about the
+# guard-destructive.sh carries a recorder: it returns the configured hook output
+# to the suite, captures the Bash baseline, then asks loom-guard about the
 # same payload, in the same environment and while the fixture still exists,
 # under two policies:
 #   shipped   the release's own rule modes
@@ -20,26 +20,32 @@ set -euo pipefail
 
 [[ $# -ge 2 ]] || { echo "usage: $0 <loom-guard> <new output dir> [suite...]" >&2; exit 2; }
 BIN="$(cd "$(dirname -- "$1")" && pwd)/$(basename -- "$1")"
-[[ -x "$BIN" ]] || { echo "not executable: $1" >&2; exit 2; }
-[[ ! -e "$2" ]] || { echo "output dir exists: $2" >&2; exit 2; }
-mkdir -p "$2/records" "$2/suites"
+[[ -f "$BIN" && -x "$BIN" ]] || { echo "not executable: $1" >&2; exit 2; }
+# Claim a fresh output directory atomically, including concurrent invocations.
+mkdir -p "$(dirname -- "$2")"
+mkdir "$2" || { echo "could not create new output directory: $2" >&2; exit 2; }
+mkdir "$2/records" "$2/suites"
 OUT="$(cd "$2" && pwd)"
 shift 2
 ROOT="$(cd "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
-SUITES=("$@")
-[[ ${#SUITES[@]} -gt 0 ]] || SUITES=(
-    test-guard-destructive.sh
-    test-guard-destructive-force-scope.sh
-    test-guard-destructive-primary-checkout.sh
-    test-guard-destructive-filesink-heredoc.sh
-    test-guard-destructive-reason-assert.sh
-    test-guard-engine-heredoc-confinement.sh
-)
+if [[ $# -gt 0 ]]; then
+    SUITES=("$@")
+else
+    SUITES=(
+        test-guard-destructive.sh
+        test-guard-destructive-force-scope.sh
+        test-guard-destructive-primary-checkout.sh
+        test-guard-destructive-filesink-heredoc.sh
+        test-guard-destructive-reason-assert.sh
+        test-guard-engine-heredoc-confinement.sh
+    )
+fi
 
 # The pinned release's rules that ship in log mode, as <env suffix>=<action>
 # (src/rules.rs). The catastrophic tier already enforces. Re-read the table
 # when the pin moves: a rule missing here stays in log mode under "enforced".
+SHIPPED=""
 ENFORCE=""
 for _r in \
     CATASTROPHIC_GH_REPO_ARCHIVE=deny CATASTROPHIC_CURL_PIPE_SHELL=deny CATASTROPHIC_FORK_BOMB=deny \
@@ -60,86 +66,104 @@ for _r in \
     REVERSIBLE_GH_PR_CLOSE=ask REVERSIBLE_GH_ISSUE_CLOSE=ask REVERSIBLE_GH_LABEL_DELETE=ask \
     GH_COMMENT_BODY_LITERAL_AT=deny GH_EDIT_BODY_LITERAL_AT=deny GH_API_RAWFIELD_BODY_LITERAL_AT=deny \
     LOOM_GH_PR_MERGE_REDIRECT=deny CARGO_CLEAN_SCOPE_OUTSIDE_REPO=deny; do
+    SHIPPED="$SHIPPED REPO_GUARD_MODE_${_r%=*}=log"
     ENFORCE="$ENFORCE REPO_GUARD_MODE_$_r"
 done
 
-COPY="$(mktemp -d)"
+if [[ -n "$(printf '%s\n' "${SUITES[@]}" | sort | uniq -d)" ]]; then
+    echo "each suite must be selected once" >&2
+    exit 2
+fi
+for suite in "${SUITES[@]}"; do
+    [[ "$suite" != */* && -f "$ROOT/hooks/repo/tests/$suite" ]] || { echo "missing suite: $suite" >&2; exit 1; }
+done
+
+# Use the output directory for the checkout. Place it outside TMPDIR to
+# exercise the distinction between primary-checkout and scratch writes.
+COPY="$(mktemp -d "$OUT/checkout.XXXXXXXX")"
 trap 'rm -rf "$COPY"' EXIT
-(cd "$ROOT" && tar -cf - --exclude=./.git --exclude=./.loom --exclude=./node_modules .) | tar -xf - -C "$COPY"
+(cd "$ROOT" && git ls-files -z | tar -cf - --null -T -) | tar -xf - -C "$COPY"
+for suite in "${SUITES[@]}"; do cp "$ROOT/hooks/repo/tests/$suite" "$COPY/hooks/repo/tests/$suite"; done
 git -C "$COPY" init -q
 git -C "$COPY" add -A
 git -C "$COPY" -c user.email=shadow@example.com -c user.name=shadow commit -q -m copy
 
 HOOKS="$COPY/hooks/repo"
 HOOK="$HOOKS/guard-destructive.sh"
-JQ="$(command -v jq)"
 {
     head -n 1 "$ROOT/hooks/repo/guard-destructive.sh"
     # Only when executed, not when a suite sources the file, and only once.
+    # shellcheck disable=SC2016  # expanded in the instrumented hook
     printf 'if [[ -z "${_SHADOW_INNER:-}" && "${BASH_SOURCE[0]:-}" == "$0" ]]; then\n'
-    printf '_sbin=%q _srec=%q _sjq=%q _senf=%q\n' "$BIN" "$OUT/records" "$JQ" "$ENFORCE"
+    printf '_sbin=%q _srec=%q _sship=%q _senf=%q\n' "$BIN" "$OUT/records" "$SHIPPED" "$ENFORCE"
     cat <<'RECORDER'
-dir="$(command -p mktemp -d "$_srec/r.XXXXXXXX" 2>/dev/null)" || dir=""
-if [[ -n "$dir" ]]; then
-    command -p cat >"$dir/input"
-    rc=0
-    _SHADOW_INNER=1 "${BASH:-bash}" "$0" "$@" <"$dir/input" >"$dir/bash" || rc=$?
-    command -p cat "$dir/bash"
-    "$_sbin" --verdict <"$dir/input" >"$dir/shipped" 2>/dev/null || true
-    # shellcheck disable=SC2086  # one assignment per word
-    command -p env $_senf "$_sbin" --verdict <"$dir/input" >"$dir/enforced" 2>/dev/null || true
-    "$_sjq" -cn --rawfile i "$dir/input" --rawfile b "$dir/bash" --rawfile s "$dir/shipped" \
-        --rawfile e "$dir/enforced" --arg inject "${BASH_ENV:-}" '
-        def j: try fromjson catch null;
-        ($i|j) as $in | ($b|j) as $bo | ($s|j) as $so | ($e|j) as $eo |
-        { command: ($in.tool_input.command? // null),
-          injected: ($inject != ""),
-          bash: ($bo.hookSpecificOutput.permissionDecision? // "allow"),
-          bash_reason: (($bo.hookSpecificOutput.permissionDecisionReason? // "")[0:160]),
-          shipped: ($so.decision? // "none"),
-          enforced: ($eo.decision? // "none"), rule: ($eo.rule? // null),
-          parse: ($eo.parse? // "none") }' >"$dir/record.json" 2>/dev/null || true
-    exit "$rc"
+dir=$(command -p mktemp -d "$_srec/${_SHADOW_SUITE:?}/r.XXXXXXXX") || {
+    : >"$_srec/$_SHADOW_SUITE/recorder-failed"
+    exit 1
+}
+command -p cat >"$dir/input" || exit 1
+rc=0
+_SHADOW_RECORD="$dir" _SHADOW_INNER=1 "${BASH:-bash}" "$0" "$@" <"$dir/input" >"$dir/bash" || rc=$?
+command -p cat "$dir/bash"
+# The instrumented hook flags a Rust/shadow selection at dispatch. Otherwise
+# the response already came from Bash, so it can be reused without replaying
+# side effects (some suites assert log counts and inject process failures).
+bash_rc=$rc
+if [[ -f "$dir/selected-rust" ]]; then
+    bash_rc=0
+    _SHADOW_INNER=1 REPO_GUARD_ENGINE=bash REPO_GUARD_DECISION_LOG=0 \
+        "${BASH:-bash}" "$0" "$@" <"$dir/input" >"$dir/bash" 2>"$dir/bash.stderr" || bash_rc=$?
 fi
+shipped_rc=0
+# shellcheck disable=SC2086
+command -p env $_sship "$_sbin" --verdict <"$dir/input" >"$dir/shipped" 2>/dev/null || shipped_rc=$?
+enforced_rc=0
+# shellcheck disable=SC2086  # one assignment per word
+command -p env $_senf "$_sbin" --verdict <"$dir/input" >"$dir/enforced" 2>/dev/null || enforced_rc=$?
+printf '%s %s %s %s\n' "$bash_rc" "$shipped_rc" "$enforced_rc" "${BASH_ENV:+injected}" >"$dir/status"
+exit "$rc"
 fi
 RECORDER
-    tail -n +2 "$ROOT/hooks/repo/guard-destructive.sh"
+    # Only the throwaway hook sees this probe. Refuse to measure if the
+    # dispatch site changes: a missing probe would mislabel Rust as Bash.
+    # shellcheck disable=SC2016  # match the source line literally
+    dispatch='if [[ "$GUARD_ENGINE" == rust || "$GUARD_ENGINE" == shadow ]]; then'
+    [[ $(grep -Fxc "$dispatch" "$ROOT/hooks/repo/guard-destructive.sh") == 1 ]] || exit 1
+    awk -v dispatch="$dispatch" 'NR > 1 { print }
+        $0 == dispatch { print "    if [[ -n \"${_SHADOW_RECORD:-}\" ]]; then : >\"$_SHADOW_RECORD/selected-rust\"; fi" }
+    ' "$ROOT/hooks/repo/guard-destructive.sh"
 } >"$HOOK"
 
-run_suite() {
-    local rc=0
-    echo "running $1" >&2
-    "${BASH:-bash}" "$HOOKS/tests/$1" >"$OUT/suites/$1.log" 2>&1 || rc=$?
-    echo "$1 exit $rc" >>"$OUT/suites/status"
-    echo "  $1 exited $rc" >&2
-}
+# Use the same four independent partitions of the largest suite as CI. Keep
+# a status and a record directory per partition so partial runs cannot pass.
+run_suite() (
+    local suite="$1" job="$2" rc=0 name
+    shift 2
+    # The suites supply their own configuration. Ambient overrides can change
+    # both the baseline and fixture assertions (e.g. LOOM_GUARD_STASH_SCOPE).
+    for name in ${!LOOM_GUARD_@} ${!REPO_GUARD_@}; do unset "$name"; done
+    unset REPO_FORCE_SCOPE LOOM_FORCE_SCOPE REPO_RM_SCOPE LOOM_RM_SCOPE \
+        LOOM_WORKTREE_ROOT LOOM_WORKTREE_PATH LOOM_WORKSPACE LOOM_SWEEP_ID LOOM_ROLE \
+        CLAUDE_PROJECT_DIR BASH_ENV
+    mkdir "$OUT/records/$job"
+    echo "running $job" >&2
+    _SHADOW_SUITE="$job" "${BASH:-bash}" "$HOOKS/tests/$suite" "$@" >"$OUT/suites/$job.log" 2>&1 || rc=$?
+    echo "$rc" >"$OUT/suites/$job.status"
+    echo "$job exited $rc" >&2
+)
 
-# Two at a time at most: the first suite, by far the largest, runs beside the
-# rest. A failing suite is reported and the comparison goes on; its log says
-# whether the failure is the recorder's or the suite's own.
-run_suite "${SUITES[0]}" &
-for ((n = 1; n < ${#SUITES[@]}; n++)); do run_suite "${SUITES[n]}"; done
+jobs=()
+for suite in "${SUITES[@]}"; do
+    if [[ "$suite" == test-guard-destructive.sh ]]; then
+        for part in 1 2 3 4; do
+            job="$suite.part-$part"
+            jobs+=("$job")
+            run_suite "$suite" "$job" --part "$part" &
+        done
+    else
+        jobs+=("$suite")
+        run_suite "$suite" "$suite"
+    fi
+done
 wait
-
-find "$OUT/records" -name record.json -exec cat {} + >"$OUT/records.jsonl"
-
-"$JQ" -rs '
-    def rank: {"allow": 0, "ask": 1, "deny": 2, "none": 0}[.];
-    [ .[] | select(.command != null) ] as $all |
-    [ $all[] | select(.injected | not) ] as $r |
-    [ $r[] | select(.bash != "allow") ] as $gated |
-    def weaker(p): [ $gated[] | select((.[p]|rank) < (.bash|rank)) ];
-    def stricter(p): [ $r[] | select((.[p]|rank) > (.bash|rank)) ];
-    "evaluations: \($all|length) (\($all|length - ($r|length)) under fault injection, left out below)",
-    "distinct commands: \([$r[].command]|unique|length)",
-    "bash answered ask or deny: \($gated|length)",
-    (("shipped", "enforced") as $p |
-      "\($p): weaker than bash \(weaker($p)|length) (\([weaker($p)[].command]|unique|length) distinct commands), stricter than bash \(stricter($p)|length)")
-' "$OUT/records.jsonl" | tee "$OUT/summary.txt"
-cat "$OUT/suites/status" | tee -a "$OUT/summary.txt"
-
-"$JQ" -rs '
-    def rank: {"allow": 0, "ask": 1, "deny": 2, "none": 0}[.];
-    [ .[] | select(.command != null and (.injected | not) and (.enforced|rank) < (.bash|rank)) ]
-    | unique_by([.command, .bash]) | .[] | tojson
-' "$OUT/records.jsonl" >"$OUT/weaker-enforced.jsonl"
+python3 "$ROOT/scripts/guard-shadow-summary.py" "$OUT" "${jobs[@]}" | tee "$OUT/summary.txt"

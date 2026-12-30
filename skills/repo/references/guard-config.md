@@ -36,7 +36,7 @@ Set `guards.engine` in `.repo/config.json` (copy and linked installs) or `.claud
 
 `bash` stays the default because the pinned release answers weaker than the bash guard (`docs/guard-shadow-comparison.md` in the Repo Skills repository). Selecting `rust` also leaves the guard settings in the two files above unread: the binary reads the environment and `.loom/config.json`.
 
-An allow from the binary counts only when `loom-guard --verdict` reports that it parsed the command. A missing or unrunnable binary, non-zero exit, signal, timeout (`REPO_GUARD_BIN_TIMEOUT`, default 2 s), absent or invalid verdict, or unparsed allow is answered by the bash guard.
+The hook verifies the executable digest against the pinned release, including for `REPO_GUARD_BIN` and `PATH`. An allow counts only when `loom-guard --verdict` reports that it parsed the command. An ask or deny requires a string reason. A missing, unsupported or unrunnable binary, non-zero exit, signal, timeout (`REPO_GUARD_BIN_TIMEOUT`, default 2 s), absent or invalid verdict, or unparsed allow is answered by the bash guard.
 
 ## `tmpfsScratch`: mount-type classification & ambient resolution (`#454`, `#462`)
 

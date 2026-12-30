@@ -556,17 +556,12 @@ _fastpath_tiered_get_array() {
 #   (install.sh --guard-engine=rust) and loom-guard on PATH.
 #   Time limit: REPO_GUARD_BIN_TIMEOUT seconds (whole number, default 2).
 #
-# The binary runs as `loom-guard --verdict` (2AMLogic/repo#1628). Its hook
-# protocol cannot prove that it decided: it exits 0 and prints nothing for an
-# allow, and also after a panic or on input it cannot read. So an allow counts
-# only as one verdict object with decision "allow" and parse "understood" or
-# "unresolved". An ask or deny stands whatever parse says. Anything else is a
-# failure: a non-zero exit, a run past the limit, no verdict object (which is
-# also what a build without --verdict prints) or an allow of a command it
-# could not parse. A failure is logged to hook-errors.log and this bash guard
-# answers (shadow records it as rust "error"): bash stays authoritative, and
-# the default, until the Rust guard passes shadow mode
-# (docs/guard-shadow-comparison.md). With the env unset, the config read is a
+# Only a pinned release binary may answer. Its hook mode prints nothing for
+# both an allow and an internal failure, so use `loom-guard --verdict`.
+# Require one verdict object: an allow needs parse "understood" or
+# "unresolved", and an ask or deny needs a string reason. On an unsupported
+# binary, timeout, nonzero exit or unusable verdict, log the failure and let
+# Bash answer (shadow records Rust as "error"). With the env unset, config is a
 # builtin scan of the same tiers the fast path reads; jq runs only when a tier
 # mentions "engine", so the default path forks nothing new.
 # =============================================================================
@@ -584,6 +579,24 @@ if [[ -z "$GUARD_ENGINE" ]]; then
     done
 fi
 
+# v0.2.0 has no version query, and v0.1.1 returns the same verdict shape.
+# Match the executable itself for all three lookup paths. These are the
+# unpacked binaries from the archives pinned in lib/guard-engine.sh.
+_ge_supported_binary() {
+    local digest
+    if command -v sha256sum >/dev/null 2>&1; then
+        digest=$(sha256sum <"$1") || return 1
+    else
+        digest=$(shasum -a 256 <"$1") || return 1
+    fi
+    case "${digest%% *}" in
+        42738e3a1b6b20f9be59abb3169c3b44d6240c482fff5e85e43837c10e30d491) return 0 ;; # Linux x86_64
+        6910dab62dd5dff11159294d93059bbc5a62c1a06efecb3b77b10f98b05e7f50) return 0 ;; # Linux aarch64
+        b7ddb552f15e993ec89d85165688124632d5391815e3240c67ca58620e4bb6cf) return 0 ;; # macOS arm64
+        *) return 1 ;;
+    esac
+}
+
 # _ge_run <bin> — run the binary on $INPUT under the time limit. On a completed
 # verdict, sets _ge_out to the hook answer (empty for allow) and _ge_err to "",
 # else _ge_err to why there is none.
@@ -592,11 +605,12 @@ fi
 # Output goes to a temp file, not a pipe, so a child the binary leaves behind
 # cannot hold this hook open past the limit.
 _ge_run() {
-    local bin="$1" limit="${REPO_GUARD_BIN_TIMEOUT:-2}" rc=0 tmp pid wd
+    local bin="$1" limit="${REPO_GUARD_BIN_TIMEOUT:-2}" rc=0 tmp="" pid wd
     _ge_out=""; _ge_err=""
     [[ "$limit" =~ ^[1-9][0-9]*$ ]] || limit=2
-    tmp=$(mktemp "${TMPDIR:-/tmp}/loom-guard.XXXXXX" 2>/dev/null) || tmp=""
-    if [[ -z "$tmp" ]]; then
+    if ! _ge_supported_binary "$bin" 2>/dev/null; then
+        _ge_err="does not match a supported loom-guard release binary"
+    elif ! tmp=$(mktemp "${TMPDIR:-/tmp}/loom-guard.XXXXXX" 2>/dev/null); then
         _ge_err="could not create a temp file"
     elif command -v perl >/dev/null 2>&1; then
         # The group's stderr also swallows bash's own "Alarm clock" notice.
@@ -609,10 +623,6 @@ _ge_run() {
         { wait "$pid"; } 2>/dev/null || rc=$?
         kill "$wd" 2>/dev/null || true
     fi
-    if [[ -n "$tmp" ]]; then
-        _ge_out=$(cat "$tmp" 2>/dev/null) || _ge_out=""
-        rm -f "$tmp" 2>/dev/null || true
-    fi
     if [[ -n "$_ge_err" ]]; then
         :
     elif [[ "$rc" -eq 142 ]]; then
@@ -623,13 +633,14 @@ _ge_run() {
         _ge_out=$(jq -rcs '
             select(length == 1) | .[0] | objects
             | if .decision == "ask" or .decision == "deny" then
-                  {hookSpecificOutput: {hookEventName: "PreToolUse",
+                  select(.reason | type == "string")
+                  | {hookSpecificOutput: {hookEventName: "PreToolUse",
                       permissionDecision: .decision,
-                      permissionDecisionReason: (.reason // "")}}
+                      permissionDecisionReason: .reason}}
               elif .decision != "allow" then empty
               elif .parse == "understood" or .parse == "unresolved" then "allow"
               elif .parse == "failed" then "unparsed"
-              else empty end' <<<"$_ge_out" 2>/dev/null) || _ge_out=""
+              else empty end' "$tmp" 2>/dev/null) || _ge_out=""
         case "$_ge_out" in
             '{'*)     ;;
             allow)    _ge_out="" ;;
@@ -637,6 +648,7 @@ _ge_run() {
             *)        _ge_err="gave no completed verdict" ;;
         esac
     fi
+    if [[ -n "$tmp" ]]; then rm -f "$tmp" 2>/dev/null || true; fi
     if [[ -n "$_ge_err" ]]; then
         _ge_out=""
         log_hook_error "loom-guard ($bin) $_ge_err; the bash guard answered"

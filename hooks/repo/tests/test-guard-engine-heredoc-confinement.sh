@@ -78,7 +78,7 @@ unset REPO_GUARD_ENGINE REPO_GUARD_BIN REPO_GUARD_BIN_TIMEOUT REPO_LOOM_GUARD_RE
       REPO_GUARD_WORKTREE_ISOLATION LOOM_GUARD_WORKTREE_ISOLATION \
       REPO_GUARD_DECISION_LOG LOOM_GUARD_DECISION_LOG \
       REPO_GUARD_DECISION_LOG_FILE LOOM_GUARD_DECISION_LOG_FILE \
-      LOOM_SWEEP_ID LOOM_WORKTREE_PATH LOOM_WORKSPACE
+      LOOM_SWEEP_ID LOOM_WORKTREE_PATH LOOM_WORKSPACE LOOM_WORKTREE_ROOT
 
 SCRATCH="$(alloc_scratch)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
@@ -115,6 +115,24 @@ hd_hook_reason() {  # <hook output> <decision> -> that decision's reason, or not
     ' <<<"$1" 2>/dev/null
 }
 
+# Set hook_out and verdict_json in the caller only for a successful pair.
+hd_read_pair() {
+    local payload hook_rc verdict_rc
+    rm -f "$HD_ERR_LOG"
+    if ! payload="$(hd_input "$2" "$3")"; then
+        no "$1" "could not encode the PreToolUse payload"
+        return 1
+    fi
+    hook_out="$("$HD_IGUARD" <<<"$payload")"
+    hook_rc=$?
+    verdict_json="$("$HD_BIN" --verdict <<<"$payload")"
+    verdict_rc=$?
+    if [[ "$hook_rc" -ne 0 || "$verdict_rc" -ne 0 ]]; then
+        no "$1" "installed hook exit=$hook_rc, verdict reader exit=$verdict_rc"
+        return 1
+    fi
+}
+
 # hd_expect <label> <command> <cwd> <verdict tuple> [<destination the caller must not be told>]
 #
 # One PreToolUse payload, judged twice: by the installed hook (the answer an
@@ -126,20 +144,8 @@ hd_hook_reason() {  # <hook output> <decision> -> that decision's reason, or not
 # empty for the same reason.
 hd_expect() {
     local label="$1" cmd="$2" cwd="$3" expected="$4" quiet="${5:-}"
-    local payload hook_out hook_rc verdict_json verdict_rc tuple rule hook_reason
-    rm -f "$HD_ERR_LOG"
-    if ! payload="$(hd_input "$cmd" "$cwd")"; then
-        no "$label" "could not encode the PreToolUse payload"
-        return
-    fi
-    hook_out="$("$HD_IGUARD" <<<"$payload")"
-    hook_rc=$?
-    verdict_json="$("$HD_BIN" --verdict <<<"$payload")"
-    verdict_rc=$?
-    if [[ "$hook_rc" -ne 0 || "$verdict_rc" -ne 0 ]]; then
-        no "$label" "installed hook exit=$hook_rc, verdict reader exit=$verdict_rc"
-        return
-    fi
+    local hook_out verdict_json tuple rule hook_reason
+    hd_read_pair "$label" "$cmd" "$cwd" || return
     if ! tuple="$(hd_tuple "$verdict_json")" || [[ -z "$tuple" || "$tuple" != "$expected" ]]; then
         no "$label" "expected verdict [$expected], got [${verdict_json:-<no output>}]"
         return
@@ -184,13 +190,10 @@ hd_enforced() {
 # hd_bash_answers <label> <command> <cwd> <verdict tuple> — enforced, loom-guard
 # gives that unparsed allow, and the hook's answer is the bash guard's denial.
 hd_bash_answers() {
-    local label="$1" cmd="$2" cwd="$3" expected="$4" payload hook_out reason verdict_json tuple
-    rm -f "$HD_ERR_LOG"
-    payload="$(hd_input "$cmd" "$cwd")" || { no "$label" "could not encode the PreToolUse payload"; return; }
-    hook_out="$(REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny \
-        REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT_OPAQUE_HEREDOC=deny "$HD_IGUARD" <<<"$payload")"
-    verdict_json="$(REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny \
-        REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT_OPAQUE_HEREDOC=deny "$HD_BIN" --verdict <<<"$payload")"
+    local label="$1" cmd="$2" cwd="$3" expected="$4" hook_out reason verdict_json tuple
+    REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny \
+        REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT_OPAQUE_HEREDOC=deny \
+        hd_read_pair "$label" "$cmd" "$cwd" || return
     tuple="$(hd_tuple "$verdict_json")"
     if [[ "$tuple" != "$expected" ]]; then
         no "$label" "expected verdict [$expected], got [${verdict_json:-<no output>}]"
@@ -241,8 +244,13 @@ HD_CONTROL_OUT="$(
     HD_BIN="$SCRATCH/control-verdict" HD_IGUARD="$SCRATCH/control-hook-bash-words" \
         HD_CONTROL_VERDICT_JSON="$HD_DENY_JSON" \
         hd_expect "control: bash-worded denial" "pwd" "$REPO_ROOT" "$T_SHELL_DENY"
+    HD_BIN="$SCRATCH/control-verdict" HD_IGUARD="$SCRATCH/control-hook-silent-failure" \
+        HD_CONTROL_VERDICT_JSON="$HD_ALLOW_JSON" HD_CONTROL_VERDICT_EXIT=7 \
+        hd_bash_answers "control: failed fallback pair" "pwd" "$REPO_ROOT" "$T_SHELL_ALLOW"
 )"
-assert_not_contains "failure controls: none of the three passes" "$HD_CONTROL_OUT" "PASS"
+assert_not_contains "failure controls: no failed control passes" "$HD_CONTROL_OUT" "PASS"
+assert_contains "fallback assertion rejects unsuccessful hook and verdict processes" \
+    "$HD_CONTROL_OUT" "installed hook exit=2, verdict reader exit=7"
 assert_contains "pinned assertion rejects a silent hook failure (exit 2) beside a successful verdict reader" \
     "$HD_CONTROL_OUT" "installed hook exit=2, verdict reader exit=0"
 assert_contains "pinned assertion rejects a failing verdict reader (exit 3) that printed the expected verdict" \

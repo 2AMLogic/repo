@@ -1,7 +1,6 @@
-- With the opt-in Rust guard engine (`guards.engine: rust` or `shadow`), an
-  allow now counts only when `loom-guard --verdict` reports that it parsed the
-  command. A panic, unreadable input, a build without `--verdict` or an
-  unparsed command used to pass as an allow; the bash guard now answers those.
-  `guards.engine` is also read from `.repo/config.json`, so linked installs can
-  set it there. The default engine is still `bash`: `loom-guard` 0.2.0 answers
-  weaker than the bash guard (#1628).
+- The opt-in Rust guard checks the executable against the pinned release before
+  accepting a verdict. Bash answers on an unsupported binary, an incomplete
+  allow, or an invalid decision reason. A failed Rust download or verification
+  leaves the Bash hook installed and registered, including on a fresh install.
+  Copy and linked installs can set `guards.engine` in `.repo/config.json`.
+  Bash remains the default after the comparison with `loom-guard` 0.2.0 (#1628).

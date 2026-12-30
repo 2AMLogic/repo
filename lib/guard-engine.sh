@@ -11,9 +11,10 @@
 #
 # Sourced by install.sh; needs its error/success/info helpers.
 
-# The ONE place the loom-guard release is pinned: the version and, below it,
+# Installer pin: the release version and, below it,
 # each target archive's sha256. Bump them together to adopt a release, copying
-# the digests from that release's SHA256SUMS.
+# the digests from that release's SHA256SUMS. Also update the unpacked binary
+# hashes in guard-destructive.sh (_ge_supported_binary) from the verified archives.
 #
 # The download must match the pinned digest, and also its line in the
 # release's own SHA256SUMS (a second check). The SHA256SUMS check alone would
@@ -60,13 +61,10 @@ guard_engine_sha256() {
   printf '%s' "${out%% *}" | tr 'A-F' 'a-f'
 }
 
-# guard_engine_fetch -> sets GUARD_ENGINE_STAGED to a verified binary in a
-# temp dir (caller places it with guard_engine_place). Exits through error()
-# on any failure, before anything is written to the target; an EXIT trap
-# removes the temp dir however the installer ends.
-GUARD_ENGINE_STAGED=""
-GUARD_ENGINE_TMP=""
-guard_engine_fetch() {
+# Install the optional binary as one operation. The sub-shell owns its
+# failure exits and cleanup trap; the rest of the installer can still finish.
+guard_engine_install() (
+  local dest="$1/$GUARD_ENGINE_BIN_REL"
   if [[ "$LOOM_GUARD_VERSION" == *unreleased* && -z "${REPO_LOOM_GUARD_RELEASE_BASE:-}" ]]; then
     error "--guard-engine=rust: no loom-guard release is pinned yet (LOOM_GUARD_VERSION $LOOM_GUARD_VERSION in lib/guard-engine.sh names no release)"
   fi
@@ -78,8 +76,7 @@ guard_engine_fetch() {
   command -v curl >/dev/null 2>&1 || error "--guard-engine=rust needs curl"
   asset="loom-guard-$target.tar.gz"
   tmp="$(mktemp -d)" || error "--guard-engine=rust: cannot create a temp directory"
-  GUARD_ENGINE_TMP="$tmp"
-  trap 'rm -rf "$GUARD_ENGINE_TMP"' EXIT
+  trap 'rm -rf "$tmp"' EXIT
   curl -fsSL "$LOOM_GUARD_RELEASE_BASE/$asset" -o "$tmp/$asset" \
     || error "--guard-engine=rust: download failed: $LOOM_GUARD_RELEASE_BASE/$asset"
   curl -fsSL "$LOOM_GUARD_RELEASE_BASE/SHA256SUMS" -o "$tmp/SHA256SUMS" \
@@ -99,16 +96,10 @@ guard_engine_fetch() {
     || error "--guard-engine=rust: checksum mismatch for $asset: got $actual, the release's SHA256SUMS says $expected"
   tar -xzf "$tmp/$asset" -C "$tmp" loom-guard 2>/dev/null && [[ -f "$tmp/loom-guard" ]] \
     || error "--guard-engine=rust: $asset holds no loom-guard binary"
-  chmod 0755 "$tmp/loom-guard"
-  GUARD_ENGINE_STAGED="$tmp/loom-guard"
+  chmod 0755 "$tmp/loom-guard" || error "Could not make the verified loom-guard executable"
   info "loom-guard $LOOM_GUARD_VERSION ($target) downloaded; matches the pinned digest and SHA256SUMS"
-}
 
-# guard_engine_place <target-root> — move the staged binary into place.
-guard_engine_place() {
-  local dest="$1/$GUARD_ENGINE_BIN_REL"
-  mkdir -p "${dest%/*}"
-  mv -f "$GUARD_ENGINE_STAGED" "$dest" || error "Could not install $GUARD_ENGINE_BIN_REL"
-  rm -rf "${GUARD_ENGINE_STAGED%/*}"
+  mkdir -p "${dest%/*}" || error "Could not create the loom-guard binary directory"
+  mv -f "$tmp/loom-guard" "$dest" || error "Could not install $GUARD_ENGINE_BIN_REL"
   success "Installed $GUARD_ENGINE_BIN_REL (select it with guards.engine \"rust\" or \"shadow\", or REPO_GUARD_ENGINE)"
-}
+)
