@@ -17,7 +17,22 @@ family toggles.
 - **Shipped** sets the 55 standard rules to the release's `log` mode.
 - **Enforced** sets those rules to their declared `ask` or `deny` action.
 
-On 2026-12-30 all six suites passed. The runner measured 8,041 calls,
+**The main table below is out of date.** It was measured before two changes:
+any failed parse now takes the Bash decision, and `BASH_ENV` alone no longer
+excludes a call. A rerun on 2026-12-30 with both changes was stopped at its
+time limit with one of the four partitions of the largest suite unfinished.
+The other eight jobs passed and gave these incomplete figures: 6,133 measured
+calls, 5,279 distinct evaluations and 3,080 distinct Bash `ask` or `deny`, with
+13 fault-injected calls excluded.
+
+| Policy, incomplete rerun | Raw weaker | Effective weaker | Raw stricter | Effective stricter |
+|---|---:|---:|---:|---:|
+| shipped | 2807 | 2752 | 9 | 9 |
+| enforced | 736 | 681 | 654 | 654 |
+
+Regenerate the full table before using it to decide a default switch.
+
+In the earlier run, on 2026-12-30, all six suites passed. The runner measured 8,041 calls,
 representing 6,661 distinct evaluations. Bash answered `ask` or `deny` in
 3,900 of them. The counts exclude 54 fault-injected calls and 0 inputs
 outside the Bash command corpus.
