@@ -11,6 +11,12 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Entries
 
+### 2026-12-30
+
+- **PR #1610**: fix(handoff): announce a pending note by pointer on the agy bridge (#1606)
+- **PR #1630**: Accept a Rust guard allow only on a completed verdict; bash stays the default
+- **Issue #1606** (closed): agy SessionStart hook injects handoff note contents as a system message
+
 ### 2026-12-29
 
 - **PR #1627**: test: re-record the guard-engine gap pins against loom-guard 0.2.0; check the suite's shard weight
