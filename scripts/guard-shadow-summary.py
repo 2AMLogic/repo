@@ -30,10 +30,8 @@ def verdict(path, bash):
     parse = value.get("parse")
     if not isinstance(parse, str):
         parse = None
-    if decision == "allow":
-        completed = parse in ("understood", "unresolved")
-    else:
-        completed = isinstance(value.get("reason"), str)
+    completed = parse in ("understood", "unresolved") and (
+        decision == "allow" or isinstance(value.get("reason"), str))
     effective = decision if completed else bash
     return decision, effective, parse
 

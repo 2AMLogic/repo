@@ -13,6 +13,8 @@
 #   shipped   the release's own rule modes
 #   enforced  every rule at its own action (REPO_GUARD_MODE_<ID>=ask|deny),
 #             the strictest policy a wrapper could switch on from outside
+# A fixture that breaks the guard on purpose sets GUARD_SHADOW_FAULT=1 on that
+# call, which leaves it out of the counts. A startup file alone does not.
 # The recorder sits in the hook's own file, not in a stand-in for it, because
 # the suites also read functions out of that file.
 # Nothing here is installed into a consumer repository.
@@ -120,7 +122,7 @@ command -p env $_sship "$_sbin" --verdict <"$dir/input" >"$dir/shipped" 2>/dev/n
 enforced_rc=0
 # shellcheck disable=SC2086  # one assignment per word
 command -p env $_senf "$_sbin" --verdict <"$dir/input" >"$dir/enforced" 2>/dev/null || enforced_rc=$?
-printf '%s %s %s %s\n' "$bash_rc" "$shipped_rc" "$enforced_rc" "${BASH_ENV:+injected}" >"$dir/status"
+printf '%s %s %s %s\n' "$bash_rc" "$shipped_rc" "$enforced_rc" "${GUARD_SHADOW_FAULT:+injected}" >"$dir/status"
 exit "$rc"
 fi
 RECORDER
@@ -144,7 +146,7 @@ run_suite() (
     for name in ${!LOOM_GUARD_@} ${!REPO_GUARD_@}; do unset "$name"; done
     unset REPO_FORCE_SCOPE LOOM_FORCE_SCOPE REPO_RM_SCOPE LOOM_RM_SCOPE \
         LOOM_WORKTREE_ROOT LOOM_WORKTREE_PATH LOOM_WORKSPACE LOOM_SWEEP_ID LOOM_ROLE \
-        CLAUDE_PROJECT_DIR BASH_ENV
+        CLAUDE_PROJECT_DIR BASH_ENV GUARD_SHADOW_FAULT
     mkdir "$OUT/records/$job"
     echo "running $job" >&2
     _SHADOW_SUITE="$job" "${BASH:-bash}" "$HOOKS/tests/$suite" "$@" >"$OUT/suites/$job.log" 2>&1 || rc=$?

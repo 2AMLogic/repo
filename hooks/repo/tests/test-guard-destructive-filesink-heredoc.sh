@@ -358,10 +358,10 @@ if [[ $probe_rc -eq 1 && ! -s "$TEST_REPO/probe.stdout" && ! -s "$TEST_REPO/prob
     PASS=$((PASS + 1))
     echo -e "  ${GREEN}PASS${NC}: failing-awk fixture returns 1 silently (#9870 review)"
     # The filename also triggers the "awk" query and "-m" flag substring gates.
-    BASH_ENV="$BADAWK9870" assert_decision \
+    GUARD_SHADOW_FAULT=1 BASH_ENV="$BADAWK9870" assert_decision \
         "a failing awk extractor makes the sink proof fail closed (#9870 review)" \
         "$(hd9870 "cat > $TEST_REPO/awk9870-missing <<'EOF'" "never run $P9870_REPO" "EOF")" deny
-    BASH_ENV="$BADAWK9870" assert_allow \
+    GUARD_SHADOW_FAULT=1 BASH_ENV="$BADAWK9870" assert_allow \
         "a failing awk extractor does not make the guard deny everything (ls still allows)" "ls"
 else
     FAIL=$((FAIL + 1))

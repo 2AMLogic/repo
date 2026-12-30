@@ -5107,11 +5107,11 @@ assert_allow "#1134 control: single-word case pattern" \
 # is guarded; this stub makes each `awk` call return 1 with no output.
 _g1134_badawk="$(scratch_dir)/failing-awk.bash"
 printf '%s\n' 'awk() { return 1; }' > "$_g1134_badawk"
-assert_deny_env "#1134: with a failing awk the raw floor still denies (the shell-segment lookup never reaches the ERR trap)" \
+GUARD_SHADOW_FAULT=1 assert_deny_env "#1134: with a failing awk the raw floor still denies (the shell-segment lookup never reaches the ERR trap)" \
     "BASH_ENV=$_g1134_badawk" "ls sh && echo (x) && gh repo delete acme/widgets" "$REPO_ROOT"
-assert_deny_env "#1134: with a failing awk the raw floor still denies (the walk never reaches the ERR trap)" \
+GUARD_SHADOW_FAULT=1 assert_deny_env "#1134: with a failing awk the raw floor still denies (the walk never reaches the ERR trap)" \
     "BASH_ENV=$_g1134_badawk" "echo (x) && gh repo archive acme/widgets" "$REPO_ROOT"
-assert_allow_env "#1134: with a failing awk an innocent command with an opener still allows" \
+GUARD_SHADOW_FAULT=1 assert_allow_env "#1134: with a failing awk an innocent command with an opener still allows" \
     "BASH_ENV=$_g1134_badawk" "echo (x) && ls" "$REPO_ROOT"
 rm -f "$_g1134_badawk"
 
@@ -10107,11 +10107,11 @@ for _dispatch1034 in queued immediate; do
     assert_wt1034_deny "#1034: $_dispatch1034 function nesting limit denies before path checks" \
         "touch $WTC_MAIN/t20" "$WTC_WT" \
         "worktree-write-confinement" "32-level function nesting limit" 1 \
-        BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=nesting
+        GUARD_SHADOW_FAULT=1 BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=nesting
     assert_wt1034_deny "#1034: $_dispatch1034 function call limit denies at a full target budget" \
         "touch${_wt1034_19} $WTC_MAIN/t20" "$WTC_WT" \
         "worktree-write-confinement" "1024-function-call limit" 1 \
-        BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=calls
+        GUARD_SHADOW_FAULT=1 BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=calls
 done
 # The allowance covers the original body plus its generated argument text.
 # Check both sides of the boundary with ordinary filenames and a tiny limit.
@@ -10120,11 +10120,11 @@ check_arg_expansion_boundary() {
     local body=" touch $operand; " cmd limit
     cmd="t() {${body}}; t $args"
     limit=$((${#body} + generated))
-    REPO_GUARD_ENGINE=bash BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion \
+    REPO_GUARD_ENGINE=bash GUARD_SHADOW_FAULT=1 BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion \
         WRITE_SCAN_EXPANSION_LIMIT="$limit" assert_allow_silent "#1331: $operand fits the exact expansion limit ($args)" "$cmd" "$WTC_WT"
     assert_wt1034_deny "#1331: $operand exceeds the expansion limit by one ($args)" "$cmd" "$WTC_WT" \
         "worktree-write-confinement" "function argument expansion limit" 1 \
-        BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion WRITE_SCAN_EXPANSION_LIMIT="$((limit - 1))"
+        GUARD_SHADOW_FAULT=1 BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion WRITE_SCAN_EXPANSION_LIMIT="$((limit - 1))"
 }
 check_arg_expansion_boundary '"$1"' 'note' 4
 check_arg_expansion_boundary '"x$1"' 'note' 4
@@ -10140,7 +10140,7 @@ for _calls1331 in 't word; t word' 'u() { t "$1"; }; u word'; do
     assert_wt1034_deny "#1331: $_calls1331 shares one expansion limit across calls" \
         't() { touch "$1"; }; '"$_calls1331" "$WTC_WT" \
         "worktree-write-confinement" "function argument expansion limit" 1 \
-        BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion WRITE_SCAN_EXPANSION_LIMIT=17
+        GUARD_SHADOW_FAULT=1 BASH_ENV="$_wt1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion WRITE_SCAN_EXPANSION_LIMIT=17
 done
 rm -rf "$(dirname "$_wt1034_limit_shim")"
 assert_allow "#1034: empty complete scan continues normally" \
@@ -10160,7 +10160,7 @@ write_extractor_error_shim "$_wt1034_err_shim"
 assert_wt1034_deny "#1034: unexpected extractor error denies as incomplete scan in worktree consumer" \
     "echo hi > /tmp/ok" "$WTC_WT" \
     "worktree-write-confinement" "failed unexpectedly (exit 2)" 1 \
-    BASH_ENV="$_wt1034_err_shim"
+    GUARD_SHADOW_FAULT=1 BASH_ENV="$_wt1034_err_shim"
 rm -rf "$(dirname "$_wt1034_err_shim")"
 
 # Clean up this section's temp repos/worktrees.
@@ -12447,16 +12447,16 @@ for _dispatch1034 in queued immediate; do
     assert_tmpfs1034_deny "#1034 tmpfs: $_dispatch1034 function call limit denies before path checks" \
         "echo 'target-dir = \"/dev/shm/x\"' > .cargo/config.toml" \
         "tmpfs-scratch-dir:write-target-scan" "1024-function-call limit" \
-        BASH_ENV="$_t1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=calls
+        GUARD_SHADOW_FAULT=1 BASH_ENV="$_t1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=calls
     assert_tmpfs1034_deny "#1034 tmpfs: $_dispatch1034 function nesting limit denies at a full target budget" \
         "echo 'target-dir = \"/dev/shm/x\"' | tee${_t1034_19} .cargo/config.toml" \
         "tmpfs-scratch-dir:write-target-scan" "32-level function nesting limit" \
-        BASH_ENV="$_t1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=nesting
+        GUARD_SHADOW_FAULT=1 BASH_ENV="$_t1034_limit_shim" WRITE_SCAN_DISPATCH="$_dispatch1034" WRITE_SCAN_FUNCTION_LIMIT=nesting
 done
 assert_tmpfs1034_deny "#1331 tmpfs: argument expansion exhaustion discards earlier write records" \
     'echo "target-dir = /tmp/build" > .cargo/config.toml; t() { touch "$1"; }; t note' \
     "tmpfs-scratch-dir:write-target-scan" "function argument expansion limit" \
-    BASH_ENV="$_t1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion WRITE_SCAN_EXPANSION_LIMIT=16
+    GUARD_SHADOW_FAULT=1 BASH_ENV="$_t1034_limit_shim" WRITE_SCAN_FUNCTION_LIMIT=expansion WRITE_SCAN_EXPANSION_LIMIT=16
 rm -rf "$(dirname "$_t1034_limit_shim")"
 
 _t1034_err_shim=$(scratch_dir)/tmpfs-awk-fail.bash
@@ -12464,7 +12464,7 @@ write_extractor_error_shim "$_t1034_err_shim"
 assert_tmpfs1034_deny "#1034 tmpfs: unexpected extractor error denies with target-scan diagnostic" \
     "echo 'target-dir = \"/dev/shm/x\" # .cargo/config.toml' > /home/u/repo/notes.txt" \
     "tmpfs-scratch-dir:write-target-scan" "failed unexpectedly (exit 2)" \
-    BASH_ENV="$_t1034_err_shim"
+    GUARD_SHADOW_FAULT=1 BASH_ENV="$_t1034_err_shim"
 rm -rf "$(dirname "$_t1034_err_shim")"
 
 rm -rf "$TMPFS_CFG" "$TMPFS_EMPTY_CARGO_HOME"
@@ -17237,10 +17237,10 @@ awk() {
     command awk "$@"
 }
 EOF
-BASH_ENV="$WTC1189_MAIN/comment-scan-error.bash" _wtc1189_guard_check \
+GUARD_SHADOW_FAULT=1 BASH_ENV="$WTC1189_MAIN/comment-scan-error.bash" _wtc1189_guard_check \
     '#1189: ambiguity independently enters write confinement' \
     ': # chmod' deny 'worktree-write-confinement-ambiguous-comment' 'ambiguous'
-BASH_ENV="$WTC1189_MAIN/comment-scan-error.bash" _wtc1189_guard_check \
+GUARD_SHADOW_FAULT=1 BASH_ENV="$WTC1189_MAIN/comment-scan-error.bash" _wtc1189_guard_check \
     '#1189: a resolved target takes precedence over scanner ambiguity' \
     "touch $WTC1189_MAIN/z # note" deny 'worktree-write-confinement' "$WTC1189_MAIN/z"
 _wtc1189_guard_check '#1189: quoted >( search text allows' \

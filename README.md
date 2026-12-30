@@ -229,12 +229,13 @@ in `.repo/config.json` (copy and linked installs) or
   To go back, set `"guards": {"engine": "bash"}` in either config file above, or
   `REPO_GUARD_ENGINE=bash`, which outranks both.
 
-Before running a binary from any location, the hook checks its SHA-256 against
-the executables in the pinned release. It then runs `loom-guard --verdict` with
-a timeout of `REPO_GUARD_BIN_TIMEOUT` seconds (default 2). An allow requires a
-completed parse. An ask or deny requires a string reason. Bash answers if the
-binary is missing, has a different digest, fails to run or returns an unusable
-verdict. Runtime failures other than an absent binary go to `hook-errors.log`.
+The hook copies a binary from any location into a private temporary directory,
+checks the copy's SHA-256 against the executables in the pinned release, and
+runs that copy as `loom-guard --verdict` with a timeout of
+`REPO_GUARD_BIN_TIMEOUT` seconds (default 2). Every decision requires a
+completed parse, and an ask or deny also requires a string reason. Bash answers
+if the binary is missing, has a different digest, fails to run, cannot parse the
+command or returns an unusable verdict. Runtime failures other than an absent binary go to `hook-errors.log`.
 
 A failed download or verification leaves the Bash hook installed and registered,
 including on a fresh install. The installer exits nonzero so callers can detect

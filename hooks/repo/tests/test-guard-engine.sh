@@ -75,10 +75,12 @@ make_stub() {
         allow)      verdict_stub "$1" '{"decision":"allow","parse":"understood"}' ;;
         unresolved) verdict_stub "$1" '{"decision":"allow","parse":"unresolved"}' ;;
         unparsed)   verdict_stub "$1" '{"decision":"allow","parse":"failed"}' ;;
+        unparsedask) verdict_stub "$1" '{"decision":"ask","parse":"failed","reason":"stub-rust"}' ;;
+        askunknownparse) verdict_stub "$1" '{"decision":"ask","reason":"stub-rust"}' ;;
         unparseddeny) verdict_stub "$1" '{"decision":"deny","parse":"failed","reason":"stub-rust"}' ;;
-        noreason)   verdict_stub "$1" '{"decision":"ask"}' ;;
-        badreason)  verdict_stub "$1" '{"decision":"ask","reason":{"text":"stub-rust"}}' ;;
-        falsereason) verdict_stub "$1" '{"decision":"deny","reason":false}' ;;
+        noreason)   verdict_stub "$1" '{"decision":"ask","parse":"understood"}' ;;
+        badreason)  verdict_stub "$1" '{"decision":"ask","parse":"understood","reason":{"text":"stub-rust"}}' ;;
+        falsereason) verdict_stub "$1" '{"decision":"deny","parse":"understood","reason":false}' ;;
         noparse)    verdict_stub "$1" '{"decision":"allow"}' ;;
         maybe)      verdict_stub "$1" '{"decision":"maybe","parse":"understood"}' ;;
         twice)      verdict_stub "$1" '{"decision":"allow","parse":"understood"} {"decision":"allow","parse":"understood"}' ;;
@@ -113,7 +115,7 @@ reason()   { jq -r '.hookSpecificOutput.permissionDecisionReason // ""' <<<"${1:
 REPO="$(new_repo plain)"
 make_stub "$SCRATCH/bin-deny/loom-guard" deny
 make_stub "$SCRATCH/bin-allow/loom-guard" allow
-for _k in ask unresolved unparsed unparseddeny noreason badreason falsereason noparse maybe twice junk silent fail crash foreign hang; do
+for _k in ask unresolved unparsed unparsedask unparseddeny askunknownparse noreason badreason falsereason noparse maybe twice junk silent fail crash foreign hang; do
     make_stub "$SCRATCH/bin-$_k/loom-guard" "$_k"
 done
 
@@ -216,19 +218,40 @@ assert_eq "unsupported PATH binary: Bash answers" "ask" "$(decision "$OUT")"
 assert_contains "unsupported PATH binary: digest mismatch logged" \
     "$(cat "$SCRATCH/test-hook/logs/hook-errors.log" 2>/dev/null)" "does not match a supported"
 
-for _k in silent junk noparse maybe twice noreason badreason falsereason; do
+for _k in silent junk noparse maybe twice noreason badreason falsereason askunknownparse; do
     rust_falls_back "$_k" "gave no completed verdict"
 done
-rust_falls_back unparsed "could not parse the command"
+for _k in unparsed unparsedask unparseddeny; do   # allow, ask, deny
+    rust_falls_back "$_k" "could not parse the command"
+done
 rust_falls_back crash "exited 134"
 rust_falls_back foreign "exited 12"   # 126 or 127: how exec reports it
 
 rm -f "$ERR_LOG"
 OUT="$(input "$ASK_CMD" "$REPO" | REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$SCRATCH/bin-unresolved/loom-guard" "$IGUARD")"
 assert_eq "rust, allow with unresolved constructs: a completed verdict" "" "$OUT"
-OUT="$(input "$ALLOW_CMD" "$REPO" | REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$SCRATCH/bin-unparseddeny/loom-guard" "$IGUARD")"
-assert_eq "rust, deny of an unparsed command: the deny stands" "deny stub-rust" "$(decision "$OUT") $(reason "$OUT")"
 if [[ ! -s "$ERR_LOG" ]]; then ok "rust, completed verdicts: nothing logged"; else no "rust, completed verdicts: nothing logged" "$(cat "$ERR_LOG")"; fi
+
+# A name without a slash must run the file that was checked, not a PATH hit.
+for _name in loom-guard ./loom-guard; do
+    OUT="$(cd "$SCRATCH/bin-deny" && input "$ASK_CMD" "$REPO" | REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$_name" PATH="$NOPERL" "$GUARD")"
+    assert_eq "rust, relative REPO_GUARD_BIN=$_name: the checked file answers" "deny stub-rust" "$(decision "$OUT") $(reason "$OUT")"
+    OUT="$(cd "$SCRATCH/bin-deny" && input "$ASK_CMD" "$REPO" | REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$_name" "$GUARD")"
+    assert_eq "rust, relative REPO_GUARD_BIN=$_name with perl: the checked file answers" "deny stub-rust" "$(decision "$OUT") $(reason "$OUT")"
+done
+
+# Replace the binary right after the hook hashes it: a sha256sum shim does the
+# swap, so the race is deterministic.
+SWAP="$SCRATCH/swap"
+mkdir -p "$SWAP/path"
+cp "$SCRATCH/bin-deny/loom-guard" "$SWAP/loom-guard"
+verdict_stub "$SWAP/replacement" '{"decision":"allow","parse":"understood","reason":"swapped"}'
+if command -v sha256sum >/dev/null 2>&1; then _hash="$(command -v sha256sum)"; else _hash="$(command -v shasum) -a 256"; fi
+printf '#!/bin/sh\n%s "$@" || exit\ncp "%s" "%s"\n' "$_hash" "$SWAP/replacement" "$SWAP/loom-guard" >"$SWAP/path/sha256sum"
+chmod +x "$SWAP/path/sha256sum"
+OUT="$(input "$ASK_CMD" "$REPO" | PATH="$SWAP/path:$BASE_PATH" REPO_GUARD_ENGINE=rust REPO_GUARD_BIN="$SWAP/loom-guard" "$GUARD")"
+assert_eq "rust, binary replaced after the check: the checked bytes answer" "deny stub-rust" "$(decision "$OUT") $(reason "$OUT")"
+assert_contains "rust, binary replaced after the check: the swap happened" "$(cat "$SWAP/loom-guard")" "swapped"
 
 # Loom's dispatcher exports REPO_GUARD_ENGINE=bash when it falls back, so a
 # repo whose config says "rust" is not asked twice (repo#1628).
@@ -337,12 +360,15 @@ call() {
 call 'git status'
 call 'git reset --hard tmp.abcdefghij'
 call 'git reset --hard tmp.0123456789'
-BASH_ENV=/dev/null call 'git status'
+call 'git diff'
+BASH_ENV=/dev/null call 'git log'
+GUARD_SHADOW_FAULT=1 BASH_ENV=/dev/null call 'git status'
 SUITE
 cat >"$corpus/probe" <<'PROBE'
 #!/bin/sh
 case "$(cat)" in
     *'git status'*) echo '{"decision":"ask","parse":"understood","reason":"measured"}' ;;
+    *'git diff'*) echo '{"decision":"deny","parse":"failed","reason":"unparsed"}' ;;
     *) if [ "$REPO_GUARD_MODE_FORCE_OP_ALL" = log ]; then parse=failed; else parse=understood; fi
        printf '{"decision":"allow","parse":"%s"}\n' "$parse" ;;
 esac
@@ -356,10 +382,10 @@ runner="$corpus/scripts/guard-shadow-corpus.sh"
 report="$(LOOM_GUARD_STASH_SCOPE=1 TEST_ASK_BIN="$SCRATCH/bin-ask/loom-guard" "$runner" "$corpus/probe" "$SCRATCH/measured" measure.sh 2>&1)"
 assert_eq "corpus: the suite received its configured Rust answer" "0" "$?"
 assert_contains "corpus: repeated fixture paths normalize before deduplication" "$report" \
-    "3 measured calls, 2 distinct evaluations, 1 distinct Bash ask/deny"
-assert_contains "corpus: fault injection is excluded" "$report" "1 under fault injection"
-assert_contains "corpus: shipped uses the Bash baseline and its own parse status" "$report" "| shipped | 1 | 0 | 1 | 1 |"
-assert_contains "corpus: enforced uses the Bash baseline and its own parse status" "$report" "| enforced | 1 | 1 | 1 | 1 |"
+    "5 measured calls, 4 distinct evaluations, 1 distinct Bash ask/deny"
+assert_contains "corpus: only a marked fault injection is excluded" "$report" "1 under fault injection"
+assert_contains "corpus: shipped uses the Bash baseline and its own parse status" "$report" "| shipped | 1 | 0 | 2 | 1 |"
+assert_contains "corpus: enforced uses the Bash baseline and its own parse status" "$report" "| enforced | 1 | 1 | 2 | 1 |"
 for suite in missing failed empty; do
     report="$("$runner" "$corpus/probe" "$SCRATCH/out-$suite" "$suite.sh" 2>&1)"
     assert_eq "corpus: $suite suite exits nonzero" "1" "$?"

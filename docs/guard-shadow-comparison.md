@@ -59,8 +59,10 @@ to the guards.
 Bash decision, and each policy's raw decision, effective decision, and parse
 status. It replaces random `tmp.XXXXXXXXXX` fixture names with placeholders
 in encounter order, preserving repeated references to the same directory
-within a command. Startup-file fault injections and inputs outside the Bash
-command corpus are excluded before grouping. A failed suite, an unfinished record,
+within a command. Calls that a fixture marks with `GUARD_SHADOW_FAULT=1`,
+because it breaks the guard on purpose, and inputs outside the Bash command
+corpus are excluded before grouping. A startup file alone (`BASH_ENV`) does not
+exclude a call. A failed suite, an unfinished record,
 or a measurement suite with zero evaluations makes the run fail before it
 publishes totals.
 
