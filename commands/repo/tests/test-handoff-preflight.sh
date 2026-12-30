@@ -634,9 +634,95 @@ fi
 # step 4 asks git immediately before writing and withholds both halves.
 STEP4_FLAT="$(awk '/^### 4\. / { s = 1 } s && /^\*\*What goes in/ { exit } s' "$HANDOFF" | tr '\n' ' ' | tr -s ' ')"
 assert_matches "step 4 checks the effective ignore rule just before writing" "$STEP4_FLAT" \
-    'Just before writing, run `git check-ignore -q` on it'
+    '[Jj]ust before writing, run `git check-ignore -q` on it'
 assert_matches "step 4 withholds the write for a tracked or overridden note" "$STEP4_FLAT" \
-    'If it fails \(tracked, or a `!` rule wins\), write neither half: say why and give the note in chat'
+    'If it exits non-zero \(tracked, a `!` rule wins, or a destination the reader would skip\), write neither half: say why and give the note in chat'
+assert_matches "step 4 writes through the publish block, on every runtime" "$STEP4_FLAT" \
+    'write it with the publish block, never a file-write tool.*`\.claude/skills/repo/references/handoff-runtimes\.md`.*on every runtime'
+assert_matches "step 4 adds the memory pointer only after publication" "$STEP4_FLAT" \
+    'after publication succeeds: a pointer'
+assert_matches "a note given in chat ends with the copy reminder, not the restart block" \
+    "$(tr '\n' ' ' <"$HANDOFF")" 'If step 4 gave the note only in chat.*Only print a restart block after step 4 writes the new note to disk'
+
+# The published publish block against the shipped reader: each destination is
+# written through the block, then the hook is asked.
+DEST_BLOCK="$(awk '/^## Publishing the note/ { s = 1 } s && /^```bash$/ { b = 1; next } b && /^```$/ { exit } b' "$RUNTIMES")"
+if command -v python3 >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && [[ -n "$DEST_BLOCK" ]]; then
+    DEST_TMP="$(mktemp -d)"
+    dest_case() {  # <label> <eligible: yes|no> <setup, run in a fresh repository>
+        local repo="$DEST_TMP/$TOTAL" got=no announced=no out
+        git_fixture_init "$repo" -b main >/dev/null 2>&1
+        repo="$(cd "$repo" && pwd -P)"
+        mkdir -p "$repo/sub"
+        echo '.claude/handoff.md' >>"$repo/.git/info/exclude"
+        (cd "$repo" && eval "$3") >/dev/null 2>&1
+        (cd "$repo/sub" && NOTE_ROOT="$repo" bash -c "$DEST_BLOCK") >/dev/null 2>&1 && got=yes
+        assert_eq "publish: $1" "$2" "$got"
+        out="$(jq -nc --arg w "$repo" '{cwd:$w, source:"startup"}' \
+            | env -u LOOM_ROLE -u REPO_HANDOFF_SIBLING_ROOT -u ANTIGRAVITY_AGENT bash "$HOOK" 2>/dev/null)"
+        [[ "$out" != *'<the handoff note>'* ]] || announced=yes
+        assert_eq "the shipped reader agrees: $1" "$2" "$announced"
+        assert_eq "publish leaves no staging directory: $1" "" \
+            "$(find "$repo" -name '.handoff-staging.*' 2>/dev/null)"
+    }
+    dest_case "no note yet" yes ':'
+    dest_case "an ordinary untracked note" yes 'mkdir .claude && echo old >.claude/handoff.md'
+    dest_case "a symlink to an empty local file" no 'mkdir .claude && : >empty && ln -s ../empty .claude/handoff.md'
+    dest_case "a symlinked .claude/" no 'mkdir real && ln -s real .claude'
+    dest_case "a separately initialized .claude/ checkout" no 'git init -q .claude && echo old >.claude/handoff.md'
+    dest_case "a tracked note" no 'mkdir .claude && echo old >.claude/handoff.md && git add -f .claude/handoff.md'
+    dest_case "a directory at the note" no 'mkdir -p .claude/handoff.md'
+    dest_case "a note git does not ignore" no ': >.git/info/exclude'
+    # A case variant is another file only on a case-sensitive volume.
+    mkdir "$DEST_TMP/probe" && : >"$DEST_TMP/probe/a"
+    if [[ ! -e "$DEST_TMP/probe/A" ]]; then
+        dest_case "a separate tracked case variant" yes \
+            'mkdir .claude && echo other >.claude/Handoff.md && git add -f .claude/Handoff.md && echo old >.claude/handoff.md'
+    else
+        dest_case "a tracked case variant of the same file" no \
+            'mkdir .claude && echo old >.claude/Handoff.md && git add -f .claude/Handoff.md'
+    fi
+
+    # The note's permissions (umask 022), for a new note and each replacement.
+    mode_case() {  # <label> <expected mode> <existing mode, or none>
+        local repo="$DEST_TMP/$TOTAL"
+        git_fixture_init "$repo" -b main >/dev/null 2>&1
+        echo '.claude/handoff.md' >"$repo/.gitignore"
+        [[ "$3" == none ]] ||
+            { mkdir "$repo/.claude" && echo old >"$repo/.claude/handoff.md" && chmod "$3" "$repo/.claude/handoff.md"; }
+        (cd "$repo" && umask 022 && NOTE_ROOT="$repo" bash -c "$DEST_BLOCK") >/dev/null 2>&1
+        assert_eq "publish mode: $1" "$2" \
+            "$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o7777)[2:])' "$repo/.claude/handoff.md")"
+    }
+    mode_case "a new note is owner-only" 600 none
+    mode_case "a 0600 note stays 0600" 600 600
+    mode_case "a 0400 note stays 0400" 400 400
+    mode_case "a 0644 note is narrowed to the owner" 600 644
+
+    # A publish killed after the body is written, before the rename. The stub
+    # kills its caller on the second ignore check, which follows the write.
+    KILL_REPO="$DEST_TMP/killed"
+    git_fixture_init "$KILL_REPO" -b main >/dev/null 2>&1
+    echo '.claude/handoff.md' >"$KILL_REPO/.gitignore"
+    mkdir "$DEST_TMP/stub"
+    cat >"$DEST_TMP/stub/git" <<STUB
+#!/usr/bin/env bash
+if [[ "\$1" == check-ignore ]]; then
+    echo x >>"$DEST_TMP/checks"
+    [[ \$(grep -c x "$DEST_TMP/checks") -lt 2 ]] || { kill -9 "\$PPID"; exit 1; }
+fi
+exec "$(command -v git)" "\$@"
+STUB
+    chmod +x "$DEST_TMP/stub/git"
+    (cd "$KILL_REPO" && PATH="$DEST_TMP/stub:$PATH" NOTE_ROOT="$KILL_REPO" bash -c "$DEST_BLOCK") >/dev/null 2>&1
+    assert_eq "killed publish: the note's bytes are left behind" "1" \
+        "$(grep -rlF '<the handoff note>' "$KILL_REPO/.claude" 2>/dev/null | wc -l | tr -d ' ')"
+    assert_eq "killed publish: git add would stage nothing under .claude/" "" \
+        "$(git -C "$KILL_REPO" add --dry-run -A -- .claude 2>&1)"
+    rm -rf "$DEST_TMP"
+else
+    skip "destination check behaviour" "python3, jq or the published block missing"
+fi
 # The command's own Antigravity bullet calls a non-zero exit a blocking
 # failure; it must also say the printed verdict is not one, or an agent
 # reading only handoff.md stops on "not gitignored" exactly as before. The

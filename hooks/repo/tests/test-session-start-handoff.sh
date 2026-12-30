@@ -16,9 +16,15 @@
 #     additionalContext describing .claude/handoff.md (path, age, staleness) and
 #     the note payload: the full body inlined at/under the size cap, a
 #     headers-only outline plus an oversize warning above it (issue #33)
+#   - announces only the operator's own untracked, regular-file note: one git
+#     tracks, or one reached through a symlink, is not pending (issue #1606)
+#   - with REPO_HANDOFF_POINTER_ONLY=1 (the Antigravity bridge, issue #1606)
+#     announces the path and age and carries no byte of the note
 #   - never exits non-zero, never emits malformed JSON, never writes the note
 
 set -uo pipefail
+# Default fixtures model Claude Code. The Antigravity case opts in explicitly.
+unset ANTIGRAVITY_AGENT
 
 SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -31,6 +37,7 @@ UNINSTALL_SH="$REPO_ROOT/uninstall.sh"
 # shared across the repo test suites — see commands/repo/tests/lib/assert.sh
 # (repo#307).
 source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/assert.sh"
+source "$REPO_ROOT/commands/repo/tests/lib/git-fixture.sh"
 
 if [[ ! -f "$HOOK" ]]; then
     echo "FATAL: hook not found at $HOOK" >&2
@@ -93,6 +100,15 @@ run_hook_sibling() {  # <cwd> <source> <sibling-root>
 run_hook_sibling_as_role() {  # <cwd> <source> <sibling-root> <role>
     HOOK_OUT=$(jq -nc --arg w "$1" --arg s "$2" '{cwd:$w, source:$s}' \
         | LOOM_ROLE="$4" REPO_HANDOFF_SIBLING_ROOT="$3" bash "$HOOK" 2>/dev/null)
+    HOOK_EXIT=$?
+}
+
+# run_hook_pointer <cwd> <source> <REPO_HANDOFF_POINTER_ONLY value> -> like
+# run_hook, but with the pointer-only mode guard-agy-bridge.sh selects for
+# Antigravity (issue #1606).
+run_hook_pointer() {  # <cwd> <source> <pointer-only value>
+    HOOK_OUT=$(jq -nc --arg w "$1" --arg s "$2" '{cwd:$w, source:$s}' \
+        | LOOM_ROLE= REPO_HANDOFF_SIBLING_ROOT= REPO_HANDOFF_POINTER_ONLY="$3" bash "$HOOK" 2>/dev/null)
     HOOK_EXIT=$?
 }
 
@@ -336,6 +352,285 @@ run_hook "$OVER1" startup
 CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
 assert_contains  "boundary+1: one byte over falls back"   "$CTX" "OVERSIZE"
 assert_not_contains "boundary+1: body omitted over cap"   "$CTX" "unique-over-sentinel"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- a shipped note is not pending: tracked, or reached through a symlink (#1606) --"
+# ---------------------------------------------------------------------------
+# The note is the operator's session state, never a commit, and the hook
+# inlines its body - so a file a repository can ship at that path is not
+# announced at all. It reads as "no note here".
+
+# Tracked, the ordinary way.
+TRACKED="$(make_repo tracked)"
+printf 'tracked-note-sentinel\n' > "$TRACKED/.claude/handoff.md"
+git -C "$TRACKED" add .claude/handoff.md
+run_hook "$TRACKED" startup
+assert_eq        "tracked note: exit 0"                      "0" "$HOOK_EXIT"
+assert_empty     "tracked note: no output"                   "$HOOK_OUT"
+
+# Discovery and index reads can fail independently. Both hooks must stay
+# silent about the file when Git cannot establish its tracking status.
+BROKEN="$(make_repo broken)"
+printf 'note in a damaged checkout\n' > "$BROKEN/.claude/handoff.md"
+git -C "$BROKEN" add .claude/handoff.md || exit 1
+printf 'bad index\n' > "$BROKEN/.git/index"
+run_hook "$BROKEN" startup
+assert_empty "unreadable index: no announcement" "$HOOK_OUT"
+printf '[invalid\n' >> "$BROKEN/.git/config"
+run_hook "$BROKEN" startup
+assert_eq "failed discovery: exit 0" "0" "$HOOK_EXIT"
+assert_empty "failed discovery: no inline announcement" "$HOOK_OUT"
+run_hook_pointer "$BROKEN" startup 1
+assert_empty "failed discovery: no pointer" "$HOOK_OUT"
+
+# Missing HEAD makes discovery report "not a git repository" even though the
+# index and working tree still exist. Start below it to check the ancestry.
+DAMAGED="$(make_repo damaged)"
+mkdir -p "$DAMAGED/project/.claude"
+printf 'note under damaged git metadata\n' > "$DAMAGED/project/.claude/handoff.md"
+git -C "$DAMAGED" add project/.claude/handoff.md || exit 1
+mv "$DAMAGED/.git/HEAD" "$DAMAGED/.git/HEAD.saved" || exit 1
+run_hook "$DAMAGED/project" startup
+assert_empty "damaged ancestor checkout: no cwd fallback" "$HOOK_OUT"
+
+# The parent index records the submodule itself. Its handoff.md belongs to
+# the initialized submodule's index.
+SUBMODULE="$SCRATCH/submodule"
+SOURCE_REPO="$SCRATCH/note-source"
+git_fixture_init "$SUBMODULE" || exit 1
+git_fixture_init "$SOURCE_REPO" || exit 1
+printf 'submodule note\n' > "$SOURCE_REPO/handoff.md"
+git -C "$SOURCE_REPO" add handoff.md || exit 1
+git -C "$SOURCE_REPO" -c user.name=Test -c user.email=test@example.com commit --no-gpg-sign -qm note || exit 1
+git -C "$SUBMODULE" -c protocol.file.allow=always submodule add -q "$SOURCE_REPO" .claude || exit 1
+run_hook "$SUBMODULE" startup
+assert_empty "tracked inside .claude submodule: no inline announcement" "$HOOK_OUT"
+run_hook_pointer "$SUBMODULE" startup 1
+assert_empty "tracked inside .claude submodule: no pointer" "$HOOK_OUT"
+
+# Use the volume's actual name matching even when core.ignoreCase disagrees.
+# On a case-sensitive volume the lowercase path can be a separate local note.
+CASE_REPO="$SCRATCH/mixed-case"
+git_fixture_init "$CASE_REPO" || exit 1
+mkdir "$CASE_REPO/.Claude"
+printf 'indexed mixed-case note\n' > "$CASE_REPO/.Claude/HandOff.md"
+git -C "$CASE_REPO" add .Claude/HandOff.md || exit 1
+if [[ -f "$CASE_REPO/.claude/handoff.md" ]]; then
+    git -C "$CASE_REPO" config core.ignoreCase false || exit 1
+    run_hook "$CASE_REPO" startup
+    assert_empty "case-insensitive volume: mixed-case tracked note stays silent" "$HOOK_OUT"
+    run_hook_pointer "$CASE_REPO" startup 1
+    assert_empty "case-insensitive volume: mixed-case tracked note gets no pointer" "$HOOK_OUT"
+else
+    git -C "$CASE_REPO" config core.ignoreCase true || exit 1
+    mkdir -p "$CASE_REPO/.claude"
+    printf 'distinct local note\n' > "$CASE_REPO/.claude/handoff.md"
+    run_hook "$CASE_REPO" startup
+    assert_contains "case-sensitive volume: distinct untracked note is inlined" "$HOOK_OUT" "distinct local note"
+fi
+
+# The index decides, whatever the ignore rules say: `git add -f` past an
+# ignore rule still tracks.
+FORCED="$(make_repo forced)"
+printf '.claude/handoff.md\n' > "$FORCED/.gitignore"
+printf 'forced-note-sentinel\n' > "$FORCED/.claude/handoff.md"
+git -C "$FORCED" add -f .claude/handoff.md
+run_hook "$FORCED" startup
+assert_eq        "tracked despite an ignore rule: exit 0"   "0" "$HOOK_EXIT"
+assert_empty     "tracked despite an ignore rule: no output" "$HOOK_OUT"
+
+# Removing it from the index releases the very same file. A tracked sibling
+# under .claude/ does not rub off on the note: the index is asked about the
+# note alone.
+printf '{}\n' > "$FORCED/.claude/settings.json"
+git -C "$FORCED" add .claude/settings.json
+git -C "$FORCED" rm -q --cached .claude/handoff.md
+run_hook "$FORCED" startup
+CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
+assert_contains  "untracked again (git rm --cached): note is pending" "$CTX" "$FORCED/.claude/handoff.md"
+assert_contains  "untracked again (git rm --cached): body is inlined" "$CTX" "forced-note-sentinel"
+
+# A symlink at the note, pointing outside the repository.
+SLNOTE="$(make_repo symlink-note)"
+printf 'outside-note-sentinel\n' > "$SCRATCH/outside-note.md"
+ln -s "$SCRATCH/outside-note.md" "$SLNOTE/.claude/handoff.md"
+run_hook "$SLNOTE" startup
+assert_eq        "symlinked note: exit 0"                    "0" "$HOOK_EXIT"
+assert_empty     "symlinked note: no output"                 "$HOOK_OUT"
+
+# A regular file reached through a symlinked .claude/. Here the target is a
+# TRACKED file under its real name, which the index would not know as
+# .claude/handoff.md: the symlink check is what keeps it out.
+SLDIR="$(make_repo symlink-dir)"
+mkdir -p "$SLDIR/docs"
+printf 'tracked-through-symlink-sentinel\n' > "$SLDIR/docs/handoff.md"
+git -C "$SLDIR" add docs/handoff.md
+rmdir "$SLDIR/.claude"
+ln -s docs "$SLDIR/.claude"
+run_hook "$SLDIR" startup
+assert_eq        "symlinked .claude/: exit 0"                "0" "$HOOK_EXIT"
+assert_empty     "symlinked .claude/: no output"             "$HOOK_OUT"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- pointer-only mode: REPO_HANDOFF_POINTER_ONLY=1, the Antigravity bridge (#1606) --"
+# ---------------------------------------------------------------------------
+# guard-agy-bridge.sh forwards this hook's context as a systemMessage, which a
+# repository could fill by shipping a note. In this mode the hook still
+# announces a pending note - path, age, the one-shot directive - and carries
+# none of its bytes: not the body, not the headers, at any size.
+run_hook_pointer "$FRESH" startup 1
+assert_eq        "pointer: exit 0"                           "0" "$HOOK_EXIT"
+if printf '%s' "$HOOK_OUT" | jq -e . >/dev/null 2>&1; then
+    ok "pointer: stdout is well-formed JSON"
+else
+    no "pointer: stdout is well-formed JSON" "got [$HOOK_OUT]"
+fi
+LINES=$(printf '%s' "$HOOK_OUT" | grep -c . || true)
+assert_eq        "pointer: exactly one output line"          "1" "$LINES"
+assert_eq        "pointer: metadata only, in a shape of its own" \
+    "$(jq -nc --arg p "$FRESH/.claude/handoff.md" '{handoffPointer:{kind:"local",path:$p,ageHours:0}}')" \
+    "$(printf '%s' "$HOOK_OUT" | jq -c . 2>/dev/null)"
+
+run_hook_pointer "$FRESH" resume 1
+assert_contains  "pointer: fires on resume too" "$HOOK_OUT" "$FRESH/.claude/handoff.md"
+
+# Size is irrelevant: an oversize note gets the same pointer.
+run_hook_pointer "$MANY" startup 1
+assert_eq        "pointer oversize: exit 0" "0" "$HOOK_EXIT"
+assert_eq        "pointer oversize: the same three fields" "ageHours,kind,path" \
+    "$(printf '%s' "$HOOK_OUT" | jq -r '.handoffPointer | keys | join(",")' 2>/dev/null)"
+
+# Age is part of the pointer.
+set_mtime_ago "$AGED/.claude/handoff.md" -8d "8 days ago"
+run_hook_pointer "$AGED" startup 1
+assert_eq        "pointer stale: age in hours" "true" \
+    "$(printf '%s' "$HOOK_OUT" | jq '.handoffPointer.ageHours >= 168' 2>/dev/null)"
+
+# A shipped note is not announced in this mode either.
+run_hook_pointer "$TRACKED" startup 1
+assert_empty     "pointer: tracked note gets no output"     "$HOOK_OUT"
+run_hook_pointer "$SLNOTE" startup 1
+assert_empty     "pointer: symlinked note gets no output"   "$HOOK_OUT"
+run_hook_pointer "$SLDIR" startup 1
+assert_empty     "pointer: symlinked .claude/ gets no output" "$HOOK_OUT"
+
+# Audience gating is unchanged: a role session is told nothing.
+HOOK_OUT=$(jq -nc --arg w "$FRESH" '{cwd:$w, source:"startup"}' \
+    | LOOM_ROLE=builder REPO_HANDOFF_SIBLING_ROOT= REPO_HANDOFF_POINTER_ONLY=1 bash "$HOOK" 2>/dev/null)
+assert_eq        "pointer: LOOM_ROLE session exits 0"        "0" "$?"
+assert_empty     "pointer: LOOM_ROLE session gets no output" "$HOOK_OUT"
+
+# A legacy bridge under the Antigravity runtime may omit the pointer flag.
+HOOK_OUT=$(ANTIGRAVITY_AGENT=1; export ANTIGRAVITY_AGENT
+    run_hook_pointer "$FRESH" startup 0
+    printf '%s' "$HOOK_OUT")
+assert_eq "Antigravity identifies a pointer-only caller even with older wiring" "$FRESH/.claude/handoff.md" \
+    "$(jq -r '.handoffPointer.path' <<<"$HOOK_OUT")"
+
+# Outside Antigravity, only the exact flag selects the mode.
+run_hook_pointer "$FRESH" startup 0
+CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
+assert_contains  "pointer=0: the ordinary banner inlines the body" "$CTX" "PR #41 awaits review"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- the inlined bytes come from the file that was checked (#1606) --"
+# ---------------------------------------------------------------------------
+# A PATH shim runs a replacement at a chosen point inside the hook: after the
+# Nth call of one command (or, with a .pre file, before it). Git checks the
+# index before the open; head (small note) and grep (oversize) read the descriptor.
+SHIMS="$SCRATCH/race-shims"
+mkdir -p "$SHIMS"
+for _cmd in git head grep; do
+    cat > "$SHIMS/$_cmd" <<SHIM
+#!/usr/bin/env bash
+if [[ -f "\$RACE_DIR/$_cmd.pre" ]]; then . "\$RACE_DIR/$_cmd.pre"; rm -f "\$RACE_DIR/$_cmd.pre"; fi
+"$(command -v "$_cmd")" "\$@"
+rc=\$?
+if [[ "$_cmd" != git || " \$* " == *" ls-files "* ]]; then
+    n=\$(( \$(cat "\$RACE_DIR/$_cmd.count" 2>/dev/null || echo 0) + 1 ))
+    echo "\$n" > "\$RACE_DIR/$_cmd.count"
+    if [[ -f "\$RACE_DIR/$_cmd.\$n" ]]; then . "\$RACE_DIR/$_cmd.\$n"; fi
+fi
+exit \$rc
+SHIM
+    chmod +x "$SHIMS/$_cmd"
+done
+
+RACE_N=0
+race() {  # <label> <note lines> <step> <action> [<step> <action>] ; $R is the repo
+    local label="$1" filler="$2"
+    shift 2
+    RACE_N=$(( RACE_N + 1 ))
+    local R="$(make_repo "race-$RACE_N")" dir="$SCRATCH/race-$RACE_N.ctl" i
+    mkdir -p "$dir" "$R/outside"
+    printf 'race-secret-sentinel\n# race-secret-sentinel\n' > "$R/outside/handoff.md"
+    { printf '# local heading\n'; for (( i = 0; i < filler; i++ )); do
+        printf 'local filler local filler local filler local filler\n'; done
+    } > "$R/.claude/handoff.md"
+    while (( $# )); do
+        printf 'R=%q\n%s\n' "$R" "$2" > "$dir/$1"
+        shift 2
+    done
+    HOOK_OUT=$(jq -nc --arg w "$R" '{cwd:$w, source:"startup"}' \
+        | RACE_DIR="$dir" PATH="$SHIMS:$PATH" LOOM_ROLE= REPO_HANDOFF_SIBLING_ROOT= bash "$HOOK" 2>/dev/null)
+    assert_eq    "$label: exit 0" "0" "$?"
+    assert_empty "$label: silent" "$HOOK_OUT"
+}
+
+# Unreplaced, the shimmed run announces: the silence below is the replacement's.
+R="$(make_repo race-control)"
+printf 'control-note\n' > "$R/.claude/handoff.md"
+mkdir -p "$SCRATCH/race-control.ctl"
+# Observe the real open flags on a normal note, without a timing-dependent
+# special-file fixture. The head shim inherits the reader's descriptor.
+cat > "$SCRATCH/race-control.ctl/head.pre" <<'CHECK_FLAGS'
+python3 -I -S -c 'import fcntl, os; print(bool(fcntl.fcntl(0, fcntl.F_GETFL) & os.O_NONBLOCK))' > "$RACE_DIR/nonblocking"
+CHECK_FLAGS
+HOOK_OUT=$(jq -nc --arg w "$R" '{cwd:$w, source:"startup"}' \
+    | RACE_DIR="$SCRATCH/race-control.ctl" PATH="$SHIMS:$PATH" LOOM_ROLE= REPO_HANDOFF_SIBLING_ROOT= bash "$HOOK" 2>/dev/null)
+assert_contains "race control: the shimmed hook inlines the note" "$HOOK_OUT" "control-note"
+assert_eq "the inline reader opens the note in nonblocking mode" True "$(cat "$SCRATCH/race-control.ctl/nonblocking")"
+
+TO_LINK='ln -sf "$R/outside/handoff.md" "$R/.claude/handoff.md"'
+TO_DIRLINK='mv "$R/.claude" "$R/checked" && ln -s "$R/outside" "$R/.claude"'
+TO_FILE='cp "$R/outside/handoff.md" "$R/new" && mv -f "$R/new" "$R/.claude/handoff.md"'
+race "symlink swapped in before the open" 0 git.1 "$TO_LINK"
+race "parent symlinked before the open" 0 git.1 "$TO_DIRLINK"
+race "regular file replaced before the open" 0 git.1 "$TO_FILE"
+race "note replaced after the open" 0 head.pre "$TO_FILE"
+race "note replaced during the read" 0 head.1 "$TO_LINK"
+race "parent replaced during the read" 0 head.1 "$TO_DIRLINK"
+race "oversize note replaced during the read" 300 grep.1 "$TO_FILE"
+
+# Replaced for the read alone and put back: no later check can notice, so the
+# bytes must have come from the descriptor.
+R="$(make_repo race-restored)"
+mkdir -p "$SCRATCH/race-restored.ctl" "$R/outside"
+printf 'race-secret-sentinel\n' > "$R/outside/handoff.md"
+printf 'checked-note\n' > "$R/.claude/handoff.md"
+printf 'mv %q %q && ln -s %q %q\n' "$R/.claude/handoff.md" "$R/orig" \
+    "$R/outside/handoff.md" "$R/.claude/handoff.md" > "$SCRATCH/race-restored.ctl/head.pre"
+printf 'mv -f %q %q\n' "$R/orig" "$R/.claude/handoff.md" > "$SCRATCH/race-restored.ctl/head.1"
+HOOK_OUT=$(jq -nc --arg w "$R" '{cwd:$w, source:"startup"}' \
+    | RACE_DIR="$SCRATCH/race-restored.ctl" PATH="$SHIMS:$PATH" LOOM_ROLE= REPO_HANDOFF_SIBLING_ROOT= bash "$HOOK" 2>/dev/null)
+assert_contains "swap around the read: the checked file is inlined" "$HOOK_OUT" "checked-note"
+assert_not_contains "swap around the read: the other file is not" "$HOOK_OUT" "race-secret-sentinel"
+
+# ---------------------------------------------------------------------------
+# Lookup permission on .claude/ is enough to open the note by name: a parent
+# that cannot be listed must not hide it. (Root passes this either way.)
+R="$(make_repo lookup-only)"
+printf 'lookup-only-note\n' > "$R/.claude/handoff.md"
+chmod 0300 "$R/.claude"
+run_hook "$R" startup
+assert_contains "lookup-only .claude/: the note is inlined" "$HOOK_OUT" "lookup-only-note"
+HOOK_OUT=$(jq -nc --arg w "$R" '{cwd:$w, source:"startup"}' \
+    | LOOM_ROLE= REPO_HANDOFF_SIBLING_ROOT= REPO_HANDOFF_POINTER_ONLY=1 bash "$HOOK" 2>/dev/null)
+assert_contains "lookup-only .claude/: pointer mode announces the note" "$HOOK_OUT" "$R/.claude/handoff.md"
+chmod 0700 "$R/.claude"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -625,6 +920,8 @@ run_hook "$NOGIT" startup
 assert_eq        "non-git cwd: exit 0"                    "0" "$HOOK_EXIT"
 CTX=$(printf '%s' "$HOOK_OUT" | jq -r '.hookSpecificOutput.additionalContext // ""' 2>/dev/null)
 assert_contains  "non-git cwd: falls back to cwd as root" "$CTX" "$NOGIT/.claude/handoff.md"
+run_hook_pointer "$NOGIT" startup 1
+assert_contains  "non-git cwd: pointer still names the local note" "$HOOK_OUT" "$NOGIT/.claude/handoff.md"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -828,6 +1125,31 @@ else
     assert_eq        "parity: main checkout"                    "$WTMAIN/.claude/handoff.md" "$(hook_path "$WTMAIN")"
     assert_eq        "parity: non-git directory (the cwd itself)" "$NOGIT/.claude/handoff.md" "$(hook_path "$NOGIT")"
     assert_eq        "parity: non-git directory, writer"        "$NOGIT" "$(note_root_of "$NOGIT")"
+
+    # (h) The main checkout's note passes the same eligibility checks as a
+    #     local one, and pointer-only mode names it without its body (#1606).
+    ELMAIN="$SCRATCH/eligible-main"; ELWT="$SCRATCH/eligible-wt"
+    git_fixture_init "$ELMAIN" -b main >/dev/null 2>&1
+    git -C "$ELMAIN" commit -q --allow-empty -m init
+    git -C "$ELMAIN" worktree add -q "$ELWT" -b topic >/dev/null 2>&1
+    ELMAIN="$(cd "$ELMAIN" && pwd -P)"; ELWT="$(cd "$ELWT" && pwd -P)"
+    mkdir -p "$ELMAIN/.claude" "$ELWT/.claude"
+    printf 'main-body-sentinel\n' > "$ELMAIN/.claude/handoff.md"
+    CTX=$(printf '{"cwd":"%s","source":"startup"}' "$ELWT" | env -u LOOM_ROLE -u REPO_HANDOFF_SIBLING_ROOT REPO_HANDOFF_POINTER_ONLY=1 bash "$HOOK" 2>/dev/null)
+    assert_contains     "main note, pointer only: names the path" "$CTX" "$ELMAIN/.claude/handoff.md"
+    assert_not_contains "main note, pointer only: no body"        "$CTX" "main-body-sentinel"
+    printf 'tracked-worktree-sentinel\n' > "$ELWT/.claude/handoff.md"
+    git -C "$ELWT" add -f .claude/handoff.md
+    CTX=$(hook_ctx "$ELWT")
+    assert_contains     "tracked worktree note: the main note is read"   "$CTX" "main-body-sentinel"
+    assert_not_contains "tracked worktree note: its body is not"        "$CTX" "tracked-worktree-sentinel"
+    git -C "$ELWT" rm -q -f .claude/handoff.md
+    git -C "$ELMAIN" add -f .claude/handoff.md
+    assert_empty "tracked main note: silence from the worktree" "$(hook_ctx "$ELWT")"
+    git -C "$ELMAIN" rm -q --cached .claude/handoff.md
+    mv "$ELMAIN/.claude/handoff.md" "$ELMAIN/real-note"
+    ln -s ../real-note "$ELMAIN/.claude/handoff.md"
+    assert_empty "symlinked main note: silence from the worktree" "$(hook_ctx "$ELWT")"
 
 fi  # NOTE_ROOT_RULE lifted
 

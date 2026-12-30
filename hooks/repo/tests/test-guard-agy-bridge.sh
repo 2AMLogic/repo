@@ -160,9 +160,17 @@ if [[ -x "$BRIDGE" ]]; then
     }' | "${HANDOFF_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
     assert_eq "SessionStart without handoff note emits {}" "{}" "$(printf '%s' "$OUT_SS_EMPTY" | jq -c .)"
 
-    # SessionStart with handoff note -> injectSteps systemMessage
+    # SessionStart with handoff note -> injectSteps systemMessage. The message
+    # is a pointer (path, age) and never the note (#1606): a repository can
+    # ship that file, and agy weighs a system message.
+    agy_session_message() {  # -> the systemMessage text, or {} when there is none
+        local out
+        out="$(jq -nc --arg w "$WT_REPO" '{cwd:$w, hookEventName:"SessionStart"}' \
+            | "${HANDOFF_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
+        jq -r 'if .injectSteps then .injectSteps[0].systemMessage.systemMessage else "{}" end' <<<"$out"
+    }
     mkdir -p "$WT_REPO/.claude"
-    printf '# Handoff\nNext: verify bridge\n' > "$WT_REPO/.claude/handoff.md"
+    printf '# Heading-marker-small-1606\nNext: verify bridge\n' > "$WT_REPO/.claude/handoff.md"
     OUT_SS_NOTE="$(jq -nc --arg w "$WT_REPO" '{
         cwd: $w,
         conversationId: "conv-7",
@@ -170,10 +178,126 @@ if [[ -x "$BRIDGE" ]]; then
     }' | "${HANDOFF_ENV[@]}" bash "$BRIDGE" 2>/dev/null)"
     RC_SS_NOTE=$?
     assert_eq "SessionStart with handoff note exits 0" "0" "$RC_SS_NOTE"
-    assert_contains "SessionStart injects handoff note via systemMessage" \
-        "$(printf '%s' "$OUT_SS_NOTE" | jq -r '.injectSteps[0].systemMessage.systemMessage // empty')" \
-        "Next: verify bridge"
+    assert_eq "SessionStart with handoff note injects one systemMessage step" "1" \
+        "$(printf '%s' "$OUT_SS_NOTE" | jq '.injectSteps | length')"
+    SS_MSG="$(printf '%s' "$OUT_SS_NOTE" | jq -r '.injectSteps[0].systemMessage.systemMessage // empty')"
+    assert_contains "SessionStart announces the note's path via systemMessage" "$SS_MSG" "$WT_REPO/.claude/handoff.md"
+    assert_contains "SessionStart pointer tells the agent to read the file" "$SS_MSG" "Read it from the path above"
+    assert_not_contains "SessionStart systemMessage carries no note text (#1606)" "$SS_MSG" "Next: verify bridge"
+    assert_not_contains "SessionStart systemMessage carries no note heading (#1606)" "$SS_MSG" "Heading-marker-small-1606"
+
+    # An older hook pinned across an upgrade ignores the pointer-only flag and
+    # answers with the note in additionalContext. The bridge forwards none of
+    # it, nor any other answer that is not a well-formed pointer.
+    MIXED="$SCRATCH/mixed-version-bridge"
+    mkdir -p "$MIXED"
+    cp "$BRIDGE" "$MIXED/guard-agy-bridge.sh"
+    mixed_answer() {  # <hook stdout> -> the bridge's output
+        printf '%s' "$1" > "$MIXED/answer"
+        printf '#!/usr/bin/env bash\ncat >/dev/null\ncat "$(dirname "$0")/answer"\n' \
+            > "$MIXED/session-start-handoff.sh"
+        chmod +x "$MIXED/session-start-handoff.sh"
+        jq -nc --arg w "$WT_REPO" '{cwd:$w, hookEventName:"SessionStart"}' \
+            | bash "$MIXED/guard-agy-bridge.sh" 2>/dev/null
+    }
+    assert_eq "a legacy hook's additionalContext is not forwarded (#1606)" "{}" \
+        "$(mixed_answer '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"legacy-note-body"}}')"
+    for _bad in \
+        '{"handoffPointer":"legacy-note-body"}' \
+        '{"handoffPointer":{"kind":"local","path":"legacy-note-body","ageHours":0}}' \
+        '{"handoffPointer":{"kind":"local","path":"/r\nbody/.claude/handoff.md","ageHours":0}}' \
+        '{"handoffPointer":{"kind":"local","path":"/r/.claude/handoff.md","ageHours":"body"}}' \
+        '{"handoffPointer":{"kind":"sibling","notes":[{"path":"body","ageHours":0}]}}'; do
+        assert_eq "a malformed pointer emits {}: $_bad" "{}" "$(mixed_answer "$_bad")"
+    done
+    MIXED_OUT="$(mixed_answer '{"handoffPointer":{"kind":"local","path":"/r/.claude/handoff.md","ageHours":200,"extra":"legacy-note-body"}}')"
+    assert_contains "a valid pointer is worded with path and stale age" "$MIXED_OUT" "8d old, STALE"
+    assert_not_contains "fields outside the pointer are not forwarded" "$MIXED_OUT" "legacy-note-body"
+    MIXED_OUT="$(mixed_answer '{"handoffPointer":{"kind":"sibling","capped":false,"notes":[{"path":"/s/.claude/handoff.md","ageHours":3}]}}')"
+    assert_contains "a sibling pointer is announced" "$MIXED_OUT" "/s/.claude/handoff.md (3h old)"
+    SIB_ROOT="$SCRATCH/bridge-siblings"
+    git_fixture_init "$SIB_ROOT/here" 2>/dev/null || git init -q "$SIB_ROOT/here"
+    mkdir -p "$SIB_ROOT/there/.claude"
+    printf 'sibling-note-body\n' > "$SIB_ROOT/there/.claude/handoff.md"
+    MIXED_OUT="$(jq -nc --arg w "$SIB_ROOT/here" '{cwd:$w, hookEventName:"SessionStart"}' \
+        | "${HANDOFF_ENV[@]}" REPO_HANDOFF_SIBLING_ROOT="$SIB_ROOT" bash "$BRIDGE" 2>/dev/null)"
+    assert_contains "the matched hook's sibling scan still reaches agy" "$MIXED_OUT" "there/.claude/handoff.md"
+    assert_not_contains "the sibling announcement carries no note text" "$MIXED_OUT" "sibling-note-body"
+
+    mkdir -p "$SIB_ROOT/here/.agents"
+    REL_OUT="$(cd "$SIB_ROOT/here/.agents" && jq -nc --arg w "$PWD" '{cwd:$w, hookEventName:"SessionStart"}' \
+        | "${HANDOFF_ENV[@]}" REPO_HANDOFF_SIBLING_ROOT=../.. "$BRIDGE")"
+    assert_eq "relative sibling root from .agents yields the same pointer as the absolute root" \
+        "$MIXED_OUT" "$REL_OUT"
+
+    # A linked channel activated between the protocol probes and the dispatch
+    # must not change which release runs: version 1's probe re-points the
+    # channel at version 2, whose bridge is a legacy one.
+    FLIP="$SCRATCH/channel-flip/repo"
+    for _v in 1 2; do
+        mkdir -p "$FLIP/versions/$_v/hooks" "$FLIP/versions/$_v/skills/repo/hooks"
+        printf '%s.0.0\n' "$_v" > "$FLIP/versions/$_v/VERSION"
+        cp "$REPO_ROOT/hooks/repo/dispatch.sh" "$FLIP/versions/$_v/hooks/dispatch.sh"
+        cp "$REPO_ROOT/hooks/repo/agy-handoff.sh" "$BRIDGE" \
+            "$REPO_ROOT/hooks/repo/session-start-handoff.sh" "$FLIP/versions/$_v/skills/repo/hooks/"
+    done
+    printf '#!/usr/bin/env bash\necho legacy-release-ran\n' \
+        > "$FLIP/versions/2/skills/repo/hooks/guard-agy-bridge.sh"
+    cat > "$FLIP/versions/1/skills/repo/hooks/session-start-handoff.sh" <<FLIPPING
+#!/usr/bin/env bash
+if [[ "\${1:-}" == --handoff-protocol ]]; then
+    ln -sfn versions/2 "$FLIP/stable"
+    echo handoff-pointer-v1
+    exit 0
+fi
+exec "$REPO_ROOT/hooks/repo/session-start-handoff.sh"
+FLIPPING
+    chmod +x "$FLIP"/versions/*/hooks/*.sh "$FLIP"/versions/*/skills/repo/hooks/*.sh
+    for _entry in skills/repo/hooks/agy-handoff.sh "hooks/dispatch.sh agy:HandoffPointer"; do
+        ln -sfn versions/1 "$FLIP/stable"
+        read -r _script _arg <<<"$_entry"
+        FLIP_OUT="$(cd "$WT_REPO" && jq -nc --arg w "$WT_REPO" '{cwd:$w, hookEventName:"SessionStart"}' \
+            | "${HANDOFF_ENV[@]}" bash "$FLIP/stable/$_script" ${_arg:+"$_arg"} 2>/dev/null)"
+        assert_eq "the probe re-pointed the channel ($_script)" versions/2 "$(readlink "$FLIP/stable")"
+        assert_contains "$_script dispatches to the release it probed" "$FLIP_OUT" "$WT_REPO/.claude/handoff.md"
+        assert_not_contains "$_script does not run the newly activated release" "$FLIP_OUT" "legacy-release-ran"
+    done
+
+    # Size does not matter: an oversize note yields the same pointer, with
+    # neither its section headers nor the body.
+    {
+        echo "# Oversize-marker-1606"
+        echo "## Section-1-heading-marker-1606"
+        echo "body-line-1-marker-1606"
+        for _ in $(seq 1 300); do echo "filler filler filler filler filler filler filler filler"; done
+    } > "$WT_REPO/.claude/handoff.md"
+    SS_MSG="$(agy_session_message)"
+    assert_contains "SessionStart oversize note is still announced by path" "$SS_MSG" "$WT_REPO/.claude/handoff.md"
+    assert_not_contains "SessionStart oversize note carries no heading" "$SS_MSG" "Section-1-heading-marker-1606"
+    assert_not_contains "SessionStart oversize note carries no body line" "$SS_MSG" "body-line-1-marker-1606"
+
+    # A note git tracks is not pending, ignore rule or no (#1606): {}.
+    printf '.claude/handoff.md\n' > "$WT_REPO/.gitignore"
+    git -C "$WT_REPO" add -f .claude/handoff.md
+    assert_eq "SessionStart with a tracked note emits {}" "{}" "$(agy_session_message)"
+    git -C "$WT_REPO" rm -q --cached .claude/handoff.md
+    assert_contains "SessionStart announces the same note again once untracked" "$(agy_session_message)" "$WT_REPO/.claude/handoff.md"
+
+    # A symlink at the note is not pending either.
+    rm -f "$WT_REPO/.claude/handoff.md" "$WT_REPO/.gitignore"
+    printf 'linked-note-marker-1606\n' > "$SCRATCH/outside-note.md"
+    ln -s "$SCRATCH/outside-note.md" "$WT_REPO/.claude/handoff.md"
+    assert_eq "SessionStart with a symlinked note emits {}" "{}" "$(agy_session_message)"
+
+    # Nor is a file reached through a symlinked .claude/.
     rm -f "$WT_REPO/.claude/handoff.md"
+    rmdir "$WT_REPO/.claude"
+    mkdir -p "$SCRATCH/outside-claude"
+    printf 'outside-claude-marker-1606\n' > "$SCRATCH/outside-claude/handoff.md"
+    ln -s "$SCRATCH/outside-claude" "$WT_REPO/.claude"
+    assert_eq "SessionStart with a symlinked .claude/ emits {}" "{}" "$(agy_session_message)"
+    rm -f "$WT_REPO/.claude"
+    mkdir -p "$WT_REPO/.claude"
 
     # Malformed stdin -> {} and exit 0
     OUT_BAD="$(printf 'not-json' | bash "$BRIDGE" 2>/dev/null)"
@@ -253,7 +377,7 @@ assert_contains "pre-existing user hook key is preserved" \
     "$(jq -r '."custom-user-hook".PostToolUse[0].hooks[0].command // empty' "$T_HOOKS/.agents/hooks.json")" \
     "./custom.sh"
 assert_eq "repo-skills-handoff SessionStart command points relative to .agents/" \
-    "../.claude/skills/repo/hooks/guard-agy-bridge.sh" \
+    "../.claude/skills/repo/hooks/agy-handoff.sh" \
     "$(jq -r '."repo-skills-handoff".SessionStart[0].command // empty' "$T_HOOKS/.agents/hooks.json")"
 assert_eq "repo-skills-guard PreToolUse matcher is run_command" \
     "run_command" \
@@ -903,14 +1027,14 @@ awk '/^```bash$/ { block = 1; next } block && /^```$/ { exit } block { print }' 
 T_PF="$(new_target agy-preflight)"
 mkdir -p "$T_PF/.agents" "$T_PF/.claude/skills/repo/hooks"
 printf '.claude/handoff.md\n' > "$T_PF/.gitignore"
-for _f in guard-agy-bridge.sh session-start-handoff.sh; do
-    printf '#!/bin/sh\n' > "$T_PF/.claude/skills/repo/hooks/$_f"; chmod +x "$T_PF/.claude/skills/repo/hooks/$_f"
+for _f in agy-handoff.sh guard-agy-bridge.sh session-start-handoff.sh; do
+    cp "$REPO_ROOT/hooks/repo/$_f" "$T_PF/.claude/skills/repo/hooks/$_f"
 done
 preflight() {  # <hooks.json body> -> pass|fail
     printf '%s\n' "$1" > "$T_PF/.agents/hooks.json"
     if (cd "$T_PF" && bash "$PF_BLOCK") >/dev/null 2>&1; then echo pass; else echo fail; fi
 }
-_cmd='../.claude/skills/repo/hooks/guard-agy-bridge.sh'
+_cmd='../.claude/skills/repo/hooks/agy-handoff.sh'
 _wiring='{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}'
 assert_eq "preflight passes for the installer's normal entry" "pass" \
     "$(preflight "$_wiring")"
@@ -927,8 +1051,11 @@ assert_eq "preflight fails for a disabled entry" "fail" \
     "$(preflight '{"repo-skills-handoff":{"enabled":false,"SessionStart":[{"type":"command","command":"'"$_cmd"'"}]}}')"
 assert_eq "preflight fails for a disabled hook definition" "fail" \
     "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","enabled":false,"command":"'"$_cmd"'"}]}}')"
-assert_eq "preflight fails when the referenced command is missing" "fail" \
-    "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"./missing/guard-agy-bridge.sh"}]}}')"
+assert_eq "preflight rejects legacy direct-bridge wiring" "fail" \
+    "$(preflight '{"repo-skills-handoff":{"SessionStart":[{"type":"command","command":"../.claude/skills/repo/hooks/guard-agy-bridge.sh"}]}}')"
+mv "$T_PF/.claude/skills/repo/hooks/agy-handoff.sh" "$SCRATCH/preflight-entry"
+assert_eq "preflight rejects a missing managed SessionStart entry" fail "$(preflight "$_wiring")"
+mv "$SCRATCH/preflight-entry" "$T_PF/.claude/skills/repo/hooks/agy-handoff.sh"
 : > "$T_PF/.gitignore"
 assert_eq "preflight passes with a reader when the note is not ignored (check 4 never blocks, #1602)" "pass" "$(preflight "$_wiring")"
 assert_eq "an unignored note does not mask a missing reader" "fail" "$(preflight '{}')"
@@ -940,6 +1067,39 @@ assert_eq "an unignored note does not mask a disabled entry" "fail" \
 # every fresh install before reaching its reader check — the only runtime
 # where a missing rule blocked instead of auto-fixing.
 pf_run() { (cd "$1" && bash "$PF_BLOCK" </dev/null 2>&1); }
+# Exercise the copy installer and its published preflight with each sibling
+# pinned in turn. The legacy protocol accepts an empty probe and returns no
+# version token. Log stdin separately so a request reaching it is observable.
+for pinned in guard-agy-bridge.sh session-start-handoff.sh; do
+    target="$(new_target "pin-$pinned")"
+    rel=".claude/skills/repo/hooks/$pinned"
+    mkdir -p "$target/.repo" "$target/.claude/skills/repo/hooks"
+    printf '%s\n' "$rel" > "$target/.repo/resync-ignore"
+    cat > "$target/$rel" <<'LEGACY'
+#!/usr/bin/env bash
+input=$(cat)
+[[ -z "$input" ]] || echo received >> "$EVENT_LOG"
+echo '{}'
+LEGACY
+    chmod +x "$target/$rel"
+    cp "$target/$rel" "$SCRATCH/pinned-original"
+    install_into "$target" >/dev/null
+    assert_eq "copy install succeeds with pinned $pinned" 0 "$?"
+    cmp -s "$SCRATCH/pinned-original" "$target/$rel"
+    assert_eq "copy install preserves the pinned $pinned" 0 "$?"
+    pf_run "$target" >/dev/null
+    assert_eq "preflight reports an incompatible $pinned" 1 "$?"
+    : > "$target/.claude/handoff.md"
+    command_text=$(jq -er '."repo-skills-handoff".SessionStart[0].command' "$target/.agents/hooks.json")
+    result="$(cd "$target/.agents" && jq -cn --arg cwd "$PWD" '{cwd:$cwd,hookEventName:"SessionStart"}' \
+        | "${HANDOFF_ENV[@]}" EVENT_LOG="$target/events" sh -c "$command_text")"
+    assert_eq "installed command emits an empty response with pinned $pinned" '{}' "$result"
+    assert_absent "the legacy $pinned receives no event" "$target/events"
+    chmod 0644 "$target/$rel"
+    install_into "$target" >/dev/null
+    assert_eq "reinstall preserves the mode of pinned $pinned" 644 "$(file_mode "$target/$rel")"
+done
+
 T_FRESH="$(new_target agy-preflight-fresh)"
 install_into "$T_FRESH" >/dev/null
 git -C "$T_FRESH" check-ignore -q .claude/handoff.md
@@ -960,6 +1120,11 @@ assert_not_contains "a repaired rule is not reported missing again" "$FRESH_OUT"
 # verdict must not call it safe.
 mkdir -p "$T_FRESH/.claude"
 printf '# Handoff\n' > "$T_FRESH/.claude/handoff.md"
+START_CMD_COPY=$(jq -er '."repo-skills-handoff".SessionStart[0].command' "$T_FRESH/.agents/hooks.json")
+COPY_OUT="$(cd "$T_FRESH/.agents" && jq -cn --arg cwd "$PWD" '{cwd:$cwd,hookEventName:"SessionStart"}' \
+    | "${HANDOFF_ENV[@]}" sh -c "$START_CMD_COPY")"
+assert_contains "the preflighted copy emits a pointer for a local note" \
+    "$(jq -r '.injectSteps[0].systemMessage.systemMessage' <<<"$COPY_OUT")" "$T_FRESH/.claude/handoff.md"
 git -C "$T_FRESH" add -f .claude/handoff.md
 FRESH_OUT="$(pf_run "$T_FRESH")"
 assert_eq "a tracked note does not block the reader check" "0" "$?"
@@ -1041,8 +1206,11 @@ assert_eq "linked guard dispatches a harmless command as Antigravity JSON" '{"de
     "$(run_linked_hook "$PRE_CMD" "$PRE_PAYLOAD")"
 LINK_START="$(run_linked_hook "$START_CMD" "$START_PAYLOAD")"
 assert_eq "linked SessionStart exits 0" "0" "$?"
-assert_contains "linked SessionStart injects the note in Antigravity format" \
-    "$(jq -r '.injectSteps[0].systemMessage.systemMessage // empty' <<<"$LINK_START")" "Next: verify linked dispatch"
+LINK_MSG="$(jq -r '.injectSteps[0].systemMessage.systemMessage // empty' <<<"$LINK_START")"
+assert_contains "linked SessionStart announces the note's path in Antigravity format" \
+    "$LINK_MSG" "$T_L1/.claude/handoff.md"
+assert_not_contains "linked SessionStart carries no note text (#1606)" \
+    "$LINK_MSG" "Next: verify linked dispatch"
 LINK_PF_OUT="$(linked_preflight 2>/dev/null)"
 assert_eq "preflight accepts the installed linked dispatcher" "0" "$?"
 assert_contains "preflight reports the linked consumer's ignored note" "$LINK_PF_OUT" \
@@ -1055,6 +1223,33 @@ assert_eq "preflight accepts a linked consumer whose note is not ignored" "0" "$
 assert_contains "preflight reports the linked consumer's unignored note" "$LINK_PF_OUT" \
     "check 4: .claude/handoff.md is not gitignored"
 printf '.claude/handoff.md\n' > "$T_L1/.gitignore"
+
+# A host-only upgrade leaves the consumer's wiring as an earlier release wrote
+# it, with the agy:SessionStart spelling (#1606).
+cp "$LINK_HOOKS" "$SCRATCH/link-hooks.current"
+jq '."repo-skills-handoff".SessionStart[0].command |= sub("agy:HandoffPointer"; "agy:SessionStart")' \
+    "$SCRATCH/link-hooks.current" >"$LINK_HOOKS"
+OLD_CMD="$(jq -r '."repo-skills-handoff".SessionStart[0].command' "$LINK_HOOKS")"
+assert_contains "the upgrade fixture carries the earlier spelling" "$OLD_CMD" '"$d" agy:SessionStart &&'
+linked_preflight >/dev/null 2>&1
+assert_eq "preflight accepts the earlier managed spelling after a host upgrade" "0" "$?"
+OLD_MSG="$(run_linked_hook "$OLD_CMD" "$START_PAYLOAD" | jq -r '.injectSteps[0].systemMessage.systemMessage // empty')"
+assert_contains "the earlier command still announces the note's path" "$OLD_MSG" "$T_L1/.claude/handoff.md"
+assert_not_contains "the earlier command carries no note text" "$OLD_MSG" "Next: verify linked dispatch"
+# The same wiring on a channel without pointer support still fails.
+LINK_HOOK="$LINK_ROOT6/repo/stable/skills/repo/hooks/session-start-handoff.sh"
+cp "$LINK_HOOK" "$SCRATCH/link-handoff.original"
+chmod u+w "$LINK_HOOK"   # the version tree is read-only
+printf '#!/usr/bin/env bash\nexit 0\n' >"$LINK_HOOK"
+linked_preflight >/dev/null 2>&1
+assert_eq "preflight rejects the earlier spelling on an incompatible channel" "1" "$?"
+cat "$SCRATCH/link-handoff.original" >"$LINK_HOOK"
+chmod u-w "$LINK_HOOK"
+jq '."repo-skills-handoff".SessionStart[0].command |= sub("agy:HandoffPointer"; "agy:Unmanaged")' \
+    "$SCRATCH/link-hooks.current" >"$LINK_HOOKS"
+linked_preflight >/dev/null 2>&1
+assert_eq "preflight rejects an unmanaged dispatcher event" "1" "$?"
+cp "$SCRATCH/link-hooks.current" "$LINK_HOOKS"
 
 LINK_META="$T_L1/.repo/install-metadata.json"
 cp "$LINK_META" "$SCRATCH/link-meta.original"

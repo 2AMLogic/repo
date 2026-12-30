@@ -13,9 +13,9 @@
 # STABLE INTERFACE
 # =============================================================================
 # Usage:   dispatch.sh <PreToolUse|SessionStart>     (Claude payload on stdin)
-#          dispatch.sh <agy:PreToolUse|agy:SessionStart>  (Antigravity payload)
-#          dispatch.sh agy:SessionStart --check      (preflight, no handoff)
-#          dispatch.sh agy:SessionStart --check-channel (link-time host check)
+#          dispatch.sh <agy:PreToolUse|agy:HandoffPointer> (Antigravity payload)
+#          dispatch.sh agy:HandoffPointer --check      (preflight, no handoff)
+#          dispatch.sh agy:HandoffPointer --check-channel (link-time host check)
 # Exit:    the delegated hook's own status — 0 always for the hooks shipped
 #          today, which fail open by their own contract — EXCEPT that a
 #          missing, unexecutable or too-old channel is exit 2 with a
@@ -44,6 +44,9 @@
 
 EVENT="${1:-}"
 AGY=false
+# The pointer-specific entry lets current wiring refuse a rolled-back dispatcher
+# which predates pointer-only SessionStart. Keep existing callers working.
+[[ "$EVENT" == agy:HandoffPointer ]] && EVENT=agy:SessionStart
 case "$EVENT" in
     agy:PreToolUse|agy:SessionStart)
         AGY=true
@@ -101,7 +104,17 @@ version_older() {
     return 1
 }
 
-HOOK_DIR="$HERE/../skills/repo/hooks"
+# An Antigravity SessionStart resolves the channel to its version tree once, so
+# the VERSION read, the hook checks and the dispatch cannot straddle a channel
+# activation. Diagnostics keep naming the channel.
+TREE="$HERE/.."
+if [[ "$AGY" == true && "$EVENT" == SessionStart ]]; then
+    TREE="$(CDPATH= cd -P -- "$HERE/.." 2>/dev/null && pwd -P)" || {
+        echo "Repo Skills: cannot resolve the channel's version tree from $HERE." >&2
+        exit 2
+    }
+fi
+HOOK_DIR="$TREE/skills/repo/hooks"
 if [[ "$EVENT" == PreToolUse ]]; then
     HOOK="$HOOK_DIR/guard-destructive.sh"
     DESCRIPTION="the destructive-command guard"
@@ -125,12 +138,14 @@ if [[ "$EVENT" == PreToolUse ]]; then
 fi
 
 # SessionStart.
-CHANNEL_VERSION="$(tr -d '[:space:]' 2>/dev/null <"$HERE/../VERSION")" || CHANNEL_VERSION=""
+CHANNEL_VERSION="$(tr -d '[:space:]' 2>/dev/null <"$TREE/VERSION")" || CHANNEL_VERSION=""
 if [[ "$AGY" == true ]]; then
     [[ -n "$CHANNEL_VERSION" ]] || fail_closed "the Antigravity channel is missing a readable VERSION"
+    HOOK="$HOOK_DIR/agy-handoff.sh"
+    [[ -x "$HOOK" ]] || fail_closed "the Antigravity handoff entry is missing or not executable"
     # The installer is validating the new channel, independently of any
     # consumer metadata from a previous link.
-    [[ "${2:-}" == --check-channel ]] && exit 0
+    [[ "${2:-}" == --check-channel ]] && exec "$HOOK" --check
 fi
 
 # Claude Code exports CLAUDE_PROJECT_DIR. Antigravity supplies a JSON cwd and
@@ -179,7 +194,7 @@ if [[ -n "$MIN_VERSION" && -n "$CHANNEL_VERSION" ]] && version_older "$CHANNEL_V
     exit 2
 fi
 
-[[ "$AGY" == true && "${2:-}" == --check ]] && exit 0
+[[ "$AGY" == true && "${2:-}" == --check ]] && exec "$HOOK" --check
 
 if [[ "$STDIN_CONSUMED" == true ]]; then
     # The payload was buffered above to locate the consumer: hand it on.

@@ -141,6 +141,8 @@ test -x .claude/skills/repo/hooks/session-start-handoff.sh
 #     3: expand ${CLAUDE_PROJECT_DIR} to the repo root, THEN test it.
 test -x "$D" && test -x "$(dirname "$(dirname "$D")")/skills/repo/hooks/session-start-handoff.sh"
 
+command -v python3  # Shipped reader only. If missing, install Python 3 on this host.
+
 # 4. Is the note safe from being committed? Ask where the note will live
 #    (NOTE_ROOT: from a linked worktree the main checkout — see step 4), and
 #    add the .gitignore entry there too.
@@ -337,23 +339,22 @@ reset actually did — any earlier and it is speculative.
    new shell has none), never committed. From a linked worktree that is the
    main checkout, which outlives the worktree Loom removes after its merge.
    Just before writing, run `git check-ignore -q` on it — in `$NOTE_ROOT` —
-   adding that checkout's `.gitignore` entry if missing. If it fails (tracked,
-   or a `!` rule wins), write neither half: say why and give the note in chat.
-2. **Claude Code only:** a pointer in the agent's auto-memory index
-   (`MEMORY.md` in the memory directory, when one exists): a single line, the
-   path absolute so it leads to the surviving file —
+   adding that checkout's `.gitignore` entry if missing. Then write it with the
+   publish block, never a file-write tool: see "Publishing the note" in
+   `.claude/skills/repo/references/handoff-runtimes.md` (or the `.agents/`
+   copy), on every runtime. If it exits non-zero (tracked, a `!` rule wins, or
+   a destination the reader would skip), write neither half: say why and give
+   the note in chat.
+2. **Claude Code only**, after publication succeeds: a pointer in the agent's
+   auto-memory index (`MEMORY.md` in the memory directory, when one exists): a
+   single line, the path absolute so it leads to the surviving file —
    `- Handoff note at $NOTE_ROOT/.claude/handoff.md — READ FIRST, then delete note + this line.`
-   The memory index is passive background context, so the pointer is a
-   *best-effort backup*, not a guarantee the note is read. What announces it
-   is the `session-start-handoff.sh` **SessionStart hook** (verified in step
-   0): the full note inlined when small, a header outline plus an oversize
-   warning when large.
+   A *best-effort backup*: the step-0 **SessionStart hook** announces the note.
 
 **Both halves are repo-scoped:** a note belongs to the repository it was
 written in, from any of its worktrees, and is invisible from any other one.
-`REPO_HANDOFF_SIBLING_ROOT` (step 0) opts into a list of the sibling checkouts
-that have one — **path and age only, never the body**, and only when this
-repository has no note; absorb one by starting a session there.
+`REPO_HANDOFF_SIBLING_ROOT` (step 0) lists sibling checkouts that have one —
+**path and age only, never the body**, only when this repository has none.
 
 **What goes in — only what is not recoverable from the repo:**
 
