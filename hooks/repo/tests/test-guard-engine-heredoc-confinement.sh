@@ -5,7 +5,7 @@
 # release (repo#1208): a parity case for the Rust guard replacement
 # (2AMLogic/loom#17177; switch-over 2AMLogic/loom#17242).
 #
-# Delegated from run.sh; self-contained so it stays runnable standalone:
+# Delegated from run.sh, and runnable standalone:
 #   ./hooks/repo/tests/test-guard-engine-heredoc-confinement.sh
 # Exit code 0 = all tests pass, 1 = failures detected.
 #
@@ -33,7 +33,8 @@
 #   - The Rust binary answered: a denial carries loom-guard's reason, the
 #     verdict reader agrees on decision, rule, parse status and unresolved
 #     constructs, and hook-errors.log stays empty (no bash fallback). Both the
-#     hook and the verdict reader must exit 0 before either output is read.
+#     hook and the verdict reader must exit 0 before either output is read
+#     (lib/pinned-guard-assert.sh, shared with test-guard-engine.sh).
 #   - The one exception is an allow of a command loom-guard could not parse
 #     (repo#1628): the bash guard answers it and the failure is logged.
 #
@@ -68,6 +69,7 @@ INSTALL_SH="$REPO_ROOT/install.sh"
 
 source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/assert.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/git-fixture.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/pinned-guard-assert.sh"
 git_fixture_scrub_env
 
 # Hermetic: ambient engine selection and rule modes must not leak in.
@@ -95,117 +97,25 @@ T_SHELL_DENY='deny|worktree-write-confinement|null|understood|'
 T_PY_ALLOW='allow|null|null|unresolved|interpreter-payload'
 T_SHELL_ALLOW='allow|null|null|understood|'
 
-hd_input() {  # <command> <cwd> -> the PreToolUse payload
-    jq -cn --arg c "$1" --arg d "$2" '{tool_name:"Bash", tool_input:{command:$c}, cwd:$d}'
-}
-
-hd_tuple() {  # <verdict json> -> the tuple, or nothing when it is not one verdict
-    jq -ers '
-        select(length == 1) | .[0] | objects |
-        [.decision, (.rule // "null"), (.would // "null"), .parse, ((.unresolved // []) | join(","))] |
-        join("|")
-    ' <<<"$1" 2>/dev/null
-}
-
-hd_hook_reason() {  # <hook output> <decision> -> that decision's reason, or nothing
-    jq -ers --arg d "$2" '
-        select(length == 1) | .[0].hookSpecificOutput |
-        select(.hookEventName == "PreToolUse" and .permissionDecision == $d) |
-        .permissionDecisionReason | strings
-    ' <<<"$1" 2>/dev/null
-}
-
-# Set hook_out and verdict_json in the caller only for a successful pair.
-hd_read_pair() {
-    local payload hook_rc verdict_rc
-    rm -f "$HD_ERR_LOG"
-    if ! payload="$(hd_input "$2" "$3")"; then
-        no "$1" "could not encode the PreToolUse payload"
-        return 1
-    fi
-    hook_out="$("$HD_IGUARD" <<<"$payload")"
-    hook_rc=$?
-    verdict_json="$("$HD_BIN" --verdict <<<"$payload")"
-    verdict_rc=$?
-    if [[ "$hook_rc" -ne 0 || "$verdict_rc" -ne 0 ]]; then
-        no "$1" "installed hook exit=$hook_rc, verdict reader exit=$verdict_rc"
-        return 1
-    fi
-}
-
-# hd_expect <label> <command> <cwd> <verdict tuple> [<destination the caller must not be told>]
-#
-# One PreToolUse payload, judged twice: by the installed hook (the answer an
-# agent sees) and by the binary's --verdict (what it decided). Each must exit
-# 0 before its output is read, so a hook that fails silently is never counted
-# as an allow, whatever the verdict reader says. A denial must carry
-# loom-guard's reason for the tuple's rule: the bash guard words its own
-# denials differently, so a fallback cannot pass. hook-errors.log must stay
-# empty for the same reason.
-hd_expect() {
-    local label="$1" cmd="$2" cwd="$3" expected="$4" quiet="${5:-}"
-    local hook_out verdict_json tuple rule hook_reason
-    hd_read_pair "$label" "$cmd" "$cwd" || return
-    if ! tuple="$(hd_tuple "$verdict_json")" || [[ -z "$tuple" || "$tuple" != "$expected" ]]; then
-        no "$label" "expected verdict [$expected], got [${verdict_json:-<no output>}]"
-        return
-    fi
-    if [[ -s "$HD_ERR_LOG" ]]; then
-        no "$label" "hook-errors.log is not empty: $(cat "$HD_ERR_LOG")"
-        return
-    fi
-    rule="${expected#*|}"
-    rule="${rule%%|*}"
-    case "$expected" in
-        deny\|*)
-            hook_reason="$(hd_hook_reason "$hook_out" deny)"
-            if [[ "$hook_reason" != "BLOCKED by loom-guard rule $rule (deny):"* ]]; then
-                no "$label" "expected a loom-guard $rule denial, got hook output [${hook_out:-<silent>}]"
-                return
-            fi
-            if [[ -n "$quiet" && ( "$hook_reason" == *"$quiet"* || "$verdict_json" == *"$quiet"* ) ]]; then
-                no "$label" "the caller is told the destination [$quiet]: reason [$hook_reason] verdict [$verdict_json]"
-                return
-            fi
-            ;;
-        allow\|*)
-            if [[ -n "$hook_out" ]]; then
-                no "$label" "expected a silent allow, got hook output [$hook_out]"
-                return
-            fi
-            ;;
-    esac
-    ok "$label"
-}
-
 # The shipped modes: both confinement rules in log mode.
-hd_log_mode() { hd_expect "$@"; }
+hd_log_mode() { pin_expect "$@"; }
 
 # Both confinement rules enforced through the environment.
 hd_enforced() {
     REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny \
-        REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT_OPAQUE_HEREDOC=deny hd_expect "$@"
+        REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT_OPAQUE_HEREDOC=deny pin_expect "$@"
 }
 
 # hd_bash_answers <label> <command> <cwd> <verdict tuple> — enforced, loom-guard
 # gives that unparsed allow, and the hook's answer is the bash guard's denial.
 hd_bash_answers() {
-    local label="$1" cmd="$2" cwd="$3" expected="$4" hook_out reason verdict_json tuple
+    local label="$1" payload hook_out verdict_json reason
     REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny \
         REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT_OPAQUE_HEREDOC=deny \
-        hd_read_pair "$label" "$cmd" "$cwd" || return
-    tuple="$(hd_tuple "$verdict_json")"
-    if [[ "$tuple" != "$expected" ]]; then
-        no "$label" "expected verdict [$expected], got [${verdict_json:-<no output>}]"
-        return
-    fi
-    reason="$(hd_hook_reason "$hook_out" deny)"
+        pin_read_fallback "$@" || return
+    reason="$(pin_hook_reason "$hook_out" deny)"
     if [[ -z "$reason" || "$reason" == "BLOCKED by loom-guard"* ]]; then
         no "$label" "expected the bash guard's denial, got hook output [${hook_out:-<silent>}]"
-        return
-    fi
-    if ! grep -qF "could not parse the command" "$HD_ERR_LOG" 2>/dev/null; then
-        no "$label" "no parse failure in hook-errors.log"
         return
     fi
     ok "$label"
@@ -213,10 +123,10 @@ hd_bash_answers() {
 
 echo "--- failure controls: a verdict counts only when both processes succeeded ---"
 
-# Exercise hd_expect's own refusals with stubs, so they hold whether or not
+# Exercise pin_expect's own refusals with stubs, so they hold whether or not
 # the pinned release can be downloaded. The intentional failures run in a
 # subshell: their FAIL counts must not reach the summary.
-HD_ERR_LOG="$SCRATCH/control-hook-errors.log"
+PIN_ERR_LOG="$SCRATCH/control-hook-errors.log"
 printf '#!/bin/sh\ncat >/dev/null\nexit 2\n' >"$SCRATCH/control-hook-silent-failure"
 printf '#!/bin/sh\ncat >/dev/null\nexit 0\n' >"$SCRATCH/control-hook-silent-allow"
 cat >"$SCRATCH/control-hook-bash-words" <<'HD_EOF'
@@ -234,17 +144,21 @@ chmod +x "$SCRATCH/control-hook-silent-failure" "$SCRATCH/control-hook-silent-al
     "$SCRATCH/control-hook-bash-words" "$SCRATCH/control-verdict"
 HD_ALLOW_JSON='{"decision":"allow","rule":null,"would":null,"parse":"understood","unresolved":[]}'
 HD_DENY_JSON='{"decision":"deny","rule":"worktree-write-confinement","would":null,"parse":"understood","unresolved":[]}'
+HD_ASK_JSON='{"decision":"ask","rule":null,"would":null,"parse":"understood","unresolved":[]}'
 HD_CONTROL_OUT="$(
-    HD_BIN="$SCRATCH/control-verdict" HD_IGUARD="$SCRATCH/control-hook-silent-failure" \
+    PIN_BIN="$SCRATCH/control-verdict" PIN_IGUARD="$SCRATCH/control-hook-silent-failure" \
         HD_CONTROL_VERDICT_JSON="$HD_ALLOW_JSON" \
-        hd_expect "control: silent hook failure" "pwd" "$REPO_ROOT" "$T_SHELL_ALLOW"
-    HD_BIN="$SCRATCH/control-verdict" HD_IGUARD="$SCRATCH/control-hook-silent-allow" \
+        pin_expect "control: silent hook failure" "pwd" "$REPO_ROOT" "$T_SHELL_ALLOW"
+    PIN_BIN="$SCRATCH/control-verdict" PIN_IGUARD="$SCRATCH/control-hook-silent-allow" \
         HD_CONTROL_VERDICT_JSON="$HD_ALLOW_JSON" HD_CONTROL_VERDICT_EXIT=3 \
-        hd_expect "control: failing verdict reader" "pwd" "$REPO_ROOT" "$T_SHELL_ALLOW"
-    HD_BIN="$SCRATCH/control-verdict" HD_IGUARD="$SCRATCH/control-hook-bash-words" \
+        pin_expect "control: failing verdict reader" "pwd" "$REPO_ROOT" "$T_SHELL_ALLOW"
+    PIN_BIN="$SCRATCH/control-verdict" PIN_IGUARD="$SCRATCH/control-hook-bash-words" \
         HD_CONTROL_VERDICT_JSON="$HD_DENY_JSON" \
-        hd_expect "control: bash-worded denial" "pwd" "$REPO_ROOT" "$T_SHELL_DENY"
-    HD_BIN="$SCRATCH/control-verdict" HD_IGUARD="$SCRATCH/control-hook-silent-failure" \
+        pin_expect "control: bash-worded denial" "pwd" "$REPO_ROOT" "$T_SHELL_DENY"
+    PIN_BIN="$SCRATCH/control-verdict" PIN_IGUARD="$SCRATCH/control-hook-silent-allow" \
+        HD_CONTROL_VERDICT_JSON="$HD_ASK_JSON" \
+        pin_expect "control: unchecked hook answer" "pwd" "$REPO_ROOT" 'ask|null|null|understood|'
+    PIN_BIN="$SCRATCH/control-verdict" PIN_IGUARD="$SCRATCH/control-hook-silent-failure" \
         HD_CONTROL_VERDICT_JSON="$HD_ALLOW_JSON" HD_CONTROL_VERDICT_EXIT=7 \
         hd_bash_answers "control: failed fallback pair" "pwd" "$REPO_ROOT" "$T_SHELL_ALLOW"
 )"
@@ -257,6 +171,8 @@ assert_contains "pinned assertion rejects a failing verdict reader (exit 3) that
     "$HD_CONTROL_OUT" "installed hook exit=0, verdict reader exit=3"
 assert_contains "pinned assertion rejects a denial worded like the bash guard's" \
     "$HD_CONTROL_OUT" "expected a loom-guard worktree-write-confinement denial"
+assert_contains "pinned assertion rejects a matching verdict whose hook answer it has no check for" \
+    "$HD_CONTROL_OUT" "no hook expectation is defined for the verdict [ask|null|null|understood|]"
 
 # --- the pinned release, through the installed hook ------------------------
 
@@ -284,10 +200,10 @@ else
         assert_eq "pinned $PINNED_VER: install.sh --guard-engine=rust exits 0" "0" "$INSTALL_RC"
         assert_contains "pinned $PINNED_VER: the installer verified the pinned release" \
             "$INSTALL_OUT" "loom-guard $PINNED_VER ($TARGET_TRIPLE) downloaded; matches the pinned digest and SHA256SUMS"
-        HD_BIN="$HD_MAIN/.claude/skills/repo/bin/loom-guard"
-        HD_IGUARD="$HD_MAIN/.claude/skills/repo/hooks/guard-destructive.sh"
-        HD_ERR_LOG="$HD_MAIN/.claude/skills/repo/logs/hook-errors.log"
-        if [[ -x "$HD_BIN" && -x "$HD_IGUARD" ]]; then
+        PIN_BIN="$HD_MAIN/.claude/skills/repo/bin/loom-guard"
+        PIN_IGUARD="$HD_MAIN/.claude/skills/repo/hooks/guard-destructive.sh"
+        PIN_ERR_LOG="$HD_MAIN/.claude/skills/repo/logs/hook-errors.log"
+        if [[ -x "$PIN_BIN" && -x "$PIN_IGUARD" ]]; then
             ok "pinned $PINNED_VER: installed hook and binary are executable"
         else
             no "pinned $PINNED_VER: installed hook and binary are executable" "$INSTALL_OUT"
@@ -468,18 +384,18 @@ EOF"
 
         echo "--- enforcement sources ---"
 
-        REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny hd_expect \
+        REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny pin_expect \
             "repo#1208: worktree-write-confinement enforced alone denies a heredoc into the primary checkout" \
             "$HD_CAT_MAIN_CMD" "$HD_WT" "$T_SHELL_DENY"
-        REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny hd_expect \
+        REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny pin_expect \
             "repo#1208: worktree-write-confinement enforced alone leaves the opaque-heredoc rule in log mode" \
             "$HD722_PY_CMD" "$HD_MAIN" "$T_OPAQUE_LOGGED"
 
         printf '%s\n' '{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-opaque-heredoc":"deny"}}}' \
             >"$HD_MAIN/.loom/config.json"
-        hd_expect "repo#1208: guards.modes in .loom/config.json: a heredoc into the primary checkout denies" \
+        pin_expect "repo#1208: guards.modes in .loom/config.json: a heredoc into the primary checkout denies" \
             "$HD_CAT_MAIN_CMD" "$HD_WT" "$T_SHELL_DENY"
-        hd_expect "repo#1208: guards.modes in .loom/config.json: the opaque heredoc in the primary checkout denies" \
+        pin_expect "repo#1208: guards.modes in .loom/config.json: the opaque heredoc in the primary checkout denies" \
             "$HD722_PY_CMD" "$HD_MAIN" "$T_OPAQUE_DENY"
         rm -f "$HD_MAIN/.loom/config.json"
 
