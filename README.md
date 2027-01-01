@@ -414,7 +414,7 @@ commands/repo/tests/test_*.py  Python suites for repo-optimize-ci.py, repo-org-p
                              Dependabot policy validator
 commands/repo/tests/lib/     Shared test helpers (assertion counters, git fixtures)
 docs/                        Design and review records (remote-exec provenance, guard
-                             confinement review)
+                             confinement review, Bash and Rust guard comparison)
 INSTALLER-CONTRACT.md        Normative tool-package installer contract (C1-C10), owned by this repo
 install.sh                   Installer
 uninstall.sh                 Uninstaller
@@ -434,6 +434,10 @@ lib/resync-ignore.sh         C10 repo-owned pins: the one reader of .claude/skil
                              them in the pre-removal preview first
 lib/retired-files.sh         Install and resync verify ownership before removing retired files,
                              honor repo-owned pins and limit Codex cleanup to managed installs
+lib/guard-engine.sh          Downloads and verifies the pinned loom-guard release for install.sh --guard-engine=rust
+scripts/guard-shadow-corpus.sh  Runs the Bash guard's regression fixtures against both engines
+scripts/guard-shadow-summary.py  Counts weaker and stricter Rust verdicts relative to Bash,
+                             before and after applying the Bash fallback
 scripts/version.sh           Single source of truth for VERSION (`print|check|bump <level>|set <x.y.z>`, both accepting
                              `--tag`/`--no-commit`; bump/set stage without committing mid merge/rebase/cherry-pick;
                              bump folds the pending changelog.d/ entries), used by /repo:release and the release cut
