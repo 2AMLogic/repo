@@ -1862,6 +1862,24 @@ fi
 SIDECAR_PATH=".claude/skills/repo/.install-local.json"
 GITIGNORE_PREVIEW=""
 
+# A tracked sidecar can still match an ignore rule. Check the index directly.
+sidecar_index_entry() {
+  git -C "$TARGET" ls-files -t --full-name --error-unmatch -- "$SIDECAR_PATH" 2>/dev/null
+}
+
+# git rm --cached skips paths outside the sparse selection. Restoring a file
+# on disk can clear its S (skip-worktree) flag without changing that selection.
+sidecar_can_be_untracked() {
+  local entry included
+  entry="$(sidecar_index_entry)" || return 1
+  [[ "$entry" != "S "* ]] || return 1
+  [[ "$(git -C "$TARGET" config --bool core.sparseCheckout)" == true ]] || return 0
+  # check-rules takes a repo-relative path without the status tag. Older Git
+  # versions lack this subcommand, so fall back to the index flag above.
+  included="$(git -C "$TARGET" sparse-checkout check-rules 2>/dev/null <<<"${entry#* }")" || return 0
+  [[ -n "$included" ]]
+}
+
 # Each rule is owned only as a pair with its exact comment (lib/gitignore-rules.sh).
 # Copy installs also probe Git for broader coverage. Dev rules are literal only.
 install_ignore_rule() {  # <rule> <ownership comment> [path to probe]
@@ -1871,8 +1889,9 @@ install_ignore_rule() {  # <rule> <ownership comment> [path to probe]
 
   if [[ -n "$probe" ]]; then
     local check=(git -C "$TARGET" check-ignore -q)
-    # Apply untracks only the Claude sidecar before testing it.
-    if [[ "$DRY_RUN" == true && "$probe" == "$SIDECAR_PATH" ]]; then
+    # Keep the index for all other probes. It may supply nested .gitignore
+    # files that are absent from disk in a sparse checkout.
+    if [[ "$DRY_RUN" == true && "$probe" == "$SIDECAR_PATH" ]] && sidecar_can_be_untracked; then
       check+=(--no-index)
     fi
     if "${check[@]}" "$probe" 2>/dev/null; then
@@ -2464,11 +2483,8 @@ success "Wrote .install-local.json (machine-local, gitignored)"
 # downstream as an unexplained deletion. Not gated on $DEV: a tracked sidecar is
 # a problem to fix regardless of install mode, and the sidecar write above is
 # itself unconditional. `git rm --cached` only touches the index, so the
-# freshly-written working-tree file here is preserved. Uses `ls-files
-# --error-unmatch` rather than `check-ignore` because tracked-ness and
-# ignored-ness are orthogonal — a tracked file can also match a .gitignore
-# pattern, and check-ignore says nothing about the index.
-if git -C "$TARGET" ls-files --error-unmatch "$SIDECAR_PATH" >/dev/null 2>&1; then
+# freshly-written working-tree file here is preserved.
+if sidecar_index_entry >/dev/null; then
   # --force only overrides git's staged-content safety check; with --cached the
   # working-tree file is never removed either way. Report a failed untracking
   # instead of claiming one that did not happen.

@@ -293,6 +293,39 @@ git -C "$C4_TRACKED" add .claude/skills/repo/.install-local.json .agents/skills/
 assert_eq "fixture tracks both sidecars" "0" "$?"
 echo '*.json' >"$C4_TRACKED/.gitignore"
 check_ignore_preview "$C4_TRACKED"
+
+# A sparse checkout can leave .claude/.gitignore only in the index. Its rule
+# can negate a root glob or cover the untracked sidecar on its own.
+check_sparse_ignore_preview() {  # <target> <nested rule> [root rule] [tracked]
+    local target="$1" sidecar=.claude/skills/repo/.install-local.json expected="S .claude/.gitignore"
+    new_target "$target"
+    mkdir -p "$target/.claude"
+    echo "$2" >"$target/.claude/.gitignore"
+    if [[ -n "${3:-}" ]]; then echo "$3" >"$target/.gitignore"; fi
+    git -C "$target" add .claude/.gitignore
+    if [[ "${4:-}" == tracked ]]; then
+        mkdir -p "$target/${sidecar%/*}"
+        echo '{}' >"$target/$sidecar"
+        git -C "$target" add -f "$sidecar"
+        expected+=$'\n'"S $sidecar"
+    fi
+    git -C "$target" sparse-checkout set --cone src
+    assert_eq "${target##*/}: .claude files are outside the sparse cone" \
+        "$expected" "$(git -C "$target" ls-files -t .claude)"
+    check_ignore_preview "$target" --no-codex
+}
+check_sparse_ignore_preview "$SCRATCH/sparse-negation" '!*.json' '*.json'
+check_sparse_ignore_preview "$SCRATCH/sparse-ignore" '.install-local.json'
+# Git refuses to untrack a sidecar outside the sparse cone.
+C4_SPARSE="$SCRATCH/sparse-tracked"
+check_sparse_ignore_preview "$C4_SPARSE" '!*.json' '*.json' tracked
+# Apply restored the file on disk. Git can now clear its skip-worktree flag
+# while still refusing to untrack it. Restore just the original root rule.
+if git -C "$C4_SPARSE" sparse-checkout check-rules </dev/null >/dev/null 2>&1; then
+    echo '*.json' >"$C4_SPARSE/.gitignore"
+    check_ignore_preview "$C4_SPARSE" --no-codex
+fi
+
 C4_DISABLED="$SCRATCH/disabled-guard"; new_target "$C4_DISABLED"
 check_ignore_preview "$C4_DISABLED" --no-guard --guard-engine=rust
 [[ "$FAIL" == "$C4_IGNORE_FAIL" ]] || C4=no
