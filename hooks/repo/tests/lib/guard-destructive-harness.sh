@@ -17,6 +17,8 @@
 # test-guard-destructive.sh does not source this file: it defines its own
 # make_input, run_guard* and assert_* helpers under the same names, so a fix to
 # one here is usually owed to its twin there as well (repo#1178, repo#1198).
+# The allow verdict is the exception: both files take it from
+# guard-allow-assert.sh (repo#1677).
 #
 # Portability: bash 3.2 clean (macOS stock). No associative arrays, no ${x,,}.
 
@@ -128,6 +130,11 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
+# guard_assert_allow, the verdict behind assert_allow and assert_allow_env.
+# Sourced after the EXIT trap, so a failed capture allocation is reported.
+# shellcheck source=guard-allow-assert.sh
+. "$SCRIPT_DIR/guard-allow-assert.sh"
+
 # Build a JSON input blob for the guard script
 
 # Run the guard and capture output + exit code
@@ -143,7 +150,7 @@ NC='\033[0m'
 
 # Assert deny with an env assignment + cwd (repo root).
 
-# Assert allow (exit 0, no decision) with an env assignment + cwd.
+# Assert allow (exit 0, nothing on stdout) with an env assignment + cwd.
 
 # Assert ask with an env assignment + cwd (repo root).
 
@@ -153,7 +160,7 @@ NC='\033[0m'
 
 # Assert the guard asks AND the ask reason matches an extended regex.
 
-# Assert the guard allows a command (no output, exit 0)
+# Assert the guard allows a command (exit 0, nothing on stdout)
 
 # =========================================================================
 echo ""
@@ -235,22 +242,7 @@ assert_deny_env() {
 
 assert_allow_env() {
     local description="$1"; local env_kv="$2"; local cmd="$3"; local cwd="${4:-$TEST_REPO}"
-    TOTAL=$((TOTAL + 1))
-    local output
-    local exit_code=0
-    output=$(run_guard_env "$env_kv" "$cmd" "$cwd") || exit_code=$?
-    if [[ $exit_code -eq 0 ]] && \
-       ! echo "$output" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $description"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd (env: ${env_kv:-none}, cwd: $cwd)"
-        echo -e "       Expected: allow (exit 0, no decision)"
-        echo -e "       Exit code: $exit_code"
-        echo -e "       Got: $output"
-    fi
+    guard_assert_allow "$description" "$env_kv" "$cmd" "$cwd" "$cmd (env: ${env_kv:-none}, cwd: $cwd)"
 }
 
 assert_ask_env() {
@@ -354,32 +346,14 @@ assert_allow() {
     local description="$1"
     local cmd="$2"
     local cwd="${3:-$TEST_REPO}"
-    TOTAL=$((TOTAL + 1))
-
-    local output
-    local exit_code=0
-    output=$(run_guard "$cmd" "$cwd") || exit_code=$?
-
-    # Allow = exit 0 with no deny/ask decision
-    if [[ $exit_code -eq 0 ]] && \
-       ! echo "$output" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $description"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: allow (exit 0, no decision)"
-        echo -e "       Exit code: $exit_code"
-        echo -e "       Got: $output"
-    fi
+    guard_assert_allow "$description" "" "$cmd" "$cwd" "$cmd"
 }
 
 # Printed by every suite at exit; the partition's totals must sum to the
 # monolith's count.
 print_summary() {
     _GUARD_HARNESS_FINISHED=1
-    rm -rf "$TEST_REPO"
+    rm -rf "$TEST_REPO" "$GUARD_ALLOW_CAPTURE_DIR"
     echo ""
     echo "========================================="
     echo -e "  Total:  $TOTAL"

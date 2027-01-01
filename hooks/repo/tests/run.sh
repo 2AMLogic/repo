@@ -474,6 +474,11 @@ add_suite "test-guard-destructive-reason-assert.sh" \
     "bash" 1 "reason-match assertion helpers" \
     "-- test-guard-destructive-reason-assert.sh (delegated suite) --"
 
+add_suite "test-guard-destructive-allow-assert.sh" \
+    "$TESTS_DIR/test-guard-destructive-allow-assert.sh" \
+    "bash" 1 "allow assertion helpers" \
+    "-- test-guard-destructive-allow-assert.sh (delegated suite) --"
+
 add_suite "test-guard-destructive-env.sh" \
     "$TESTS_DIR/test-guard-destructive-env.sh" \
     "bash" 1 "guard test environment isolation" \
