@@ -1676,6 +1676,99 @@ for pin_list in .claude/skills/repo/resync-ignore .repo/resync-ignore; do
     fi
 done
 
+# Regression (#1656): a pinned CURRENT guide (one this source still ships into
+# references/) beside the pinned legacy tidy.md and the unpinned legacy
+# help.md, plus a pin that matches nothing. Resync's plan and reinstall's guide
+# loop already report each current guide's pin, so the migration must not
+# report it again: one report per protected file, a count that matches the
+# files, only the unpinned sibling removed, and the unmatched pin still named.
+PIN_CURRENT_REF=.agents/skills/repo/references/guard-config.md
+PIN_CURRENT_BODY="custom local guard-config guide"
+DEAD_PIN_REF=.agents/skills/repo/references/no-such-guide.md
+assert_file "fixture: the source ships the current guide" "$RSRC/skills/repo/references/${PIN_CURRENT_REF##*/}"
+pinned_reports() {  # <dest-rel> <output> — how many `pinned` lines name <dest-rel>
+    grep -E '^[[:space:]]*pinned[[:space:]]' <<<"$2" | grep -Ec "[[:space:]]${1//./\\.}([[:space:]]|\$)"
+}
+for pin_list in .claude/skills/repo/resync-ignore .repo/resync-ignore; do
+    pin_tag="${pin_list//\//-}"
+    for writer in resync reinstall; do
+        CTGT="$SCRATCH/codex-current-guide-pin-$pin_tag-$writer"; new_target "$CTGT"
+        do_install "$RSRC" "$CTGT"
+        mkdir -p "$CTGT/.agents/skills/repo/references" "$(dirname "$CTGT/$pin_list")"
+        printf '%s\n' "$PIN_CURRENT_BODY" >"$CTGT/$PIN_CURRENT_REF"
+        printf '%s\n' "$PIN_LEGACY_BODY" >"$CTGT/$PIN_LEGACY_REF"
+        printf 'unpinned legacy help\n' >"$CTGT/$UNPIN_LEGACY_REF"
+        printf '%s\n' "$PIN_CURRENT_REF" "$PIN_LEGACY_REF" "$DEAD_PIN_REF" >"$CTGT/$pin_list"
+        if [[ "$writer" == resync ]]; then
+            run_resync "$CTGT" --quiet --dry-run
+            assert_eq "current guide pin ($pin_list/$writer): quiet preview exits 2" "2" "$RS_RC"
+            assert_contains "current guide pin ($pin_list/$writer): quiet preview counts each pin once" "$RS_OUT" "2 pinned"
+            run_resync "$CTGT" --dry-run
+            assert_eq "current guide pin ($pin_list/$writer): preview exits 2" "2" "$RS_RC"
+            assert_eq "current guide pin ($pin_list/$writer): preview reports the current guide pinned once" \
+                "1" "$(pinned_reports "$PIN_CURRENT_REF" "$RS_OUT")"
+            assert_eq "current guide pin ($pin_list/$writer): preview reports the legacy reference pinned once" \
+                "1" "$(pinned_reports "$PIN_LEGACY_REF" "$RS_OUT")"
+            assert_eq "current guide pin ($pin_list/$writer): preview has no pinned line beyond the two files" "" \
+                "$(grep -E '^[[:space:]]*pinned[[:space:]]' <<<"$RS_OUT" | grep -Ev "($PIN_CURRENT_REF|$PIN_LEGACY_REF)([[:space:]]|\$)")"
+            assert_eq "current guide pin ($pin_list/$writer): preview offers only the unpinned sibling for removal" "" \
+                "$(grep -E '^[[:space:]]+(would drop|removed)[[:space:]]+[^[:space:]]*/references/' <<<"$RS_OUT" | grep -Ev "references/help\.md([[:space:]]|\$)")"
+            assert_contains "current guide pin ($pin_list/$writer): preview names the unmatched pin" "$RS_OUT" "pin had no effect: '$DEAD_PIN_REF'"
+            assert_not_contains "current guide pin ($pin_list/$writer): preview does not call the current guide's pin dead" "$RS_OUT" "pin had no effect: '$PIN_CURRENT_REF'"
+            assert_eq "current guide pin ($pin_list/$writer): preview preserves the current guide's bytes" \
+                "$PIN_CURRENT_BODY" "$(cat "$CTGT/$PIN_CURRENT_REF" 2>/dev/null || true)"
+            run_resync "$CTGT"
+            assert_eq "current guide pin ($pin_list/$writer): apply exits 0" "0" "$RS_RC"
+            assert_contains "current guide pin ($pin_list/$writer): apply counts each pin once" "$RS_OUT" "2 pinned"
+            assert_eq "current guide pin ($pin_list/$writer): apply reports the current guide pinned once" \
+                "1" "$(pinned_reports "$PIN_CURRENT_REF" "$RS_OUT")"
+            assert_eq "current guide pin ($pin_list/$writer): apply reports the legacy reference pinned once" \
+                "1" "$(pinned_reports "$PIN_LEGACY_REF" "$RS_OUT")"
+            assert_eq "current guide pin ($pin_list/$writer): apply has no pinned line beyond the two files" "" \
+                "$(grep -E '^[[:space:]]*pinned[[:space:]]' <<<"$RS_OUT" | grep -Ev "($PIN_CURRENT_REF|$PIN_LEGACY_REF)([[:space:]]|\$)")"
+            assert_eq "current guide pin ($pin_list/$writer): apply removes only the unpinned sibling" "" \
+                "$(grep -E '^[[:space:]]+(would drop|removed)[[:space:]]+[^[:space:]]*/references/' <<<"$RS_OUT" | grep -Ev "references/help\.md([[:space:]]|\$)")"
+            assert_contains "current guide pin ($pin_list/$writer): apply names the unmatched pin" "$RS_OUT" "pin had no effect: '$DEAD_PIN_REF'"
+            assert_not_contains "current guide pin ($pin_list/$writer): apply does not call a live pin dead" "$RS_OUT" "pin had no effect: '$PIN_CURRENT_REF'"
+            assert_not_contains "current guide pin ($pin_list/$writer): apply does not call the legacy pin dead" "$RS_OUT" "pin had no effect: '$PIN_LEGACY_REF'"
+        else
+            IN_DRY_RC=0
+            IN_DRY_OUT="$(cd "$CTGT" && HOME="$FAKE_HOME" bash "$RSRC/install.sh" --dry-run "$CTGT" 2>&1)" || IN_DRY_RC=$?
+            assert_eq "current guide pin ($pin_list/$writer): dry-run exits 0" "0" "$IN_DRY_RC"
+            assert_contains "current guide pin ($pin_list/$writer): dry-run keeps its list of pin declarations" "$IN_DRY_OUT" "Pinned as repo-owned"
+            for _pin in "$PIN_CURRENT_REF" "$PIN_LEGACY_REF" "$DEAD_PIN_REF"; do
+                assert_eq "current guide pin ($pin_list/$writer): dry-run lists $_pin once" "1" "$(grep -cxF "  $_pin" <<<"$IN_DRY_OUT")"
+            done
+            assert_eq "current guide pin ($pin_list/$writer): dry-run offers no pinned file for removal" "" \
+                "$(grep -Ei 'removes[[:space:]]+[^ ]*/references/(guard-config|tidy)\.md([[:space:]]|$)' <<<"$IN_DRY_OUT")"
+            IN_APP_RC=0
+            IN_APP_OUT="$(cd "$CTGT" && HOME="$FAKE_HOME" bash "$RSRC/install.sh" -y "$CTGT" 2>&1)" || IN_APP_RC=$?
+            assert_eq "current guide pin ($pin_list/$writer): apply exits 0" "0" "$IN_APP_RC"
+            assert_eq "current guide pin ($pin_list/$writer): apply reports the current guide pinned once" \
+                "1" "$(grep -cF "Pinned (repo-owned, left alone): $PIN_CURRENT_REF" <<<"$IN_APP_OUT")"
+            assert_eq "current guide pin ($pin_list/$writer): apply reports the legacy reference pinned once" \
+                "1" "$(grep -cF "Pinned (repo-owned, left alone): $PIN_LEGACY_REF" <<<"$IN_APP_OUT")"
+            assert_contains "current guide pin ($pin_list/$writer): apply names the unmatched pin" "$IN_APP_OUT" "pin had no effect: '$DEAD_PIN_REF'"
+            assert_not_contains "current guide pin ($pin_list/$writer): apply does not call a live pin dead" "$IN_APP_OUT" "pin had no effect: '$PIN_CURRENT_REF'"
+            assert_not_contains "current guide pin ($pin_list/$writer): apply does not call the legacy pin dead" "$IN_APP_OUT" "pin had no effect: '$PIN_LEGACY_REF'"
+        fi
+        assert_file "current guide pin ($pin_list/$writer): customized current guide survives" "$CTGT/$PIN_CURRENT_REF"
+        assert_eq "current guide pin ($pin_list/$writer): current guide bytes intact" \
+            "$PIN_CURRENT_BODY" "$(cat "$CTGT/$PIN_CURRENT_REF" 2>/dev/null || true)"
+        assert_file "current guide pin ($pin_list/$writer): customized legacy reference survives" "$CTGT/$PIN_LEGACY_REF"
+        assert_eq "current guide pin ($pin_list/$writer): legacy reference bytes intact" \
+            "$PIN_LEGACY_BODY" "$(cat "$CTGT/$PIN_LEGACY_REF" 2>/dev/null || true)"
+        if [[ -e "$CTGT/$UNPIN_LEGACY_REF" ]]; then
+            no "current guide pin ($pin_list/$writer): unpinned sibling migrated"
+        else
+            ok "current guide pin ($pin_list/$writer): unpinned sibling migrated"
+        fi
+        run_resync "$CTGT" --quiet --dry-run
+        assert_eq "current guide pin ($pin_list/$writer): next preview exits 0" "0" "$RS_RC"
+        assert_contains "current guide pin ($pin_list/$writer): next preview counts each pin once" "$RS_OUT" "2 pinned"
+    done
+done
+
 # --dev install: a retired symlink pointing to its historical source destination
 # goes (leaving any target file untouched); a foreign or non-historical symlink
 # is preserved (#890).

@@ -982,7 +982,7 @@ report_legacy_reference() {
 }
 
 if [[ -n "$CODEX_ROOT" && -d "$TARGET/$CODEX_REFERENCES_REL" ]]; then
-  if ! codex_migrate_unpinned_references "$TARGET" "$DRY_RUN" report_legacy_reference "$_failed_reference"; then
+  if ! codex_migrate_unpinned_references "$TARGET" "$DRY_RUN" report_legacy_reference "$_failed_reference" true; then
     N_FAILED=$((N_FAILED + 1))
     FAILED_PATHS+=("$CODEX_REFERENCES_REL/ (migration failed)")
   fi
