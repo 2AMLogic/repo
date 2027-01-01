@@ -1992,6 +1992,56 @@ class DefaultBranchReportTests(unittest.TestCase):
         self.assertFalse(full["history"]["sampleCapped"])
         self.assertEqual(full["history"]["windowDays"], 30.0)
 
+    def capped_heavy_report(self, runs, total, **routes):
+        """A PR + push workflow whose per-workflow sample holds `runs` of the window's `total` runs."""
+        wf = WastedRunTests.PR_ONLY.replace("on:\n  pull_request:", "on:\n  pull_request:\n  push:\n    branches: [main]")
+        routes = {"repos/o/r/rules": [], "repos/o/r/actions/runs/": job_route(10),
+                  "repos/o/r/actions/workflows/ci.yml/runs": {"workflow_runs": runs, "total_count": total},
+                  **routes}
+        return self.report(routes, {"ci.yml": wf}, runs=len(runs), heavy_main_minutes_per_day=1.0)[0]
+
+    def test_heavy_suite_estimate_is_scaled_to_the_true_run_count(self):
+        # #1716: 4 sampled runs of the window's 40. Hourly batching saves one
+        # 10-minute run in the sample, so 100 minutes over the window.
+        runs = [mrun(i, f"2026-09-01T{h:02d}:{m:02d}:00Z", 5)
+                for i, (h, m) in enumerate([(0, 0), (0, 30), (1, 0), (4, 0)], 1)]
+        report = self.capped_heavy_report(runs, 40)
+        f = only(report, "heavy-default-branch-suite")
+        self.assertEqual((f["estMinutesSaved"], f["estDefaultBranchMinutes"]), (100.0, 100.0))
+        self.assertIn("scaled x10 from a sample of 4 to the window's 40 runs", f["estNote"])
+        self.assertEqual(report["summary"]["estMinutesSavedTotal"], 100.0)
+        # The alternatives and the daily rate stay the sample's own figures.
+        h, t = f["alternatives"]["hourly"], f["alternatives"]["threeHourly"]
+        self.assertEqual((h["savedMinutes"], t["savedMinutes"]), (10.0, 20.0))
+        self.assertIn("(saves ~10.0, 25.0%)", f["estNote"])
+        self.assertIn("~40.0 runner-min/day", f["message"])
+
+    def test_scaled_heavy_suite_outranks_a_smaller_scaled_pr_saving(self):
+        # #1716: 5 sampled runs of the window's 50. The documentation-only PR
+        # run scales to 100 minutes. Hourly batching saves two of the four
+        # pushes in the sample, 200 minutes over the window, and ranks first.
+        pushes = [mrun(i, f"2026-09-01T{h:02d}:{m:02d}:00Z", 5)
+                  for i, (h, m) in enumerate([(0, 0), (0, 20), (0, 40), (4, 0)], 1)]
+        docs = run(5, "pull_request", "a", "2026-09-01T06:00:00Z", "2026-09-01T06:05:00Z", "s5", prs=[1])
+        report = self.capped_heavy_report(pushes + [docs], 50,
+                                          **{"repos/o/r/pulls/1/files": [{"filename": "README.md"}]})
+        self.assertEqual([(f["id"], f["estMinutesSaved"]) for f in report["findings"][:2]],
+                         [("heavy-default-branch-suite", 200.0), ("unfiltered-pr-workflow", 100.0)])
+        self.assertEqual(report["summary"]["estMinutesSavedTotal"], 300.0)
+
+    def test_unmeasured_default_branch_estimate_on_a_capped_sample_is_not_scaled(self):
+        # The only default-branch run was cancelled: no per-run cost, so no
+        # replay estimate, and a missing figure has no scale factor.
+        runs = [mrun(1, "2026-09-01T00:00:00Z", 10, conclusion="cancelled")]
+        routes = {"repos/o/r/rules": [], "repos/o/r/actions/runs/": job_route(10),
+                  "repos/o/r/actions/workflows/ci.yml/runs": {"workflow_runs": runs, "total_count": 4}}
+        report = self.report(routes, {"ci.yml": PUSH_ONLY}, runs=1)[0]
+        self.assertEqual(report["history"]["perWorkflow"][".github/workflows/ci.yml"]["scale"], 4.0)
+        f = only(report, "missing-default-branch-concurrency")
+        self.assertIsNone(f["estMinutesSaved"])
+        self.assertIn("not measured avoidable", f["estNote"])
+        self.assertNotIn("scaled", f["estNote"])
+
     def test_wall_time_fallback_is_labeled_not_job_minutes(self):
         runs = [mrun(1, "2026-09-01T00:00:00Z", 10)]
         routes = self.routes(runs)
@@ -2366,6 +2416,28 @@ class PullRequestIdentityTests(unittest.TestCase):
         self.assertEqual(cancel["estDefaultBranchMinutes"], 10.0)
         self.assertIn("could be tied to one PR", cancel["estNote"])
         self.assertIn("1 superseded", cancel["estNote"])
+
+    def test_untied_pr_runs_on_a_capped_sample_are_not_scaled(self):
+        # #1716: a capped sample scales measured figures; one that was not
+        # measured stays missing and its evidence line names no scale factor.
+        def capped(pr_run):
+            routes = dict(self.files, **{
+                "repos/o/r/rules": [], "repos/o/r/actions/runs/": job_route(10),
+                "repos/o/r/actions/workflows/ci.yml/runs": {"workflow_runs": [pr_run], "total_count": 4},
+                "repos/o/r/pulls?": [self.docs_pr, self.code_pr],
+                "repos/o/r/pulls/10/commits": [{"sha": "c0de"}]})
+            report, _ = self.report(routes, {"ci.yml": WastedRunTests.PR_ONLY}, runs=1)
+            self.assertEqual(report["history"]["perWorkflow"][".github/workflows/ci.yml"]["scale"], 4.0)
+            return only(report, "missing-concurrency")
+
+        cancel = capped(self.pr_run(1, "2026-09-01T00:00:00Z", "2026-09-01T00:10:00Z", "f000", "alice/r"))
+        self.assertIsNone(cancel["estMinutesSaved"])
+        self.assertIn("could be tied to one PR", cancel["estNote"])
+        self.assertNotIn("scaled", cancel["estNote"])
+        # The same capped sample with a run that is tied to its PR is scaled as before.
+        cancel = capped(self.code_run)
+        self.assertEqual(cancel["estMinutesSaved"], 0.0)
+        self.assertIn("scaled x4", cancel["estNote"])
 
     def test_head_repository_is_compared_like_with_like(self):
         # Repository ids when both sides report one, else full names; a side
