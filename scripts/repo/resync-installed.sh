@@ -19,7 +19,9 @@
 #   --help, -h        This text.
 #
 # Exit status: 0 = in sync (or successfully applied); 2 = --dry-run found drift;
-# 1 = error (nothing installed here, source unresolvable, or a write failed).
+# 1 = error (nothing installed here, source unresolvable, a write failed, or —
+# under --dry-run too — an installed path that is not a regular file or could
+# not be compared; see sync_one()).
 # These are the same three codes /repo:update-tools already documents for Loom's
 # resync, so a caller can drive either tool with one branch.
 #
@@ -655,8 +657,9 @@ report() {  # <verb> <colour> <dest-rel> [detail]
 }
 
 # emit <source-abs> <transform> — write the candidate file to stdout. The only
-# place a destination's rendering differs, so the two call sites below (dry-run
-# candidate, real write) can never disagree about how a file is produced.
+# place a destination's rendering differs, and sync_one() calls it once for both
+# modes, so a preview and an apply can never disagree about how a file is
+# produced.
 emit() {
   case "$2" in
     codex-skill) codex_skill_render "$1" "$COMMANDS" ;;
@@ -710,38 +713,38 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
     done
   fi
 
+  # An existing destination that is not a regular file (repo#1666): a directory,
+  # a FIFO, a device. It is not a copy this script wrote, so there is nothing to
+  # compare and replacing it would not be a refresh. Trying anyway is what went
+  # wrong before: `cmp` cannot read a directory, every nonzero status counted as
+  # "different", and `mv` given a directory as its target moves the staged file
+  # INTO it and succeeds. The run reported `synced`, exited 0 and advanced both
+  # version stamps with the file still missing, and left one hidden staging file
+  # behind per run. Fail the file by name, in a preview too, before anything is
+  # staged, and leave what is there exactly as it is.
+  if [[ -e "$dst" && ! -f "$dst" ]]; then
+    local blocked="not a regular file"
+    [[ -d "$dst" ]] && blocked="a directory"
+    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (destination is $blocked)")
+    report "FAILED" "$RED" "$2" "destination is $blocked; left as is"; return
+  fi
+
+  # Stage the candidate. WHERE is the only thing the two modes decide separately
+  # before the report: a preview stages in a scratch directory outside the
+  # target, so it writes nothing there; apply stages NEXT TO the destination so
+  # the rename below is same-filesystem (and therefore atomic). The destination
+  # is never truncated in place.
   if [[ "$DRY_RUN" == true ]]; then
     [[ -n "$SCRATCH" ]] || SCRATCH="$(mktemp -d)"
     tmp="$SCRATCH/candidate"
-    if ! emit "$src" "$xform" >"$tmp" 2>/dev/null; then
-      N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (render failed)"); report "FAILED" "$RED" "$2" "render failed"; return
+  else
+    dstdir="$(dirname "$dst")"
+    if ! mkdir -p "$dstdir" 2>/dev/null; then
+      N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (mkdir failed)"); report "FAILED" "$RED" "$2" "cannot create $dstdir"; return
     fi
-    if ! render_assert_no_placeholders "$tmp"; then
-      N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (unsubstituted ${RENDER_LEAKED[*]})")
-      report "FAILED" "$RED" "$2" "unsubstituted ${RENDER_LEAKED[*]}"; return
+    if ! tmp="$(mktemp "$dstdir/.resync-installed.XXXXXX" 2>/dev/null)"; then
+      N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (staging failed)"); report "FAILED" "$RED" "$2" "cannot stage in $dstdir"; return
     fi
-    if [[ ! -e "$dst" ]]; then
-      N_CREATED=$((N_CREATED + 1)); report "would add" "$GREEN" "$2"
-    elif cmp -s "$tmp" "$dst"; then
-      if exec_bit_missing "$is_exec" "$dst"; then
-        N_UPDATED=$((N_UPDATED + 1)); report "would sync" "$GREEN" "$2" "execute bit missing"
-      else
-        N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$2"
-      fi
-    else
-      N_UPDATED=$((N_UPDATED + 1)); report "would sync" "$GREEN" "$2"
-    fi
-    return
-  fi
-
-  dstdir="$(dirname "$dst")"
-  if ! mkdir -p "$dstdir" 2>/dev/null; then
-    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (mkdir failed)"); report "FAILED" "$RED" "$2" "cannot create $dstdir"; return
-  fi
-  # Stage NEXT TO the destination so the rename below is same-filesystem (and
-  # therefore atomic), then rename. The destination is never truncated in place.
-  if ! tmp="$(mktemp "$dstdir/.resync-installed.XXXXXX" 2>/dev/null)"; then
-    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (staging failed)"); report "FAILED" "$RED" "$2" "cannot stage in $dstdir"; return
   fi
   if ! emit "$src" "$xform" >"$tmp" 2>/dev/null; then
     rm -f "$tmp"
@@ -753,39 +756,69 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
     report "FAILED" "$RED" "$2" "unsubstituted ${RENDER_LEAKED[*]}"; return
   fi
 
-  local existed=false detail=""
-  [[ -e "$dst" ]] && existed=true
-  if [[ "$existed" == true ]] && cmp -s "$tmp" "$dst"; then
-    if ! exec_bit_missing "$is_exec" "$dst"; then
-      rm -f "$tmp"
-      N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$2"
-      return
-    fi
-    # Preserve the copy's permissions on the staged inode. Changing the
-    # installed inode directly would also change any consumer-local hard links.
-    if ! cp -p "$dst" "$tmp" 2>/dev/null; then
-      rm -f "$tmp"
-      N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (copy failed)")
-      report "FAILED" "$RED" "$2" "cannot stage permission repair"; return
-    fi
-    detail="execute bit restored"
+  # ONE comparison for both modes (repo#1666), so a preview and the apply it
+  # previews cannot decide differently about the same file. cmp has three
+  # answers and each is its own outcome: 0 = the bytes match, which leaves the
+  # mode half of "in sync" (repo#1460) to check; 1 = the bytes differ; anything
+  # else = cmp could not read one side. That last answer is not drift: counting
+  # it as "different" reported a copy that was never compared as `would sync`
+  # and then replaced it.
+  local existed=false mode_only=false detail=""
+  if [[ -e "$dst" ]]; then
+    existed=true
+    cmp -s "$tmp" "$dst"
+    case $? in
+      0)
+        if ! exec_bit_missing "$is_exec" "$dst"; then
+          rm -f "$tmp"
+          N_UNCHANGED=$((N_UNCHANGED + 1)); report "unchanged" "" "$2"
+          return
+        fi
+        mode_only=true
+        ;;
+      1) ;;
+      *)
+        rm -f "$tmp"
+        N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (compare failed)")
+        report "FAILED" "$RED" "$2" "cannot compare with the installed copy"; return
+        ;;
+    esac
   fi
 
-  # chmod can return success without making the file executable (for example
-  # under umask 0111 or on a noexec mount). Verify before publishing the copy.
-  if [[ "$is_exec" == 1 ]] && { ! chmod +x "$tmp" 2>/dev/null || exec_bit_missing "$is_exec" "$tmp"; }; then
-    rm -f "$tmp"
-    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (not executable)")
-    report "FAILED" "$RED" "$2" "cannot make executable"; return
-  fi
-  if ! mv -f "$tmp" "$dst" 2>/dev/null; then
-    rm -f "$tmp"
-    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (rename failed)"); report "FAILED" "$RED" "$2" "cannot replace"; return
+  # The permission repair and the rename are the writes, so only apply runs
+  # them. A preview has its answer already and differs only in the wording.
+  local verb_add="added" verb_sync="synced"
+  if [[ "$DRY_RUN" == true ]]; then
+    verb_add="would add"; verb_sync="would sync"
+    [[ "$mode_only" == true ]] && detail="execute bit missing"
+  else
+    if [[ "$mode_only" == true ]]; then
+      # Preserve the copy's permissions on the staged inode. Changing the
+      # installed inode directly would also change any consumer-local hard links.
+      if ! cp -p "$dst" "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (copy failed)")
+        report "FAILED" "$RED" "$2" "cannot stage permission repair"; return
+      fi
+      detail="execute bit restored"
+    fi
+
+    # chmod can return success without making the file executable (for example
+    # under umask 0111 or on a noexec mount). Verify before publishing the copy.
+    if [[ "$is_exec" == 1 ]] && { ! chmod +x "$tmp" 2>/dev/null || exec_bit_missing "$is_exec" "$tmp"; }; then
+      rm -f "$tmp"
+      N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (not executable)")
+      report "FAILED" "$RED" "$2" "cannot make executable"; return
+    fi
+    if ! mv -f "$tmp" "$dst" 2>/dev/null; then
+      rm -f "$tmp"
+      N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (rename failed)"); report "FAILED" "$RED" "$2" "cannot replace"; return
+    fi
   fi
   if [[ "$existed" == true ]]; then
-    N_UPDATED=$((N_UPDATED + 1)); report "synced" "$GREEN" "$2" "$detail"
+    N_UPDATED=$((N_UPDATED + 1)); report "$verb_sync" "$GREEN" "$2" "$detail"
   else
-    N_CREATED=$((N_CREATED + 1)); report "added" "$GREEN" "$2"
+    N_CREATED=$((N_CREATED + 1)); report "$verb_add" "$GREEN" "$2"
   fi
 }
 

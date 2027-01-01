@@ -228,6 +228,169 @@ run_resync "$TGT" --dry-run
 assert_eq "dry-run after apply exits 0 (in sync)" "0" "$RS_RC"
 
 # ---------------------------------------------------------------------------
+# repo#1666: a destination that cannot be compared is a per-file error in BOTH
+# modes, not drift. A directory standing where a generated file belongs used to
+# read as `would sync` in a preview (exit 2) and as `synced` in apply (exit 0):
+# `mv` moved the staged file INTO the directory, both version records advanced,
+# and the skill was still missing — with one more hidden staging file left
+# behind on every run. A `cmp` that could not answer counted as "different" in
+# the same way, so a copy that was never compared was replaced.
+echo ""
+echo "-- a destination that cannot be compared fails in both modes and nothing is written (#1666) --"
+NRTGT="$SCRATCH/tgt-not-regular"
+new_target "$NRTGT"
+do_install "$SRC" "$NRTGT" --skills=help
+NR_SKILL_REL=".agents/skills/repo-help/SKILL.md"
+NR_SKILL="$NRTGT/$NR_SKILL_REL"
+NR_CMD_REL=".claude/commands/repo/help.md"
+NR_CMD="$NRTGT/$NR_CMD_REL"
+NR_SOURCE_VERSION="$(cat "$SRC/VERSION")"
+
+# Both version records, space-joined: a run that wrongly counts itself clean
+# re-stamps them, so setting them back first makes that visible.
+nr_versions() {
+    local m out=""
+    for m in .claude/skills/repo/install-metadata.json .agents/skills/repo/install-metadata.json; do
+        out+="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$NRTGT/$m") "
+    done
+    printf '%s\n' "${out% }"
+}
+nr_age_versions() {
+    local m
+    for m in .claude/skills/repo/install-metadata.json .agents/skills/repo/install-metadata.json; do
+        sed 's/"version": *"[^"]*"/"version": "0.0.1"/' "$NRTGT/$m" >"$NRTGT/$m.new" && mv "$NRTGT/$m.new" "$NRTGT/$m"
+    done
+}
+# Every staging file a run left anywhere in the target (apply stages beside the
+# destination, so a stray one is named `.resync-installed.*`).
+nr_staging_files() { find "$NRTGT" -name '.resync-installed.*' | LC_ALL=C sort; }
+
+assert_file "not regular: the per-command Codex skill is installed (fixture precondition)" "$NR_SKILL"
+assert_file "not regular: the command file is installed (fixture precondition)" "$NR_CMD"
+run_resync "$NRTGT" --dry-run
+assert_eq "not regular: the fixture starts in sync" "0" "$RS_RC"
+
+# --- a directory where the generated skill file belongs --------------------
+mv "$NR_SKILL" "$SCRATCH/not-regular-skill.aside"
+mkdir "$NR_SKILL"
+printf 'local note\n' >"$NR_SKILL/note.txt"
+nr_age_versions
+assert_eq "not regular: both version records start at 0.0.1" "0.0.1 0.0.1" "$(nr_versions)"
+
+NR_BEFORE="$(tree_fingerprint "$NRTGT")"
+run_resync "$NRTGT" --dry-run
+assert_eq "not regular (directory): dry-run exits 1, not 2" "1" "$RS_RC"
+assert_contains "not regular (directory): dry-run reports the path FAILED" "$RS_OUT" "FAILED    $NR_SKILL_REL"
+assert_contains "not regular (directory): dry-run says what blocks it" "$RS_OUT" "destination is a directory"
+assert_not_contains "not regular (directory): dry-run does not offer to sync it" "$RS_OUT" "would sync $NR_SKILL_REL"
+assert_contains "not regular (directory): dry-run counts the failure" "$RS_OUT" "1 FAILED"
+assert_eq "not regular (directory): dry-run left the whole tree untouched" \
+    "$NR_BEFORE" "$(tree_fingerprint "$NRTGT")"
+
+# --quiet is what a fleet-wide driver reads: the blocked path is still named.
+run_resync "$NRTGT" --dry-run --quiet
+assert_eq "not regular (directory): a quiet dry-run exits 1" "1" "$RS_RC"
+assert_contains "not regular (directory): a quiet dry-run still names the blocked path" "$RS_OUT" "$NR_SKILL_REL"
+
+# Twice: the old apply was "successful" every time, one more staging file each.
+for _nr_run in first second; do
+    run_resync "$NRTGT"
+    assert_eq "not regular (directory): the $_nr_run apply exits 1" "1" "$RS_RC"
+    assert_contains "not regular (directory): the $_nr_run apply reports the path FAILED" \
+        "$RS_OUT" "FAILED    $NR_SKILL_REL"
+    assert_contains "not regular (directory): the $_nr_run apply is reported as partial" "$RS_OUT" "PARTIAL resync"
+    assert_contains "not regular (directory): the $_nr_run apply counts the failure" "$RS_OUT" "1 FAILED"
+    assert_not_contains "not regular (directory): the $_nr_run apply does not claim a sync" \
+        "$RS_OUT" "synced    $NR_SKILL_REL"
+    assert_eq "not regular (directory): the $_nr_run apply left no staging file behind" "" "$(nr_staging_files)"
+    assert_eq "not regular (directory): after the $_nr_run apply the directory holds only the note" \
+        "note.txt" "$(ls -1A "$NR_SKILL")"
+    assert_eq "not regular (directory): after the $_nr_run apply the note is unchanged" \
+        "local note" "$(cat "$NR_SKILL/note.txt")"
+    assert_eq "not regular (directory): the $_nr_run apply advanced neither version record" \
+        "0.0.1 0.0.1" "$(nr_versions)"
+    assert_eq "not regular (directory): the $_nr_run apply left the whole tree untouched" \
+        "$NR_BEFORE" "$(tree_fingerprint "$NRTGT")"
+done
+
+# Moving the directory aside is the whole fix: the file is one addition, the
+# run is clean, and only then do the version records move.
+mv "$NR_SKILL" "$SCRATCH/not-regular-dir.aside"
+run_resync "$NRTGT" --dry-run
+assert_eq "not regular (directory): with the directory moved aside, dry-run exits 2" "2" "$RS_RC"
+assert_contains "not regular (directory): with the directory moved aside, dry-run names the addition" \
+    "$RS_OUT" "would add $NR_SKILL_REL"
+run_resync "$NRTGT"
+assert_eq "not regular (directory): with the directory moved aside, apply exits 0" "0" "$RS_RC"
+assert_contains "not regular (directory): apply adds the skill file" "$RS_OUT" "added     $NR_SKILL_REL"
+assert_contains "not regular (directory): the addition is the only write" "$RS_OUT" "0 synced, 1 added"
+cmp -s "$SCRATCH/not-regular-skill.aside" "$NR_SKILL"
+assert_eq "not regular (directory): the added skill file is the one install.sh wrote" "0" "$?"
+assert_eq "not regular (directory): the directory moved aside still holds only the note" \
+    "note.txt" "$(ls -1A "$SCRATCH/not-regular-dir.aside")"
+assert_eq "not regular (directory): the clean apply advanced both version records" \
+    "$NR_SOURCE_VERSION $NR_SOURCE_VERSION" "$(nr_versions)"
+run_resync "$NRTGT" --dry-run
+assert_eq "not regular (directory): the preview after the repair is clean" "0" "$RS_RC"
+
+# --- a comparison that cannot answer ---------------------------------------
+# cmp exits 0 (same), 1 (different) or above 1 (it could not read one side).
+# The wrapper gives the third answer for one UNCHANGED file and delegates every
+# other call, so the only thing that can differ between the two modes is how
+# they read that status.
+NR_BIN="$SCRATCH/not-regular-bin"
+mkdir -p "$NR_BIN"
+# The generated wrapper expands its own positional arguments.
+# shellcheck disable=SC2016
+printf '%s\n' '#!/usr/bin/env bash' \
+    'for _arg in "$@"; do case "$_arg" in */.claude/commands/repo/help.md) exit 2 ;; esac; done' \
+    "exec '$(command -v cmp)' \"\$@\"" >"$NR_BIN/cmp"
+chmod +x "$NR_BIN/cmp"
+nr_run_refused_cmp() {  # [resync args...] — run_resync with the wrapper ahead of cmp
+    RS_OUT="$( cd "$NRTGT" && HOME="$FAKE_HOME" PATH="$NR_BIN:$PATH" bash "$RESYNC_SRC" "$@" 2>&1 )"
+    RS_RC=$?
+}
+# The inode, not only the bytes: replacing an unchanged file with an identical
+# copy is still a write the comparison never licensed.
+nr_inode() { stat -c '%i' "$1" 2>/dev/null || stat -f '%i' "$1"; }
+
+nr_age_versions
+NR_BEFORE="$(tree_fingerprint "$NRTGT")"
+NR_CMD_INODE="$(nr_inode "$NR_CMD")"
+
+nr_run_refused_cmp --dry-run
+assert_eq "not regular (cmp error): dry-run exits 1, not 2" "1" "$RS_RC"
+assert_contains "not regular (cmp error): dry-run reports the file FAILED" "$RS_OUT" "FAILED    $NR_CMD_REL"
+assert_contains "not regular (cmp error): dry-run says it could not compare" "$RS_OUT" "cannot compare"
+assert_not_contains "not regular (cmp error): dry-run does not call the file drift" "$RS_OUT" "would sync $NR_CMD_REL"
+assert_contains "not regular (cmp error): dry-run counts the failure" "$RS_OUT" "1 FAILED"
+assert_eq "not regular (cmp error): dry-run left the whole tree untouched" \
+    "$NR_BEFORE" "$(tree_fingerprint "$NRTGT")"
+
+for _nr_run in first second; do
+    nr_run_refused_cmp
+    assert_eq "not regular (cmp error): the $_nr_run apply exits 1" "1" "$RS_RC"
+    assert_contains "not regular (cmp error): the $_nr_run apply reports the file FAILED" \
+        "$RS_OUT" "FAILED    $NR_CMD_REL"
+    assert_contains "not regular (cmp error): the $_nr_run apply counts the failure" "$RS_OUT" "1 FAILED"
+    assert_not_contains "not regular (cmp error): the $_nr_run apply does not claim a sync" \
+        "$RS_OUT" "synced    $NR_CMD_REL"
+    assert_eq "not regular (cmp error): the $_nr_run apply left no staging file behind" "" "$(nr_staging_files)"
+    assert_eq "not regular (cmp error): the $_nr_run apply did not replace the file" \
+        "$NR_CMD_INODE" "$(nr_inode "$NR_CMD")"
+    assert_eq "not regular (cmp error): the $_nr_run apply advanced neither version record" \
+        "0.0.1 0.0.1" "$(nr_versions)"
+    assert_eq "not regular (cmp error): the $_nr_run apply left the whole tree untouched" \
+        "$NR_BEFORE" "$(tree_fingerprint "$NRTGT")"
+done
+
+# The same tree under the real cmp: the file was unchanged all along.
+run_resync "$NRTGT" --dry-run
+assert_eq "not regular (cmp error): the same tree is in sync once cmp can answer" "0" "$RS_RC"
+assert_contains "not regular (cmp error): the refused file is reported unchanged once cmp can answer" \
+    "$RS_OUT" "unchanged $NR_CMD_REL"
+
+# ---------------------------------------------------------------------------
 echo ""
 echo "-- a deleted or edited reference guide is restored on both surfaces (repo#1305) --"
 # skills/repo/references/*.md ships to the Claude and the Codex surface, and
