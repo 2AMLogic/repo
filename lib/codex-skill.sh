@@ -192,15 +192,27 @@ codex_skill_render() {
 # Migrate flat command procedures from the old umbrella. Run the reporter
 # (<pinned|removed> <target-relative-path>) in the caller's shell so pin hits
 # and counts survive. Only remove the parent if all its children can go.
+# <caller-handles-guides>=true (fifth argument) marks a caller that plans,
+# pins and reports every current guide itself (install.sh's guide loop, the
+# resync plan); the migration then leaves those guides to it rather than
+# reporting the same pin a second time. Opt-in: an older installed updater
+# sources this library without planning the guides, and this report is its
+# only one, so an unconditional skip would call its live pin dead.
 codex_migrate_unpinned_references() {
-  local root="$1" dry="$2" report_path="$3" keep="${4:-}"
-  local references="${root:?}/$CODEX_REFERENCES_REL" entry rel retained=false failed=0
+  local root="$1" dry="$2" report_path="$3" keep="${4:-}" caller_handles_guides="${5:-}"
+  local references="${root:?}/$CODEX_REFERENCES_REL" entry rel name retained=false failed=0
   [[ -d "$references" && ! -L "$references" ]] || return 0
   codex_skill_is_managed "$root/$CODEX_SKILL_REL/SKILL.md" || return 0
 
   for entry in "$references"/* "$references"/.[!.]* "$references"/..?*; do
     [[ -e "$entry" || -L "$entry" ]] || continue
     rel="${entry#"$root"/}"
+    name="${entry##*/}"
+    if [[ "$caller_handles_guides" == true && "$name" == *.md && "$name" != .* ]] &&
+       [[ -n "${SOURCE_ROOT:-}" && -f "$SOURCE_ROOT/skills/repo/references/$name" ]]; then
+      retained=true
+      continue
+    fi
     if [[ -n "${RESYNC_IGNORE_FILE:-}" ]] && resync_ignore_is_pinned "$rel"; then
       "$report_path" pinned "$rel"
       retained=true

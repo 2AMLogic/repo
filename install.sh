@@ -1938,7 +1938,7 @@ if [[ "$DRY_RUN" == true ]]; then
     _dry_guard=true
     if [[ "$GUARD_POLICY" == disabled ]] || existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then _dry_guard=false; fi
     configure_copy_agents_hooks "$_dry_guard"
-    codex_migrate_unpinned_references "$TARGET" true report_legacy_reference
+    codex_migrate_unpinned_references "$TARGET" true report_legacy_reference "" true
   fi
   if [[ "$CODEX_MANAGED" != true ]]; then
     clear_agents_wiring
@@ -2585,7 +2585,7 @@ elif codex_target_is_foreign; then
   warning "skill and re-run to install the Codex surface too, or pass --no-codex to silence this."
 else
   # Check the existing umbrella's marker before installation can create one.
-  codex_migrate_unpinned_references "$TARGET" false report_legacy_reference ||
+  codex_migrate_unpinned_references "$TARGET" false report_legacy_reference "" true ||
     error "Could not finish migrating $CODEX_REFERENCES_REL. Fix the reported paths and re-run the installer."
   mkdir -p "$TARGET/$CODEX_SKILL_REL"
   # Not an install_file() call (it is generated, never symlinked), so the C10 pin
