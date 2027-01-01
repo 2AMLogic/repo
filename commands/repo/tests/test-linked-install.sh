@@ -1324,6 +1324,25 @@ assert_eq "linked, sparse root: apply adds both rules" \
     $'.claude/skills/repo/.install-local.json\n.agents/skills/repo/.install-local.json' \
     "$(grep -Ev '^(#|$)' "$LINK_SPARSE/.gitignore")"
 
+# The link preview probes the same ignore rules. In a partial clone it must not
+# fetch the ones it lacks, and says which lines that leaves open.
+LINK_PARTIAL="$SCRATCH/linked-partial"; new_target "$LINK_PARTIAL-origin"
+mkdir -p "$LINK_PARTIAL-origin/src" "$LINK_PARTIAL-origin/.claude"
+echo doc >"$LINK_PARTIAL-origin/src/doc.md"
+echo 'commands/' >"$LINK_PARTIAL-origin/.claude/.gitignore"
+git -C "$LINK_PARTIAL-origin" add -f src .claude
+git -C "$LINK_PARTIAL-origin" commit -qm fixture
+git -C "$LINK_PARTIAL-origin" config uploadpack.allowFilter true
+git clone -q --no-checkout --filter=blob:none "file://$LINK_PARTIAL-origin" "$LINK_PARTIAL" 2>/dev/null
+git -C "$LINK_PARTIAL" sparse-checkout set --no-cone /src/
+git -C "$LINK_PARTIAL" checkout -q 2>/dev/null
+assert_eq "linked, partial clone: the ignore file is only in the index" "S .claude/.gitignore" "$(git -C "$LINK_PARTIAL" ls-files -t .claude)"
+LP_BEFORE="$(tree_fingerprint "$LINK_PARTIAL")"
+link_install "$LINK_PARTIAL" --link --root "$ROOT" -y --dry-run
+assert_eq "linked, partial clone: preview succeeds" "0" "$LINK_RC"
+assert_eq "linked, partial clone: preview fetches nothing into the target" "$LP_BEFORE" "$(tree_fingerprint "$LINK_PARTIAL")"
+assert_contains "linked, partial clone: preview says the CLAUDE.md line may change" "$LINK_OUT" "this partial clone lacks some .gitignore data"
+
 # Switching linked -> copy is a plain copy install, and leaves no link behind.
 link_install "$CG" --link --root "$ROOT" -y --no-guard >/dev/null 2>&1
 # Git cannot probe below the links until apply removes them. A broader rule

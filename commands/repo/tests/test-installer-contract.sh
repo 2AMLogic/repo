@@ -441,6 +441,76 @@ check_ignore_preview "$C4_ROOT"
 C4_BAD_GIT="$SCRATCH/unusable-git"; mkdir -p "$C4_BAD_GIT/.git"
 check_ignore_preview "$C4_BAD_GIT"
 
+# Without a readable index apply cannot untrack the sidecar, but still adds its
+# rule. The preview must list that rule instead of failing to copy the index.
+C4_UNREADABLE="$SCRATCH/unreadable-index"; new_target "$C4_UNREADABLE"
+track_ignored_sidecar "$C4_UNREADABLE"
+chmod 000 "$C4_UNREADABLE/.git/index"
+if [[ -r "$C4_UNREADABLE/.git/index" ]]; then
+    skip "unreadable-index" "this user can still read the file"
+else
+    C4_PLAN="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --skills=help --no-codex --dry-run "$C4_UNREADABLE" 2>&1)"
+    assert_eq "unreadable-index: preview succeeds" "0" "$?"
+    assert_contains "unreadable-index: preview lists the sidecar rule" "$C4_PLAN" \
+        "  $C4_UNREADABLE/.gitignore ($C4_SIDECAR_REL entry)"
+fi
+chmod 644 "$C4_UNREADABLE/.git/index"
+
+# In a sparse partial clone, an ignore file can be missing from both the
+# worktree and the object store. Git would fetch it to answer a probe, which
+# writes a pack into the consumer. The preview must leave the rule open instead.
+FETCH_CONDITION="if the path is not ignored after fetching missing Git objects"
+partial_clone() {  # <target> <ignore file> <its rule>
+    local origin="$1-origin"
+    new_target "$origin"
+    mkdir -p "$origin/src" "$(dirname "$origin/$2")"
+    echo doc >"$origin/src/doc.md"
+    echo "$3" >"$origin/$2"
+    git -C "$origin" add -f src "$2"
+    git -C "$origin" -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
+    git -C "$origin" config uploadpack.allowFilter true
+    git clone -q --no-checkout --filter=blob:none "file://$origin" "$1" 2>/dev/null
+    git -C "$1" sparse-checkout set --no-cone /src/
+    git -C "$1" checkout -q 2>/dev/null
+    assert_eq "${1##*/}: $2 is only in the index" "S $2" "$(git -C "$1" ls-files -t -- "$2")"
+    assert_contains "${1##*/}: its object is missing" \
+        "$(git -C "$1" rev-list --objects --missing=print HEAD)" "?$(git -C "$origin" rev-parse "HEAD:$2")"
+}
+check_partial_preview() {  # <target> <expected root entries> [install flags...]
+    local target="$1" expected="$2" before
+    shift 2
+    before="$(tree_fingerprint "$target")"
+    C4_PLAN="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --skills=help "$@" --dry-run "$target" 2>&1)"
+    assert_eq "${target##*/}: preview succeeds" "0" "$?"
+    assert_eq "${target##*/}: preview fetches nothing into the target" "$before" "$(tree_fingerprint "$target")"
+    assert_eq "${target##*/}: only the unanswered rules are conditional" \
+        "  $target/.gitignore ($expected)" "$(grep -F "  $target/.gitignore" <<<"$C4_PLAN")"
+}
+C4_CODEX_SIDECAR=.agents/skills/repo/.install-local.json
+C4_PARTIAL="$SCRATCH/partial-claude"
+partial_clone "$C4_PARTIAL" .claude/skills/.gitignore '*.json'
+check_partial_preview "$C4_PARTIAL" "$C4_SIDECAR_REL entry $FETCH_CONDITION" --no-codex
+# Apply may fetch. Here the fetched rule covers the sidecar.
+HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --skills=help --no-codex "$C4_PARTIAL" >/dev/null 2>&1 </dev/null
+assert_eq "partial-claude: apply succeeds" "0" "$?"
+if [[ ! -e "$C4_PARTIAL/.gitignore" ]]; then ok "partial-claude: apply adds no root rule"; else no "partial-claude: apply adds no root rule" "$(cat "$C4_PARTIAL/.gitignore")"; fi
+
+partial_clone "$SCRATCH/partial-codex" .agents/skills/.gitignore '*.json'
+check_partial_preview "$SCRATCH/partial-codex" \
+    "$C4_SIDECAR_REL entry + $C4_CODEX_SIDECAR entry $FETCH_CONDITION"
+partial_clone "$SCRATCH/partial-binary" .claude/skills/repo/bin/.gitignore loom-guard
+check_partial_preview "$SCRATCH/partial-binary" \
+    "$C4_SIDECAR_REL entry + .claude/skills/repo/bin/ entry if loom-guard installs and ${FETCH_CONDITION#if }" \
+    --no-codex --guard-engine=rust
+# Whether Claude's rule replaces the indexed root file also decides Codex's.
+partial_clone "$SCRATCH/partial-root" .gitignore "/$C4_CODEX_SIDECAR"
+check_partial_preview "$SCRATCH/partial-root" \
+    "$C4_SIDECAR_REL entry $FETCH_CONDITION + $C4_CODEX_SIDECAR entry $FETCH_CONDITION"
+# The CLAUDE.md line depends on the same kind of probe, so the preview says so.
+partial_clone "$SCRATCH/partial-pointer" .claude/commands/.gitignore '*.md'
+check_partial_preview "$SCRATCH/partial-pointer" "$C4_SIDECAR_REL entry" --no-codex
+assert_contains "partial-pointer: preview says the CLAUDE.md line may change" "$C4_PLAN" "this partial clone lacks some .gitignore data"
+
 C4_DISABLED="$SCRATCH/disabled-guard"; new_target "$C4_DISABLED"
 check_ignore_preview "$C4_DISABLED" --no-guard --guard-engine=rust
 [[ "$FAIL" == "$C4_IGNORE_FAIL" ]] || C4=no

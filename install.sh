@@ -167,12 +167,51 @@ source "$SOURCE_ROOT/lib/shell-wrapper.sh"
 
 claude_md_has_block() { [[ -f "$TARGET/CLAUDE.md" ]] && grep -qF "$MARKER_BEGIN" "$TARGET/CLAUDE.md"; }
 
+# Apply changes the index and the root .gitignore between its probes. Dry run
+# makes the same index changes to a private copy, so Git answers each probe as
+# it will during apply. Ignore probes still need the target's working files.
+# Converting the copy to a sparse index can need objects that no probe does.
+PREVIEW_DIR=""
+target_git() {
+  if [[ -n "$PREVIEW_DIR" ]]; then
+    GIT_INDEX_FILE="$PREVIEW_DIR/index" git -C "$TARGET" -c index.sparse=false "$@"
+  else
+    git -C "$TARGET" "$@"
+  fi
+}
+
+# A partial clone can lack the blob of an ignore file that a sparse checkout
+# keeps out of the worktree. Git normally fetches it into the consumer's object
+# store. Dry run blocks that, so record when Git needed an object it lacks.
+# Older Git only reports this on stderr and still exits 0 or 1.
+MISSING_OBJECTS=false
+quiet_git() {  # <command or function that runs Git> [args...]
+  if [[ "$DRY_RUN" != true ]]; then
+    "$@" >/dev/null 2>&1 || return
+    return 0
+  fi
+  local errors status=0
+  errors="$(export LC_ALL=C; "$@" 2>&1 >/dev/null)" || status=$?
+  case "$errors" in
+    *"lazy fetching disabled"* | *"from promisor remote"* | *"transport '"*"' not allowed"*) MISSING_OBJECTS=true ;;
+  esac
+  return "$status"
+}
+
+# True when Git ignores at least one of the paths.
+target_ignores() { quiet_git target_git check-ignore -- "$@"; }
+
+# Rules report missing objects themselves. This covers the other probes.
+report_missing_objects() {
+  [[ "$MISSING_OBJECTS" == true ]] || return 0
+  echo "  (this partial clone lacks some .gitignore data, which a dry run does not fetch —"
+  echo "   the CLAUDE.md, AGENTS.md and .agents/ lines above may differ on install)"
+}
+
 # The CLAUDE.md pointer advertises commands, even when skills/ is ignored.
 # Probe a command file so Git resolves directory negations and file-only rules
 # the same way during copy preview and apply.
-dest_is_gitignored() {
-  git -C "$TARGET" check-ignore -q .claude/commands/repo/help.md 2>/dev/null
-}
+dest_is_gitignored() { target_ignores .claude/commands/repo/help.md; }
 
 # A pointer block committed by an earlier install goes permanently stale once
 # the destination becomes gitignored (or dev-symlinked): every later install
@@ -1000,7 +1039,7 @@ linked_write_claude_md_block() {
 
 agents_pointer_visible() {
   [[ -f "$TARGET/AGENTS.md" && ! -L "$TARGET/AGENTS.md" && ! "$TARGET/CLAUDE.md" -ef "$TARGET/AGENTS.md" ]] &&
-    ! git -C "$TARGET" check-ignore -q "$1" 2>/dev/null
+    ! target_ignores "$1"
 }
 
 linked_write_agents_md_block() {
@@ -1234,7 +1273,7 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
       echo "  (switching copy → linked: removes the copied .claude/commands/repo/, .claude/skills/repo/, $CODEX_SKILL_REL/ and the managed $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ directories and their copy-mode settings.json entries; moves config.json and logs/ to .repo/)"
     fi
-    if git -C "$TARGET" check-ignore -q .claude/commands/repo 2>/dev/null; then
+    if target_ignores .claude/commands/repo; then
       echo "  $TARGET/CLAUDE.md (pointer skipped — install destination is gitignored)"
     else
       echo "  $TARGET/CLAUDE.md (marker-bounded REPO-SKILLS block; states no version)"
@@ -1256,6 +1295,7 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
       fi
       clear_agents_wiring
     fi
+    report_missing_objects
     exit 0
   fi
 
@@ -1415,6 +1455,21 @@ if [[ "$TARGET" == "$SOURCE_ROOT" && "$DEV" != true ]]; then
   error "Refusing to install into the repo-skills source repo itself (use --dev to dogfood via symlinks)"
 fi
 
+# Even read-only Git commands can write to the consumer: check-ignore launches
+# its filesystem monitor and fetches objects a partial clone lacks. Turn both
+# off for the whole dry run. Git before 2.45 may not know GIT_NO_LAZY_FETCH, so
+# allow no transport either. Append to any Git config the caller supplied (for
+# example, core.excludesFile).
+if [[ "$DRY_RUN" == true ]]; then
+  export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=""
+  _git_config_count="${GIT_CONFIG_COUNT:-0}"
+  if [[ "$_git_config_count" =~ ^[0-9]+$ ]]; then
+    _slot=$((10#$_git_config_count))
+    export "GIT_CONFIG_KEY_$_slot=core.fsmonitor" "GIT_CONFIG_VALUE_$_slot=false"
+    export GIT_CONFIG_COUNT=$((_slot + 1))
+  fi
+fi
+
 if [[ ! -d "$TARGET/.git" ]] && ! git -C "$TARGET" rev-parse --git-dir >/dev/null 2>&1; then
   warning "$TARGET is not a git repository"
   confirm "Install anyway? [y/N] " N || { info "Installation cancelled"; exit 0; }
@@ -1555,7 +1610,7 @@ clear_agents_hooks() {
 # to an ignored file, or protect a new file before writing any commands to it.
 prepare_local_agents_hooks() {
   local hooks="$TARGET/.agents/hooks.json" ignore="$TARGET/.agents/.gitignore"
-  git -C "$TARGET" check-ignore -q .agents/hooks.json 2>/dev/null && return 0
+  target_ignores .agents/hooks.json && return 0
 
   # Preserve a shared config (including untracked consumer entries) and any
   # existing .agents/.gitignore. Only create our private pair on unused paths.
@@ -1582,7 +1637,7 @@ configure_copy_agents_hooks() {
   if agents_hooks_skip_symlink "$hooks"; then return 0; fi
   local -a scripts=("$AGY_HANDOFF_INSTALL_REL" "$AGY_BRIDGE_INSTALL_REL" "$SESSIONSTART_HOOK_INSTALL_REL")
   if [[ "$guard" == true ]]; then scripts+=("$HOOK_INSTALL_REL"); fi
-  if [[ "$DEV" == true ]] || git -C "$TARGET" check-ignore -- "${scripts[@]}" >/dev/null 2>&1; then
+  if [[ "$DEV" == true ]] || target_ignores "${scripts[@]}"; then
     sharing=local
     if ! prepare_local_agents_hooks; then
       warning "Skipping local Antigravity hooks in shareable .agents/hooks.json. To share the hooks, use a copy install with trackable hook scripts. For private hooks, Git must ignore .agents/hooks.json."
@@ -1861,21 +1916,11 @@ fi
 
 SIDECAR_PATH=".claude/skills/repo/.install-local.json"
 GITIGNORE_PREVIEW=""
-PREVIEW_DIR=""
 PREVIEW_GIT_DIR=""
 PREVIEW_PREFIX=""
-ROOT_IGNORE_UNRESOLVED=false
-
-# Apply changes the index and the root .gitignore between its probes. Dry run
-# makes the same index changes to a private copy, so Git answers each probe as
-# it will during apply. Ignore probes still need the target's working files.
-target_git() {
-  if [[ -n "$PREVIEW_DIR" ]]; then
-    GIT_INDEX_FILE="$PREVIEW_DIR/index" git -C "$TARGET" "$@"
-  else
-    git -C "$TARGET" "$@"
-  fi
-}
+FETCH_CONDITION="the path is not ignored after fetching missing Git objects"
+# Set when dry run cannot tell which index or root .gitignore later probes see.
+LATER_RULES_CONDITION=""
 
 # Rewriting even a private index can run clean filters on working files.
 # Run writes from an empty worktree (git rm --cached also looks in its cwd),
@@ -1897,7 +1942,7 @@ edit_target_index() {  # <target-relative path> <git command and options...>
 
 # Git refuses this for a path outside the sparse checkout.
 untrack_sidecar() {
-  edit_target_index "$SIDECAR_PATH" rm --cached --quiet --force 2>/dev/null
+  quiet_git edit_target_index "$SIDECAR_PATH" rm --cached --quiet --force
 }
 
 start_ignore_preview() {
@@ -1909,7 +1954,8 @@ start_ignore_preview() {
     index="$(git -C "$TARGET" rev-parse --git-path index 2>/dev/null)" || return 0
     [[ "$index" == /* ]] || index="$TARGET/$index"
   fi
-  [[ -f "$index" ]] || return 0
+  # Without a readable index, apply cannot untrack anything either.
+  [[ -f "$index" && -r "$index" ]] || return 0
   PREVIEW_GIT_DIR="$(git -C "$TARGET" rev-parse --absolute-git-dir)"
   PREVIEW_PREFIX="$(git -C "$TARGET" rev-parse --show-prefix)"
   dir="$(mktemp -d)" || error "could not create a directory for the preview index"
@@ -1921,14 +1967,14 @@ start_ignore_preview() {
   # If apply cannot lock the index, keep the sidecar tracked. We may still
   # need the private index to model a later root .gitignore write.
   if [[ -e "$index.lock" || -L "$index.lock" || ! -w "${index%/*}" || ! -x "${index%/*}" ]] \
-    || ! target_git ls-files --error-unmatch -- "$SIDECAR_PATH" >/dev/null 2>&1; then
+    || ! quiet_git target_git ls-files --error-unmatch -- "$SIDECAR_PATH"; then
     return 0
   fi
   # Apply writes the sidecar before untracking it. In a sparse checkout, Git
   # normally clears the skip-worktree flag of a file it finds on disk.
   if [[ "$(git -C "$TARGET" config --bool core.sparseCheckout)" == true \
     && "$(git -C "$TARGET" config --bool sparse.expectFilesOutsideOfPatterns)" != true ]]; then
-    edit_target_index "$SIDECAR_PATH" update-index --no-skip-worktree 2>/dev/null || true
+    quiet_git edit_target_index "$SIDECAR_PATH" update-index --no-skip-worktree || true
   fi
   untrack_sidecar || true
 }
@@ -1937,14 +1983,15 @@ start_ignore_preview() {
 # reading the copy a sparse checkout keeps in the index.
 preview_root_ignore_write() {  # <condition, empty if the rule is certain>
   local file="$TARGET/.gitignore"
-  if [[ -z "$PREVIEW_DIR" || -e "$file" || -L "$file" ]] \
-    || ! target_git ls-files --error-unmatch -- .gitignore >/dev/null 2>&1; then
-    return 0
-  fi
-  if [[ -n "$1" ]]; then
-    ROOT_IGNORE_UNRESOLVED=true
-  else
-    edit_target_index .gitignore update-index --force-remove
+  if [[ -z "$PREVIEW_DIR" || -e "$file" || -L "$file" ]]; then return 0; fi
+  if quiet_git target_git ls-files --error-unmatch -- .gitignore; then
+    if [[ -n "$1" ]]; then
+      LATER_RULES_CONDITION="$1"
+    else
+      edit_target_index .gitignore update-index --force-remove
+    fi
+  elif [[ "$MISSING_OBJECTS" == true ]]; then
+    LATER_RULES_CONDITION="$FETCH_CONDITION"
   fi
 }
 
@@ -1957,15 +2004,20 @@ install_ignore_rule() {  # <rule> <ownership comment> [path to probe]
 
   if [[ -n "$probe" ]]; then
     local status=0
-    target_git check-ignore -q "$probe" 2>/dev/null || status=$?
-    # Git cannot look through a link. Apply probes again after removing it, and
-    # that answer can also decide whether the indexed root file still counts.
-    if [[ "$ROOT_IGNORE_UNRESOLVED" == true ]] \
-      || [[ "$status" == 128 && "$DRY_RUN" == true && "$TARGET_IS_LINKED" == true ]]; then
+    target_ignores "$probe" || status=$?
+    # Git cannot look through a link, or read a rule whose object is missing.
+    # Apply probes again once it can, and that answer can also decide whether
+    # the indexed root file still counts for later rules.
+    if [[ -n "$LATER_RULES_CONDITION" ]]; then
+      condition="$LATER_RULES_CONDITION"
+    elif [[ "$status" == 128 && "$DRY_RUN" == true && "$TARGET_IS_LINKED" == true ]]; then
       condition="the path is not ignored after unlinking"
+    elif [[ "$MISSING_OBJECTS" == true ]]; then
+      condition="$FETCH_CONDITION"
     elif [[ "$status" == 0 ]]; then
       return 0
     fi
+    MISSING_OBJECTS=false
   fi
 
   if [[ "$DRY_RUN" == true ]]; then
@@ -2024,15 +2076,6 @@ fi
 echo ""
 
 if [[ "$DRY_RUN" == true ]]; then
-  # Even check-ignore can launch the consumer's filesystem monitor before
-  # an index exists. Disable it for every probe in this plan, appending to
-  # any Git config the caller supplied (for example, core.excludesFile).
-  _git_config_count="${GIT_CONFIG_COUNT:-0}"
-  if [[ "$_git_config_count" =~ ^[0-9]+$ ]]; then
-    _slot=$((10#$_git_config_count))
-    export "GIT_CONFIG_KEY_$_slot=core.fsmonitor" "GIT_CONFIG_VALUE_$_slot=false"
-    export GIT_CONFIG_COUNT=$((_slot + 1))
-  fi
   [[ "$DEV" == true ]] && echo "Dev mode: files below are symlinks into $SOURCE_ROOT"
   echo "Template identity: {{REPO_OWNER}}=$REPO_OWNER {{REPO_NAME}}=$REPO_NAME"
   echo "Would write:"
@@ -2045,6 +2088,7 @@ if [[ "$DRY_RUN" == true ]]; then
   echo "  $TARGET/$SIDECAR_PATH (machine-local, gitignored)"
   # Dev rules are literal and need no probes.
   [[ "$DEV" == true ]] || start_ignore_preview
+  if [[ "$MISSING_OBJECTS" == true ]]; then LATER_RULES_CONDITION="$FETCH_CONDITION"; fi
   install_sidecar_ignore_rules
   if [[ "$GUARD_POLICY" == disabled ]]; then
     echo "  (guard policy: disabled via $GUARD_POLICY_REASON — guard-destructive.sh NOT copied or wired;"
@@ -2138,6 +2182,7 @@ if [[ "$DRY_RUN" == true ]]; then
       clear_agents_md_block
     fi
   fi
+  report_missing_objects
   _dry_run_retired="$(retire_installed_files "$TARGET" true "$CODEX_MANAGED" "$SOURCE_ROOT")"
   if [[ -n "$_dry_run_retired" ]]; then
     echo "Would remove (retired by this tool):"
