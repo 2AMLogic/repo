@@ -66,9 +66,12 @@ Before 0.9.0 this guard lacked Bash-tool write confinement and failed that probe
 
 ## Handoff notes at session start
 
-Installing Repo Skills also wires a **SessionStart hook** (`session-start-handoff.sh`). When `/repo:handoff` has left a note at `.claude/handoff.md`, the hook surfaces it as session context on startup and resume — path, age, a staleness warning once the note passes seven days, and the note itself: the full body inlined when it is small (at or under a 10 KB cap), or a header outline plus an oversize warning when it is larger — so a rolled session opens already knowing what the last one left behind. A note written from a linked worktree lives in the main checkout, so it survives the worktree's removal; from any worktree of that repository the hook reads it there.
+The **SessionStart hook** (`session-start-handoff.sh`) looks for an untracked, regular file at `.claude/handoff.md`. It skips tracked notes, symlinks at either path component, and notes inside a nested `.claude/` checkout. When you run `/repo:handoff` from a linked worktree, it saves the note in the main checkout so it survives worktree removal. The hook checks the current worktree first, then the main checkout.
 
-It is strictly read-only: it never writes or deletes the note (absorbing it and removing it is `/repo:handoff`'s own one-shot contract), it stays silent when no note exists, and it fails open, so a hook error can never block session start. It deliberately does not fire on `/clear`, which is not a process relaunch.
+- **Claude Code** receives the path and age on startup and resume, with a stale warning after seven days. By default, the hook includes the full note up to 10 KB. For larger notes it includes a heading outline and a size warning.
+- **Antigravity** receives the path and age through its SessionStart bridge. The bridge uses `REPO_HANDOFF_POINTER_ONLY=1` so the hook announces the note without opening it. The session can then read the file separately.
+
+The hook never writes or deletes the note. `/repo:handoff` handles removing it once the session has read it. Hook errors leave session startup uninterrupted. In Claude Code, `/clear` skips the hook.
 
 A note is repo-scoped, which makes "no note in this repo" and "no note anywhere" look identical at session start — and a real handoff has been lost that way, sitting unread in a sibling checkout. Setting `REPO_HANDOFF_SIBLING_ROOT` to the directory your checkouts live in opts into closing that gap: when the current repo has no note, the hook also reports which repos directly under that root do have one — **path and age only, never the body**, since a note is one-shot for the repo it belongs to. The scan is single-level, capped at 64 directories, writes nothing, and fails open to silence. Leave the variable unset and behavior is exactly as above.
 
@@ -304,6 +307,8 @@ The installer is designed to coexist with whatever already lives in the consumer
 - `.claude/skills/repo/` — the domain skill file plus install metadata
 - `.claude/skills/repo/hooks/guard-destructive.sh` — the PreToolUse guard hook (colocated under the skill dir; removed with it on uninstall). **Conditional**: skipped entirely when another destructive-command guard is already wired in `.claude/settings.json` (e.g. an existing Loom install) — the same coexistence check the `.claude/settings.json` bullet below describes decides both whether to wire the hook *and* whether to even copy the script, so a deferred install never ships a copy of the script nothing would run. The decision is recorded in `install-metadata.json`'s `guardHookInstalled` field so `resync-installed.sh` keeps respecting it on every later refresh. Also skipped (along with its `settings.json` entry) under an explicit `--no-guard` opt-out, persisted as `guardHook: "disabled"` — see "Opting out of the guard" above
 - `.claude/skills/repo/hooks/session-start-handoff.sh` — the SessionStart handoff-note hook (same colocation, same uninstall behavior)
+- `.claude/skills/repo/hooks/agy-handoff.sh` and `.claude/skills/repo/hooks/guard-agy-bridge.sh` — the Antigravity SessionStart entry point and hook bridge
+- `.agents/hooks.json` — when Antigravity hooks are enabled, the installer merges `repo-skills-handoff` for SessionStart and, if Repo Skills supplies the guard, `repo-skills-guard` for PreToolUse. It preserves unrelated entries.
 - `.claude/skills/repo/scripts/resync-installed.sh` — the consumer-side resync (see "Updating an existing install" above). Same colocation, removed with the skill dir on uninstall
 - `.claude/skills/repo/scripts/repo-scrub-forks.sh` — the `/repo:scrub --forks` fork-network sweep. Same colocation, removed with the skill dir on uninstall
 - `.claude/skills/repo/scripts/repo-optimize-ci.py` — the `/repo:optimize-ci` workflow audit (read-only GitHub calls). Same colocation, removed with the skill dir on uninstall
@@ -372,6 +377,8 @@ policies/                    Canonical organization preferences (Dependabot-firs
                              /repo:org-policy reads from GitHub — consumer-visible, not installed
 hooks/repo/guard-destructive.sh  PreToolUse guard hook installed to .claude/skills/repo/hooks/
 hooks/repo/session-start-handoff.sh  SessionStart handoff-note hook installed to the same place
+hooks/repo/agy-handoff.sh   Antigravity SessionStart entry point
+hooks/repo/guard-agy-bridge.sh  Antigravity bridge for SessionStart and PreToolUse
 hooks/repo/dispatch.sh     Version-independent, fail-closed hook entry point for the linked install
                              mode (install.sh --host / --link, INSTALLER-CONTRACT.md L1-L8)
 hooks/repo/tests/run.sh      Test entry point (bash, no framework needed): inline smoke cases
