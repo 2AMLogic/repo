@@ -214,9 +214,9 @@ fi
 # The tree's files are byte-identical to what copy mode ships from the same source.
 if cmp -s "$TREE/skills/repo/hooks/guard-destructive.sh" "$GUARD" \
    && cmp -s "$TREE/commands/repo/help.md" "$REPO_ROOT/commands/repo/help.md"; then
-    ok "the tree's payload is the same bytes copy mode installs (same render)"
+    ok "the tree's payload is the same bytes copy mode installs (the source's own)"
 else
-    no "the tree's payload is the same bytes copy mode installs (same render)"
+    no "the tree's payload is the same bytes copy mode installs (the source's own)"
 fi
 
 # Second run: byte-identical, reported unchanged, nothing under the root touched.
@@ -705,6 +705,67 @@ HOME="$FAKE_HOME" bash "$SRC_PH/install.sh" --host --root "$PH_ROOT" >/dev/null 
 assert_eq "a source carrying a template placeholder is refused for --host (L4)" "1" "$?"
 assert_eq "that refusal leaves no version tree behind" "" "$(ls "$PH_ROOT/repo/versions" 2>/dev/null)"
 assert_eq "and no staging directory either" "" "$(find "$PH_ROOT" -name '.staging-*')"
+cp "$REPO_ROOT/commands/repo/help.md" "$SRC_PH/commands/repo/help.md"
+ph_host() {  # [install.sh args...] — host the fixture source; output in HOST_OUT, status in HOST_RC
+    HOST_OUT="$(HOME="$FAKE_HOME" bash "$SRC_PH/install.sh" --host --root "$PH_ROOT" "$@" 2>&1 </dev/null)"
+    HOST_RC=$?
+}
+# What a refused run left under the fixture root beyond the empty versions/
+# parent an apply creates before it stages: a version tree, a staging directory
+# and a channel would each be listed.
+ph_published() {
+    find "$PH_ROOT" -mindepth 1 ! -path "$PH_ROOT/repo" ! -path "$PH_ROOT/repo/versions"
+}
+# Every token lib/render.sh substitutes is refused on its own, in each part of
+# the payload (a command, the skill, a hook, a reference guide, a helper
+# script), and the refusal names the source file and the token.
+PH_CARRIERS=(commands/repo/help.md skills/repo/SKILL.md hooks/repo/dispatch.sh
+             skills/repo/references/guard-config.md scripts/repo/resync-installed.sh)
+PH_TOKENS="$(source "$REPO_ROOT/lib/render.sh" && printf '%s\n' "${RENDER_TEMPLATE_PLACEHOLDERS[@]}")"
+ph_i=0
+while IFS= read -r ph_token; do
+    ph_file="${PH_CARRIERS[$((ph_i % ${#PH_CARRIERS[@]}))]}"; ph_i=$((ph_i + 1))
+    printf 'Host fixture %s\n' "$ph_token" >>"$SRC_PH/$ph_file"
+    ph_host --channel stable
+    assert_eq "$ph_token in $ph_file is refused for --host" "1" "$HOST_RC"
+    assert_contains "...and the refusal names the source file and the token" "$HOST_OUT" "$SRC_PH/$ph_file carries $ph_token"
+    assert_eq "...and leaves no version tree, staging directory or channel" "" "$(ph_published)"
+    cp "$REPO_ROOT/$ph_file" "$SRC_PH/$ph_file"
+done <<<"$PH_TOKENS"
+# A placeholder search that could not run is not a clean result (repo#1696).
+# The first search for {{REPO_NAME}} in help.md exits 2, grep's own "error"
+# status, and every other call reaches the real grep. Read as "no match", that
+# status let the render substitute the default name, so the check after it had
+# no token left to find and `Host fixture REPO` was published to every linked
+# consumer. The preview and the apply must both stop, with nothing published.
+printf 'Host fixture %s\n' '{{REPO_NAME}}' >>"$SRC_PH/commands/repo/help.md"
+GREP_ONCE="$SCRATCH/grep-once"; mkdir -p "$GREP_ONCE/bin" "$GREP_ONCE/tmp"
+cat >"$GREP_ONCE/bin/grep" <<SHIM
+#!/usr/bin/env bash
+if [[ ! -e "$GREP_ONCE/fired" && "\$*" == *'{{REPO_NAME}}'*/commands/repo/help.md ]]; then
+    : >"$GREP_ONCE/fired"
+    echo "fixture grep: injected read error" >&2
+    exit 2
+fi
+exec "$(type -P grep)" "\$@"
+SHIM
+chmod +x "$GREP_ONCE/bin/grep"
+ph_failed_search() {  # <preview|apply> [install.sh args...]
+    local run="$1"; shift
+    rm -f "$GREP_ONCE/fired"
+    PATH="$GREP_ONCE/bin:$PATH" TMPDIR="$GREP_ONCE/tmp" ph_host --channel stable "$@"
+    if [[ -e "$GREP_ONCE/fired" ]]; then ok "$run: the search for the token in help.md failed once"
+    else no "$run: the search for the token in help.md failed once" "the fixture grep never refused a call"; fi
+    assert_eq "$run: a placeholder search that could not run stops --host (L4)" "1" "$HOST_RC"
+    assert_contains "$run: ...reported as a check that could not run, naming the source file" "$HOST_OUT" \
+        "could not check the staged copy of $SRC_PH/commands/repo/help.md"
+    assert_not_contains "$run: ...with no channel move offered" "$HOST_OUT" "Would point"
+    assert_not_contains "$run: ...or made" "$HOST_OUT" "Channel stable"
+    assert_eq "$run: ...and no version tree, staging directory or channel" "" "$(ph_published)"
+    assert_eq "$run: ...or staging directory under TMPDIR" "" "$(find "$GREP_ONCE/tmp" -name 'repo-skills-host.*')"
+}
+ph_failed_search preview --dry-run
+ph_failed_search apply
 [[ "$FAIL" -eq "$L4_FAIL" ]] && L4=yes
 
 # ---------------------------------------------------------------------------

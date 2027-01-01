@@ -302,20 +302,32 @@ linked_payload_specs() {
 
 # --- host side (--host) ------------------------------------------------------
 
-# host_render_into <src-abs> <dest-abs> <exec:0|1> — render one payload file
-# into the tree with the same `render` copy mode uses (so the bytes agree), and
+# host_copy_into <src-abs> <dest-abs> <exec:0|1> — stage one payload file and
 # refuse a template placeholder outright (L4): a version tree is read by every
 # consumer on the machine, so nothing in it may be rendered for one of them.
-host_render_into() {
-  local src="$1" dest="$2" is_exec="$3" ph
-  for ph in "${RENDER_TEMPLATE_PLACEHOLDERS[@]}"; do
-    if grep -qF "$ph" "$src"; then
-      error "$src carries $ph: a version tree is shared by every consumer and cannot be rendered for one (INSTALLER-CONTRACT.md L4). Resolve the value at runtime instead."
-    fi
-  done
-  render <"$src" >"$dest" || error "could not render $src"
-  render_assert_no_placeholders "$dest" \
-    || error "Unsubstituted template placeholder(s) in $dest: ${RENDER_LEAKED[*]}"
+#
+# A file that may be hosted carries no token, so there is nothing to substitute
+# and it is copied as it is. `cat` through a redirection rather than `cp`, so
+# the staged file takes its mode from the umask and not from the source.
+#
+# The staged bytes are then searched once, for every token at once. Only grep's
+# exit 1 means no placeholder. Any other failure is a check that could not run,
+# and it stops the stage before anything is published (repo#1696): read as "no
+# match", it let `render` substitute the default identity, which left the check
+# after it no token to find.
+host_copy_into() {
+  local src="$1" dest="$2" is_exec="$3" found status=0 ph leaked=""
+  local IFS=$'\n'  # joins the token array into grep's newline-separated pattern list
+  cat <"$src" >"$dest" || error "could not copy $src into the version tree"
+  found="$(grep -aoF -e "${RENDER_TEMPLATE_PLACEHOLDERS[*]}" "$dest")" || status=$?
+  if [[ "$status" -eq 0 ]]; then
+    for ph in "${RENDER_TEMPLATE_PLACEHOLDERS[@]}"; do
+      if [[ "$found" == *"$ph"* ]]; then leaked="$leaked${leaked:+ }$ph"; fi
+    done
+    error "$src carries ${leaked:-a template placeholder}: a version tree is shared by every consumer and cannot be rendered for one (INSTALLER-CONTRACT.md L4). Resolve the value at runtime instead."
+  elif [[ "$status" -ne 1 ]]; then
+    error "could not check the staged copy of $src for template placeholders (grep exited $status). Nothing was published: a version tree is shared by every consumer, so it is hosted only when every file in it has been checked (INSTALLER-CONTRACT.md L4)."
+  fi
   if [[ "$is_exec" == 1 ]]; then chmod +x "$dest"; fi
   return 0
 }
@@ -333,17 +345,17 @@ host_stage_tree() {
   while IFS=$'\t' read -r src_rel tree_rel is_exec; do
     [[ -n "$src_rel" ]] || continue
     mkdir -p "$(dirname "$dest/$tree_rel")"
-    host_render_into "$SOURCE_ROOT/$src_rel" "$dest/$tree_rel" "$is_exec"
+    host_copy_into "$SOURCE_ROOT/$src_rel" "$dest/$tree_rel" "$is_exec"
   done < <(linked_payload_specs)
   for guide in "$SOURCE_ROOT"/skills/repo/references/*.md; do
-    host_render_into "$guide" "$dest/skills/repo/references/${guide##*/}" 0
+    host_copy_into "$guide" "$dest/skills/repo/references/${guide##*/}" 0
   done
   # The consumer's .agents/skills/repo link points to codex-skills itself.
   cp -R "$dest/skills/repo/references" "$dest/codex-skills/" || error "could not stage the Codex reference guides"
   commands="$(list_commands | sort -u)"
   while IFS= read -r cmd; do
     [[ -n "$cmd" ]] || continue
-    host_render_into "$SOURCE_ROOT/commands/repo/$cmd.md" "$dest/commands/repo/$cmd.md" 0
+    host_copy_into "$SOURCE_ROOT/commands/repo/$cmd.md" "$dest/commands/repo/$cmd.md" 0
   done <<<"$commands"
   if ! codex_skill_render "$SOURCE_ROOT/skills/repo/SKILL.md" "$commands" >"$dest/codex-skills/$CODEX_SKILL_SLUG/SKILL.md"; then
     error "Could not render codex-skills/$CODEX_SKILL_SLUG/SKILL.md: skills/repo/SKILL.md has no 'description' in its frontmatter, which the Agent Skills format requires."
