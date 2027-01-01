@@ -370,19 +370,24 @@ retire_managed_skill_dir() (
 # When <codex-managed> is omitted (e.g. an older installed resync-installed.sh
 # sourcing this file), infer it from whether the umbrella Codex skill carries
 # our managed marker.
+#
+# Either way the answer predates the caller's own work, and `.agents/skills` can
+# have become a link to another checkout's skills since. The link is asked about
+# again at each Codex path, so that an older installed updater does too (repo#1692).
 retire_owned_installed_files() {
   local target="$1" dry="$2" codex_managed="${3:-}" source_root="${4:-${SOURCE_ROOT:-}}"
+  local umbrella="$1/${CODEX_SKILL_REL:-.agents/skills/repo}/SKILL.md"
   local rel dir backup failed=0
   if [[ -z "$codex_managed" ]]; then
-    if codex_skill_is_managed "$target/${CODEX_SKILL_REL:-.agents/skills/repo}/SKILL.md"; then
+    if codex_skill_is_managed "$umbrella"; then
       codex_managed=true
     else
       codex_managed=false
     fi
   fi
   for rel in "${RETIRED_INSTALLED_FILES[@]}"; do
-    if retired_path_is_codex "$rel" && [[ "$codex_managed" != true ]]; then
-      continue
+    if retired_path_is_codex "$rel"; then
+      [[ "$codex_managed" == true ]] && ! codex_skill_linked_parent "$umbrella" >/dev/null || continue
     fi
     [[ -e "$target/$rel" || -L "$target/$rel" ]] || continue
     resync_ignore_is_pinned "$rel" && continue
@@ -398,6 +403,7 @@ retire_owned_installed_files() {
   done
   if [[ "$codex_managed" == true ]]; then
     for rel in "${RETIRED_CODEX_SKILL_DIRS[@]}"; do
+      ! codex_skill_linked_parent "$umbrella" >/dev/null || continue
       dir="$target/$rel"
       backup="${dir%/*}/.repo-skills-retirement.${dir##*/}"
       if report_pending_retirement "$backup" "$rel"; then

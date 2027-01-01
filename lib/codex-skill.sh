@@ -338,20 +338,15 @@ codex_skill_linked_parent() {
   fi
 }
 
-# codex_skill_has_marker <skill-md-path>
-# True when the path is a regular file that carries the ownership marker. Only a
-# regular file is opened: reading a FIFO would block until something wrote to it.
-# This is the marker alone. Permission to write or remove is the check below.
-codex_skill_has_marker() { [[ -f "$1" ]] && grep -qF "$CODEX_MANAGED_MARKER" "$1"; }
-
 # codex_skill_is_managed <skill-md-path> [--include-pinned]
-# True when <skill-md-path> carries the ownership marker and is not reached
-# through one of the links above. Every writer and remover asks this one
-# question: the installer, the uninstaller, the resync and retirement. The link
-# rule is here, not in those callers, so that an installed updater from an older
-# release applies it too. That updater sources this file from the clone, and
-# uses this predicate as its sole permission to delete a stale command skill and
-# to stamp the Codex metadata.
+# True when <skill-md-path> is a regular file that carries the ownership marker
+# and is not reached through one of the links above. Nothing else is opened:
+# reading a FIFO would block until something wrote to it. Every writer and
+# remover asks this one question: the installer, the uninstaller, the resync and
+# retirement. The link rule is here, not in those callers, so that an installed
+# updater from an older release applies it too. That updater sources this file
+# from the clone, and uses this predicate as its sole permission to delete a
+# stale command skill and to stamp the Codex metadata.
 #
 # A path of another shape is judged on its marker alone, such as the
 # `./SKILL.md` a remover reads after `cd -P` into the directory it verified.
@@ -359,7 +354,7 @@ codex_skill_has_marker() { [[ -f "$1" ]] && grep -qF "$CODEX_MANAGED_MARKER" "$1
 # A pin takes precedence over its managed marker. Callers that handle pins
 # separately can request the marker check alone.
 codex_skill_is_managed() {
-  codex_skill_has_marker "$1" || return 1
+  [[ -f "$1" ]] && grep -qF "$CODEX_MANAGED_MARKER" "$1" || return 1
   ! codex_skill_linked_parent "$1" >/dev/null || return 1
   [[ "${2:-}" != --include-pinned && -n "${RESYNC_IGNORE_FILE:-}" ]] || return 0
   local root="${RESYNC_IGNORE_FILE%/"$RESYNC_IGNORE_REL"}"

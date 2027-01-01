@@ -591,13 +591,40 @@ while IFS= read -r cmd; do
   plan "commands/repo/$cmd.md" ".claude/commands/repo/$cmd.md" 0
 done <<<"$COMMANDS"
 
+# linked_parent <dest-rel> — print the first directory on the way to a
+# destination that is a symlink, target-relative. Status 1 when none is. It lives
+# here, not in the source's lib/, so that the source's age cannot switch it off.
+linked_parent() {
+  local rest="$1" probe=""
+  while [[ "$rest" == */* ]]; do
+    probe="$probe${probe:+/}${rest%%/*}"; rest="${rest#*/}"
+    if [[ -L "$TARGET/$probe" ]]; then printf '%s\n' "$probe"; return 0; fi
+  done
+  return 1
+}
+
 # The Codex surface, when this install actually has one (see the header). The
 # SKILL.md is emitted by the same lib/codex-skill.sh function install.sh used, so
 # an untouched install reports "unchanged" rather than phantom drift; the
 # legacy references/ directory is migrated away (repo#676).
+#
+# A skill reached through a linked `.agents`, `.agents/skills` or router
+# directory is not this repository's, whatever marker it carries (repo#1692).
+# Nothing is planned, stamped or removed there. It is named once, ahead of the
+# plan, in the words sync_one uses for any other symlinked parent. Only a regular
+# file is opened: reading a FIFO would block.
 CODEX_ROOT=""
 CODEX_LINKED_PARENT=""
-if [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKILL_REL/SKILL.md"; then
+if [[ "$CODEX_EMITTER" == true ]] && CODEX_LINKED_PARENT="$(linked_parent "$CODEX_SKILL_REL/SKILL.md")"; then
+  if [[ ! -f "$TARGET/$CODEX_SKILL_REL/SKILL.md" ]] || ! grep -qF "$CODEX_MANAGED_MARKER" "$TARGET/$CODEX_SKILL_REL/SKILL.md"; then
+    CODEX_LINKED_PARENT=""
+  elif ! declare -F codex_skill_linked_parent >/dev/null; then
+    # This run could leave the link alone. The updater it would install over
+    # itself could not, and the next run would delete what is behind it.
+    die "$TARGET/$CODEX_LINKED_PARENT is a symlink, and $SOURCE_ROOT predates the check that keeps a resync from
+       deleting Codex skills through one. Update the source clone and retry. Nothing was written."
+  fi
+elif [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKILL_REL/SKILL.md"; then
   CODEX_ROOT="$TARGET/$CODEX_SKILL_REL"
   if [[ -d "$TARGET/$CODEX_REFERENCES_REL" ]] && ! declare -F codex_migrate_unpinned_references >/dev/null; then
     die "The source cannot safely migrate local Codex references. Update the source clone and retry."
@@ -616,15 +643,25 @@ if [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKIL
       plan "commands/repo/$cmd.md" "$_cmd_dir/SKILL.md" 0 codex-command
     fi
   done <<<"$COMMANDS"
-elif [[ "$CODEX_EMITTER" == true ]] && declare -F codex_skill_has_marker >/dev/null &&
-     codex_skill_has_marker "$TARGET/$CODEX_SKILL_REL/SKILL.md"; then
-  # The marker is there, and the check above still said no: the skill is reached
-  # through a linked `.agents`, `.agents/skills` or router directory, so it is
-  # not this repository's (lib/codex-skill.sh, repo#1692). Nothing is planned,
-  # stamped or removed there. It is named once, ahead of the plan, in the words
-  # sync_one uses for any other symlinked parent.
-  CODEX_LINKED_PARENT="$(codex_skill_linked_parent "$TARGET/$CODEX_SKILL_REL/SKILL.md")" || CODEX_LINKED_PARENT=""
 fi
+
+# recheck_codex_root — ask again whether the Codex surface is this repository's,
+# before each step that removes from it or stamps it. The plan was made from an
+# earlier answer, and the directory can have been replaced by a link since. Once
+# it has, CODEX_ROOT is cleared, so every later Codex step stands down too.
+recheck_codex_root() {
+  local link
+  [[ -n "$CODEX_ROOT" ]] || return 1
+  if link="$(linked_parent "$CODEX_SKILL_REL/SKILL.md")"; then
+    warn "$link became a symlink during this run — nothing behind it is removed or stamped."
+  elif codex_skill_is_managed "$CODEX_ROOT/SKILL.md"; then
+    return 0
+  else
+    warn "$CODEX_SKILL_REL/SKILL.md lost its Repo Skills marker during this run — nothing there is removed or stamped."
+  fi
+  CODEX_ROOT=""
+  return 1
+}
 
 # A partial reinstall can leave the managed copies at different layouts.
 # Use the legacy fallback only if the metadata was read and had no layout.
@@ -685,7 +722,7 @@ emit() {
 exec_bit_missing() { [[ "$1" == 1 && ! -x "$2" ]]; }
 
 sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
-  local src="$SOURCE_ROOT/$1" dst="$TARGET/$2" is_exec="$3" xform="$4" tmp dstdir
+  local src="$SOURCE_ROOT/$1" dst="$TARGET/$2" is_exec="$3" xform="$4" tmp dstdir link
 
   # The C10 pin check runs FIRST, ahead of even the missing-source check: a pin
   # is a statement about the destination, so it must hold whether or not the
@@ -712,15 +749,8 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
   # on the machine shares — and a resync that can write there is not a refresh
   # of this repo. Walk every component between the target root and the
   # destination's directory; any link skips the file, under --dry-run too.
-  if [[ "$2" == */* ]]; then
-    local _rel_dir="${2%/*}" _probe="$TARGET" _comp
-    IFS='/' read -ra _sync_parents <<<"$_rel_dir"
-    for _comp in "${_sync_parents[@]}"; do
-      _probe="$_probe/$_comp"
-      if [[ -L "$_probe" ]]; then
-        N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "$2" "symlinked parent (${_probe#"$TARGET"/} is a link)"; return
-      fi
-    done
+  if link="$(linked_parent "$2")"; then
+    N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "$2" "symlinked parent ($link is a link)"; return
   fi
 
   if [[ "$DRY_RUN" == true ]]; then
@@ -917,7 +947,7 @@ say ""
 sync_claude_md_block
 sync_agents_md_block
 if [[ -n "$CODEX_LINKED_PARENT" ]]; then
-  N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "$CODEX_SKILL_REL/SKILL.md" "symlinked parent (${CODEX_LINKED_PARENT#"$TARGET"/} is a link)"
+  N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "$CODEX_SKILL_REL/SKILL.md" "symlinked parent ($CODEX_LINKED_PARENT is a link)"
 fi
 
 i=0
@@ -935,7 +965,7 @@ N_RETIRED=0
 RETIRED_PATHS=()
 _failed_reference=""
 CODEX_MANAGED=false
-[[ -n "$CODEX_ROOT" ]] && CODEX_MANAGED=true
+recheck_codex_root && CODEX_MANAGED=true
 if declare -F retire_owned_installed_files >/dev/null; then
   for _retired_rel in "${RETIRED_INSTALLED_FILES[@]}"; do
     if retired_path_is_codex "$_retired_rel"; then
@@ -997,7 +1027,7 @@ report_legacy_reference() {
   fi
 }
 
-if [[ -n "$CODEX_ROOT" && -d "$TARGET/$CODEX_REFERENCES_REL" ]]; then
+if recheck_codex_root && [[ -d "$TARGET/$CODEX_REFERENCES_REL" ]]; then
   if ! codex_migrate_unpinned_references "$TARGET" "$DRY_RUN" report_legacy_reference "$_failed_reference"; then
     N_FAILED=$((N_FAILED + 1))
     FAILED_PATHS+=("$CODEX_REFERENCES_REL/ (migration failed)")
@@ -1044,6 +1074,7 @@ remove_stale_skill_dir() (
 # retired upstream) is removed. Unmarked directories are someone else's and stay.
 if [[ -n "$CODEX_ROOT" ]]; then
   for _d in "$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/; do
+    recheck_codex_root || break
     _d="${_d%/}"
     [[ -d "$_d" ]] || continue
     [[ "$_d" == "$CODEX_ROOT" ]] && continue
@@ -1223,7 +1254,7 @@ CHANGED=$((N_CREATED + N_UPDATED + N_RETIRED + N_REMOVED + N_RETIRED_COMMANDS))
 
 if [[ "$DRY_RUN" != true && "$N_FAILED" -eq 0 ]]; then
   [[ -n "$CLAUDE_LAYOUT" ]] && stamp_metadata "$METADATA" "$CLAUDE_LAYOUT"
-  if [[ -n "$CODEX_LAYOUT" && -f "$CODEX_ROOT/install-metadata.json" ]]; then
+  if [[ -n "$CODEX_LAYOUT" ]] && recheck_codex_root && [[ -f "$CODEX_ROOT/install-metadata.json" ]]; then
     stamp_metadata "$CODEX_ROOT/install-metadata.json" "$CODEX_LAYOUT"
   fi
   stamp_sidecar
