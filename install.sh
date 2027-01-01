@@ -686,24 +686,6 @@ host_mode() {
 
 # --- consumer side (--link) --------------------------------------------------
 
-# linked_metadata_field <file> <field> — a string field of a metadata file.
-linked_metadata_field() {
-  local f="$1" k="$2"
-  if [[ -f "$f" ]]; then
-    if command -v jq >/dev/null 2>&1; then
-      jq -r --arg k "$k" 'if (.[$k]? | type) == "string" then .[$k] else empty end' "$f" 2>/dev/null || true
-    else
-      sed -n "s/.*\"$k\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$f" | head -n1
-    fi
-  fi
-  return 0
-}
-
-# linked_metadata_is_linked <file> — true when it records `"mode": "linked"`.
-linked_metadata_is_linked() {
-  [[ -f "$1" ]] && grep -q '"mode"[[:space:]]*:[[:space:]]*"linked"' "$1"
-}
-
 # linked_cmd <event> <what> — the version-independent, FAIL-CLOSED command wired
 # into settings.json (L6): it names the channel's dispatcher and an event, never
 # a shipped hook file, and when the dispatcher is missing or unexecutable it
@@ -1260,6 +1242,8 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
   fi
 
   confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
+  # The receipt may have changed while the prompt was open.
+  linked_metadata_require_readable "$LINKED_METADATA"
   linked_apply "$previous_dispatch"
   echo ""
   success "Repo Skills linked: $TARGET -> $LINK_ROOT/repo/$LINK_CHANNEL (v$LINKED_MIN_VERSION). Commit the symlinks and .repo/install-metadata.json. Try /repo:help in Claude Code."
@@ -1280,8 +1264,8 @@ linked_to_copy_switch() {
       info "Removed the linked $rel (switching to copy mode)"
     fi
   done < <(linked_link_specs)
-  if linked_metadata_is_linked "$TARGET/.repo/install-metadata.json"; then
-    rm -f -- "$TARGET/.repo/install-metadata.json"
+  if linked_metadata_is_linked "$LINKED_METADATA"; then
+    rm -f -- "$LINKED_METADATA"
     info "Removed .repo/install-metadata.json (linked-mode metadata)"
   fi
   return 0
@@ -1664,6 +1648,7 @@ INSTALLED_METADATA="$TARGET/.claude/skills/repo/install-metadata.json"
 LINKED_METADATA="$TARGET/.repo/install-metadata.json"
 _l_root=""
 _l_channel=""
+linked_metadata_require_readable "$LINKED_METADATA"
 if linked_metadata_is_linked "$LINKED_METADATA"; then
   TARGET_IS_LINKED=true
   _l_root="$(linked_metadata_field "$LINKED_METADATA" link_root)"
@@ -1691,20 +1676,26 @@ fi
 # empty) and SAVED_GUARD_POLICY_FILE (the file it came from). Called directly,
 # never through $(...): a command substitution would drop both assignments.
 saved_guard_policy() {
-  local f
+  local f policy
   SAVED_GUARD_POLICY=""
   SAVED_GUARD_POLICY_FILE=""
   # The linked file first (it is the only one a linked consumer has), then the
   # copy-mode file.
   for f in "$LINKED_METADATA" "$INSTALLED_METADATA"; do
     if [[ "$f" == "$LINKED_METADATA" ]] && ! linked_metadata_is_linked "$f"; then continue; fi
-    [[ -f "$f" ]] || continue
-    if command -v jq >/dev/null 2>&1; then
-      _s="$(jq -r 'if (.guardHook? | type) == "string" then .guardHook else empty end' "$f" 2>/dev/null || true)"
-    else
-      _s="$(sed -n 's/.*"guardHook"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -n1)"
+    SAVED_GUARD_POLICY="$(linked_metadata_field "$f" guardHook)"
+    # Reinstalling is the documented repair for damaged copy metadata, so go on,
+    # but say which policy that leaves in force. Print the resolved policy, not
+    # the stored text, which warning would expand escapes in.
+    if [[ -f "$f" ]] && command -v jq >/dev/null 2>&1 && ! install_metadata_parses "$f"; then
+      policy=auto
+      if [[ "$SAVED_GUARD_POLICY" == disabled ]]; then policy=disabled; fi
+      warning "$f is not exactly one JSON object. Using the guard policy found in it: $policy. Pass --no-guard to keep the guard out."
     fi
-    if [[ -n "$_s" ]]; then SAVED_GUARD_POLICY_FILE="$f"; SAVED_GUARD_POLICY="$_s"; return 0; fi
+    if [[ -n "$SAVED_GUARD_POLICY" ]]; then
+      SAVED_GUARD_POLICY_FILE="$f"
+      return 0
+    fi
   done
   return 0
 }
@@ -1990,6 +1981,8 @@ if [[ "$DRY_RUN" == true ]]; then
 fi
 
 confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
+# The receipt may have changed while the prompt was open.
+linked_metadata_require_readable "$LINKED_METADATA"
 
 # Linked -> copy switch (L7, repo#880): before anything is written, take out
 # the links (as links — the link root is never touched), the linked metadata

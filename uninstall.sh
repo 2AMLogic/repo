@@ -183,18 +183,11 @@ LINKED_METADATA="$TARGET/.repo/install-metadata.json"
 LINKED=false
 LINKED_ROOT=""
 LINKED_CHANNEL=""
-_linked_field() {  # <json-field> -> value from $LINKED_METADATA, or empty
-  [[ -f "$LINKED_METADATA" ]] || return 0
-  if command -v jq >/dev/null 2>&1; then
-    jq -r --arg k "$1" 'if (.[$k]? | type) == "string" then .[$k] else empty end' "$LINKED_METADATA" 2>/dev/null || true
-  else
-    sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$LINKED_METADATA" | head -n1
-  fi
-}
-if [[ "$(_linked_field mode)" == linked ]]; then
+linked_metadata_require_readable "$LINKED_METADATA"
+if linked_metadata_is_linked "$LINKED_METADATA"; then
   LINKED=true
-  LINKED_ROOT="$(_linked_field link_root)"
-  LINKED_CHANNEL="$(_linked_field channel)"
+  LINKED_ROOT="$(linked_metadata_field "$LINKED_METADATA" link_root)"
+  LINKED_CHANNEL="$(linked_metadata_field "$LINKED_METADATA" channel)"
   if [[ -n "$LINKED_ROOT" && -n "$LINKED_CHANNEL" ]]; then
     LINKED_DISPATCH_PATH="$LINKED_ROOT/repo/$LINKED_CHANNEL/hooks/dispatch.sh"
   fi
@@ -219,6 +212,17 @@ done < <(linked_links_present)
 if linked_uninstall_receipt_present "$TARGET"; then
   LINKED=true
 fi
+
+# A receipt with any other mode is not proof of a copy install: a damaged
+# "linked" reads the same way. Before directories are deleted as copied payload,
+# the C5 metadata every copy install writes has to be there too. Only the Claude
+# copy counts: .agents/skills/ is shared, so a file there may be another tool's.
+require_copy_evidence() {
+  local skill_dir="$TARGET/.claude/skills/repo"
+  [[ "$LINKED" != true && ( -e "$LINKED_METADATA" || -L "$LINKED_METADATA" ) ]] || return 0
+  if [[ ! -L "$skill_dir" ]] && install_metadata_is_copy "$skill_dir/install-metadata.json"; then return 0; fi
+  error "cannot tell whether $TARGET is a linked or a copy install: $LINKED_METADATA exists without a \"mode\" of exactly \"linked\", and $skill_dir/install-metadata.json is not the metadata a copy install writes. Nothing was changed. Repair .repo/install-metadata.json or restore it from Git. If this is a copy install, move .repo/install-metadata.json aside. Then run this again."
+}
 
 # Ours to remove only when the marker proves this package wrote it. A `repo`
 # skill someone else hand-authored under the shared .agents/skills/ namespace is
@@ -286,6 +290,7 @@ agents_hooks_skip_symlink "$TARGET/.agents/hooks.json" || true
 [[ ( -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ) || ( -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ) ]] || codex_dir_is_ours || [[ -n "$CODEX_CMD_OURS" ]] || agents_hooks_has_ours || agents_md_has_separate_block \
   || [[ "$LINKED" == true ]] \
   || { info "No Repo Skills install found in $TARGET"; exit 0; }
+require_copy_evidence
 
 echo "Will remove from $TARGET:"
 if [[ "$LINKED" == true ]]; then
@@ -367,6 +372,9 @@ fi
 if [[ "$YES" != true ]]; then
   read -r -p "Proceed? [y/N] " reply
   [[ "$reply" =~ ^[Yy] ]] || { info "Uninstall cancelled"; exit 0; }
+  # The receipt may have changed while the prompt was open.
+  linked_metadata_require_readable "$LINKED_METADATA"
+  require_copy_evidence
 fi
 
 # A link is removed AS A LINK (`rm -f` — never `rm -rf <dir>/`, which would
@@ -459,7 +467,7 @@ fi
 # The linked-mode metadata file, and nothing else under .repo/ — the directory
 # is the consumer's own config home (config.json, logs/, release policy, scrub
 # settings all live there). Removed only when it records a linked install.
-if [[ "$(_linked_field mode)" == linked ]]; then
+if linked_metadata_is_linked "$LINKED_METADATA"; then
   rm -f -- "$LINKED_METADATA"
   success "Removed .repo/install-metadata.json"
   rmdir "$TARGET/.repo" 2>/dev/null || true

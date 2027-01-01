@@ -109,6 +109,85 @@ copy_install() {  # <target> [install.sh args...] — the default, copy mode
     (cd "$tgt" && HOME="$FAKE_HOME" bash "$INSTALL_SH" -y "$@" "$tgt" >/dev/null 2>&1 </dev/null)
 }
 
+# A newline between the key and value must not change the install mode.
+split_linked_mode() {
+    local file="$1/.repo/install-metadata.json"
+    sed 's/"mode":[[:space:]]*"linked"/"mode":\
+    "linked"/' "$file" >"$file.tmp"
+    assert_contains "fixture puts the mode value on the next line" "$(cat "$file.tmp")" $'"mode":\n    "linked"'
+    assert_eq "reformatting preserves the linked metadata" "$(jq -Sc . "$file")" "$(jq -Sc . "$file.tmp")"
+    mv "$file.tmp" "$file"
+}
+
+# Damage a receipt in ways that keep its first object readable, or not at all.
+# Every command given must refuse it, name it and change nothing.
+RECEIPT_DAMAGE=('{}' 'accidental trailing text' TRUNCATED DIRECTORY)
+assert_damaged_receipt_refused() {  # <target> <label> <command...>
+    local tgt="$1" label="$2" file="$1/.repo/install-metadata.json" damage before out rc; shift 2
+    cp "$file" "$SCRATCH/receipt.saved"
+    for damage in "${RECEIPT_DAMAGE[@]}"; do
+        case "$damage" in
+            TRUNCATED) : >"$file" ;;
+            DIRECTORY) rm "$file"; mkdir "$file" ;;
+            *) printf '%s\n' "$damage" >>"$file" ;;
+        esac
+        before="$(tree_fingerprint "$tgt")"
+        out="$(HOME="$FAKE_HOME" "$@" "$tgt" 2>&1 </dev/null)"; rc=$?
+        assert_eq "$label refuses a damaged receipt ($damage)" "1" "$rc"
+        assert_contains "$label names the damaged receipt ($damage)" "$out" "cannot read $file"
+        assert_eq "$label changes nothing beside a damaged receipt ($damage)" "$before" "$(tree_fingerprint "$tgt")"
+        rm -rf "$file"
+        cp "$SCRATCH/receipt.saved" "$file"
+    done
+}
+
+# Run a command on a terminal. When it asks to proceed, append `{}` to the
+# receipt, as another process could, and then answer yes. A command that asks
+# anything else is killed at the deadline, and its output is still printed.
+cat >"$SCRATCH/damage-at-prompt.py" <<'PY'
+import os, pty, select, signal, sys, time
+receipt, command = sys.argv[1], sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(command[0], command)
+out, answered, deadline = b"", False, time.monotonic() + 120
+while True:
+    if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+        os.killpg(pid, signal.SIGKILL)
+        out += b"\n[no exit within 120 seconds; killed]\n"
+        break
+    try:
+        data = os.read(fd, 4096)
+    except OSError:  # Linux reports the closed terminal as EIO
+        break
+    if not data:
+        break
+    out += data
+    if not answered and b"Proceed?" in out:
+        with open(receipt, "a") as f:
+            f.write("{}\n")
+        os.write(fd, b"y\n")
+        answered = True
+status = os.waitpid(pid, 0)[1]
+sys.stdout.write(out.decode("utf-8", "replace").replace("\r\n", "\n"))
+sys.exit(os.WEXITSTATUS(status) if answered and os.WIFEXITED(status) else 99)
+PY
+PROMPT_OUT=""
+assert_prompt_damage_refused() {  # <target> <label> <message> <command...> — output in PROMPT_OUT
+    local tgt="$1" label="$2" message="$3" file="$1/.repo/install-metadata.json" damaged rc; shift 3
+    rm -f "$SCRATCH/receipt.saved"
+    if [[ -f "$file" ]]; then cp "$file" "$SCRATCH/receipt.saved"; fi
+    echo '{}' >>"$file"; damaged="$(tree_fingerprint "$tgt")"; rm "$file"
+    if [[ -f "$SCRATCH/receipt.saved" ]]; then cp "$SCRATCH/receipt.saved" "$file"; fi
+    PROMPT_OUT="$(HOME="$FAKE_HOME" python3 "$SCRATCH/damage-at-prompt.py" "$file" "$@" "$tgt" 2>&1 </dev/null)"; rc=$?
+    if [[ "$rc" == 99 ]]; then printf '%s\n' "$PROMPT_OUT" | sed 's/^/      | /'; fi
+    assert_eq "$label refuses a receipt damaged at the prompt" "1" "$rc"
+    assert_contains "$label names the receipt damaged at the prompt" "$PROMPT_OUT" "$message"
+    assert_eq "$label changes nothing after the prompt" "$damaged" "$(tree_fingerprint "$tgt")"
+    rm "$file"
+    if [[ -f "$SCRATCH/receipt.saved" ]]; then cp "$SCRATCH/receipt.saved" "$file"; fi
+}
+
 guard_decision() {  # <cwd> <command> [hook] -> deny|ask|allow, as the harness would see it
     local cwd="$1" cmd="$2" hook="${3:-$GUARD}" out
     out="$(jq -nc --arg c "$cmd" --arg w "$cwd" '{tool_input:{command:$c}, cwd:$w}' \
@@ -882,10 +961,18 @@ assert_eq "--link --no-guard exits 0" "0" "$LINK_RC"
 assert_eq "--no-guard wires no PreToolUse dispatcher" "" "$(wired_cmd "$CG" PreToolUse Bash)"
 assert_eq "--no-guard is persisted in the linked metadata" "disabled" "$(jq -r .guardHook "$CG/.repo/install-metadata.json" 2>/dev/null)"
 assert_eq "the SessionStart dispatcher is still wired under --no-guard" "2" "$(wired_count "$CG" "dispatch.sh")"
-link_install "$CG" --link --root "$ROOT" -y
-assert_eq "a plain re-link keeps the saved opt-out" "disabled" "$(jq -r .guardHook "$CG/.repo/install-metadata.json" 2>/dev/null)"
-assert_contains "a plain re-link reports the saved policy from .repo/install-metadata.json" "$LINK_OUT" "saved in .repo/install-metadata.json"
-assert_eq "...and still wires no PreToolUse dispatcher" "" "$(wired_cmd "$CG" PreToolUse Bash)"
+for format in original multiline; do
+    if [[ "$format" == multiline ]]; then split_linked_mode "$CG"; fi
+    link_install "$CG" --link --root "$ROOT" --dry-run
+    assert_eq "re-link preview succeeds ($format)" "0" "$LINK_RC"
+    assert_contains "re-link preview honors the saved opt-out ($format)" "$LINK_OUT" "disabled via saved in .repo/install-metadata.json"
+    link_install "$CG" --link --root "$ROOT" -y
+    assert_eq "a plain re-link succeeds ($format)" "0" "$LINK_RC"
+    assert_eq "a plain re-link keeps the saved opt-out ($format)" "disabled" "$(jq -r .guardHook "$CG/.repo/install-metadata.json" 2>/dev/null)"
+    assert_contains "a plain re-link reports the saved policy ($format)" "$LINK_OUT" "saved in .repo/install-metadata.json"
+    assert_eq "...and still wires no PreToolUse dispatcher" "" "$(wired_cmd "$CG" PreToolUse Bash)"
+    assert_eq "...and keeps both SessionStart dispatchers" "2" "$(wired_count "$CG" "SessionStart")"
+done
 # Coexistence: another guard already wired under Bash -> the dispatcher is not
 # doubled up for PreToolUse, and SessionStart is still wired.
 CO="$SCRATCH/consumer-coexist"; new_target "$CO"
@@ -1204,6 +1291,7 @@ assert_not_contains "...and not as a symlinked parent" "$SY_DEV" "symlinked pare
 # uninstall.sh removes the links and the tool's entries, never the link root.
 CU="$SCRATCH/consumer-uninstall"; new_target "$CU"
 link_install "$CU" --link --root "$ROOT" -y
+split_linked_mode "$CU"
 printf '%s' '{"guards":{"rmScope":"repo"}}' >"$CU/.repo/config.json"
 (cd "$CU" && git add -A >/dev/null 2>&1 && git commit -qm "linked" >/dev/null 2>&1)
 ROOT_FP="$(tree_fingerprint "$ROOT")"
@@ -1305,14 +1393,81 @@ assert_eq "copy mode writes nothing under the foreign link" "" "$(ls -A "$FOREIG
 
 # Switching linked -> copy is a plain copy install, and leaves no link behind.
 link_install "$CG" --link --root "$ROOT" -y --no-guard >/dev/null 2>&1
-copy_install "$CG" -y
+split_linked_mode "$CG"
+COPY_OUT="$(cd "$CG" && HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run "$CG" 2>&1)"
+assert_eq "copy preview succeeds with multiline mode" "0" "$?"
+assert_contains "copy preview honors the saved opt-out" "$COPY_OUT" "disabled via saved in .repo/install-metadata.json"
+# A receipt that cannot be read stops both modes before the switch or re-link,
+# rather than losing the opt-out and stranding the receipt.
+assert_damaged_receipt_refused "$CG" "copy preview" bash "$INSTALL_SH" --dry-run
+assert_damaged_receipt_refused "$CG" "copy install" bash "$INSTALL_SH" -y
+assert_damaged_receipt_refused "$CG" "re-link" bash "$INSTALL_SH" --link --root "$ROOT" -y
+CG_RECEIPT="$CG/.repo/install-metadata.json"
+assert_eq "the fixture's receipt owns the skill registration" "true" "$(jq -r .ownsSkillRegistration "$CG_RECEIPT")"
+assert_prompt_damage_refused "$CG" "copy install" "cannot read $CG_RECEIPT" bash "$INSTALL_SH"
+assert_prompt_damage_refused "$CG" "re-link" "cannot read $CG_RECEIPT" bash "$INSTALL_SH" --link --root "$ROOT"
+copy_install "$CG"
+assert_eq "copy install succeeds with multiline mode" "0" "$?"
 assert_eq "switching linked -> copy removes the links" "" "$(find "$CG/.claude" "$CG/.agents" -type l 2>/dev/null)"
 if [[ -f "$CG/.claude/skills/repo/SKILL.md" && ! -L "$CG/.claude/skills/repo" ]]; then ok "switching linked -> copy restores a real copied skill directory"; else no "switching linked -> copy restores a real copied skill directory"; fi
 if [[ ! -e "$CG/.repo/install-metadata.json" ]]; then ok "the linked metadata is removed by the switch"; else no "the linked metadata is removed by the switch"; fi
 assert_eq "no linked dispatcher entry survives the switch to copy mode" "" "$(wired_count "$CG" "dispatch.sh" | sed 's/^0$//')"
 assert_eq "the copy-mode guard policy carries into copy-mode metadata" "disabled" "$(jq -r .guardHook "$CG/.claude/skills/repo/install-metadata.json" 2>/dev/null)"
+assert_eq "copy mode keeps the guard unwired" "0" "$(wired_count "$CG" "guard-destructive.sh")"
+assert_eq "copy mode keeps both SessionStart hooks" "2" "$(wired_count "$CG" "session-start-handoff.sh")"
+# Reinstalling repairs damaged copy metadata and keeps the opt-out it records.
+CG_META="$CG/.claude/skills/repo/install-metadata.json"
+for damage in '{}' 'accidental trailing text'; do
+    printf '%s\n' "$damage" >>"$CG_META"
+    link_install "$CG" -y
+    assert_eq "copy reinstall succeeds over damaged copy metadata ($damage)" "0" "$LINK_RC"
+    assert_contains "copy reinstall names the damaged copy metadata ($damage)" "$LINK_OUT" "$CG_META is not exactly one JSON object"
+    assert_eq "copy reinstall keeps the guard unwired ($damage)" "0" "$(wired_count "$CG" "guard-destructive.sh")"
+    assert_eq "copy reinstall rewrites one object with the opt-out ($damage)" '["disabled"]' "$(jq -sc 'map(.guardHook)' "$CG_META" 2>/dev/null)"
+done
+# The warning states the policy in force, not the text stored in the file.
+cp "$CG_META" "$SCRATCH/copy-metadata.saved"
+jq '.guardHook = "unknown\\nforged line"' "$SCRATCH/copy-metadata.saved" >"$CG_META"; echo '{}' >>"$CG_META"
+link_install "$CG" --dry-run
+assert_contains "an unknown policy in damaged copy metadata is reported as auto" "$LINK_OUT" "Using the guard policy found in it: auto."
+assert_not_contains "...without printing the stored text" "$LINK_OUT" "forged line"
+cp "$SCRATCH/copy-metadata.saved" "$CG_META"
 assert_contains "the copy-mode CLAUDE.md block states the version again" "$(cat "$CG/CLAUDE.md")" "v$VER"
+if [[ ! -L "$CG/.claude/commands/repo" && -f "$CG/.claude/commands/repo/help.md" ]]; then
+    printf '\nLocal edit\n' >>"$CG/.claude/commands/repo/help.md"
+    RS_OUT="$(cd "$CG" && bash .claude/skills/repo/scripts/resync-installed.sh --dry-run 2>&1)"; RS_RC=$?
+    assert_eq "installed resync detects drift after switching to copy mode" "2" "$RS_RC"
+    assert_contains "resync names the edited command" "$RS_OUT" "would sync .claude/commands/repo/help.md"
+else
+    no "switching to copy mode installs a local help.md"
+fi
 assert_eq "the switch to copy leaves the link root untouched" "$ROOT_FP" "$(tree_fingerprint "$ROOT")"
+
+# A mode that only becomes "linked" once Bash drops its trailing newline or NUL
+# is not a linked receipt: it supplies no policy, and neither script deletes it.
+i=0
+for mode in 'linked\n' 'li\u0000nked'; do
+    i=$((i + 1))
+    NM="$SCRATCH/nonmatching-mode-$i"; new_target "$NM"; mkdir -p "$NM/.repo"
+    receipt="{\"mode\":\"$mode\",\"guardHook\":\"disabled\"}"
+    printf '%s' "$receipt" >"$NM/.repo/install-metadata.json"
+    link_install "$NM" --dry-run
+    assert_eq "copy preview succeeds beside mode $mode" "0" "$LINK_RC"
+    assert_not_contains "copy preview takes no opt-out from mode $mode" "$LINK_OUT" "disabled via saved"
+    copy_install "$NM"
+    assert_eq "copy install succeeds beside mode $mode" "0" "$?"
+    assert_eq "copy install keeps the receipt with mode $mode" "$receipt" "$(cat "$NM/.repo/install-metadata.json" 2>/dev/null)"
+    assert_eq "copy install wires the guard beside mode $mode" "1" "$(wired_count "$NM" "guard-destructive.sh")"
+    assert_eq "copy metadata records the guard beside mode $mode" "true" "$(jq -r .guardHookInstalled "$NM/.claude/skills/repo/install-metadata.json" 2>/dev/null)"
+    HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$NM" >/dev/null 2>&1
+    assert_eq "uninstall succeeds beside mode $mode" "0" "$?"
+    assert_eq "uninstall keeps the receipt with mode $mode" "$receipt" "$(cat "$NM/.repo/install-metadata.json" 2>/dev/null)"
+done
+# The saved policy is matched as exactly, in a receipt whose mode does match.
+printf '%s' '{"mode":"linked","guardHook":"disabled\n"}' >"$NM/.repo/install-metadata.json"
+link_install "$NM" --dry-run
+assert_eq "copy preview succeeds beside a nonmatching policy" "0" "$LINK_RC"
+assert_not_contains "a nonmatching policy is not an opt-out" "$LINK_OUT" "disabled via saved"
 
 # L8: what stays in the consumer states no version and is committed.
 assert_not_contains "settings.json states no version" "$(cat "$CS/.claude/settings.json")" "v$VER"
@@ -1342,6 +1497,80 @@ for slug in repo repo-readme; do
 done
 preserved=(.claude/skills/repo .claude/commands/repo .agents/skills/repo .agents/skills/repo-readme)
 for rel in "${preserved[@]}"; do printf 'notes for %s\n' "$rel" >"$RD/$rel/team-notes.md"; done
+# With no link left, only the receipt says these directories are not a copy
+# install, so a receipt that cannot be read must stop the uninstall.
+assert_damaged_receipt_refused "$RD" "uninstall" bash "$UNINSTALL_SH" -y
+# ...including one damaged while the confirmation prompt was open.
+RD_META="$RD/.repo/install-metadata.json"
+assert_prompt_damage_refused "$RD" "uninstall" "cannot read $RD_META" bash "$UNINSTALL_SH"
+assert_contains "...after previewing a linked uninstall" "$PROMPT_OUT" "Will NOT touch the link root"
+# A readable receipt with any other mode does not make them a copy install.
+cp "$RD_META" "$SCRATCH/linked-receipt"
+for edit in '.mode = "linked\n"' '.mode = "li\u0000nked"' 'del(.mode)'; do
+    jq "$edit" "$SCRATCH/linked-receipt" >"$RD_META"
+    before="$(tree_fingerprint "$RD")"
+    UN_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$RD" 2>&1)"; UN_RC=$?
+    assert_eq "uninstall refuses real directories without copy metadata ($edit)" "1" "$UN_RC"
+    assert_contains "...and names the receipt ($edit)" "$UN_OUT" "$RD_META exists without"
+    assert_eq "...and changes nothing ($edit)" "$before" "$(tree_fingerprint "$RD")"
+done
+# Nor does a receipt that only appears while the prompt is open.
+rm "$RD_META"
+assert_prompt_damage_refused "$RD" "uninstall without a receipt" "$RD_META exists without" bash "$UNINSTALL_SH"
+# Nor does a file that merely has the name of copy metadata, or the real thing
+# in the shared .agents/skills/, whether the receipt is there from the start or
+# only appears at the prompt.
+(source "$REPO_ROOT/lib/metadata.sh" && metadata_tracked_json "$VER" abc1234 false false help) >"$SCRATCH/copy-metadata.valid"
+assert_stray_metadata_refused() {  # <target> <label>
+    local tgt="$1" label="$2" meta="$1/.repo/install-metadata.json" before out rc
+    jq 'del(.mode)' "$SCRATCH/linked-receipt" >"$meta"
+    before="$(tree_fingerprint "$tgt")"
+    out="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$tgt" 2>&1)"; rc=$?
+    assert_eq "uninstall refuses real directories beside $label" "1" "$rc"
+    assert_contains "...and names the receipt beside $label" "$out" "$meta exists without"
+    assert_eq "...and changes nothing beside $label" "$before" "$(tree_fingerprint "$tgt")"
+    rm "$meta"
+    assert_prompt_damage_refused "$tgt" "uninstall beside $label" "$meta exists without" bash "$UNINSTALL_SH"
+}
+STRAY="$RD/.claude/skills/repo/install-metadata.json"
+echo '{}' >"$STRAY"; assert_stray_metadata_refused "$RD" "an empty object"
+cp "$SCRATCH/linked-receipt" "$STRAY"; assert_stray_metadata_refused "$RD" "a copied linked receipt"
+jq 'del(.commit)' "$SCRATCH/copy-metadata.valid" >"$STRAY"; assert_stray_metadata_refused "$RD" "metadata without a commit"
+jq '.layout_version = "1"' "$SCRATCH/copy-metadata.valid" >"$STRAY"; assert_stray_metadata_refused "$RD" "metadata with a text layout_version"
+rm "$STRAY"; ln -s "$SCRATCH/copy-metadata.valid" "$STRAY"; assert_stray_metadata_refused "$RD" "a symlink to copy metadata"
+rm "$STRAY"
+STRAY="$RD/.agents/skills/repo/install-metadata.json"
+echo '{}' >"$STRAY"; assert_stray_metadata_refused "$RD" "an empty object in the Codex skill"
+cp "$SCRATCH/copy-metadata.valid" "$STRAY"; assert_stray_metadata_refused "$RD" "copy metadata in the Codex skill only"
+rm "$STRAY"
+# The same beside another tool's Codex skill, which never had a link.
+FC="$SCRATCH/foreign-codex-metadata"; new_target "$FC"; mkdir -p "$FC/.agents/skills/repo"
+printf '%s\n' 'hand-made skill' >"$FC/.agents/skills/repo/SKILL.md"
+echo '{"owner":"team"}' >"$FC/.agents/skills/repo/install-metadata.json"
+link_install "$FC" --link --root "$ROOT" --no-codex -y
+assert_eq "fixture: links beside a foreign Codex skill" "0" "$LINK_RC"
+for rel in .claude/skills/repo .claude/commands/repo; do
+    rm "$FC/$rel"; mkdir "$FC/$rel"; echo 'team notes' >"$FC/$rel/team-notes.md"
+done
+assert_stray_metadata_refused "$FC" "a foreign Codex skill's metadata"
+cp "$SCRATCH/linked-receipt" "$RD_META"
+# Without jq, a mode the flat reader cannot see is unreadable too.
+NOJQ_BIN="$SCRATCH/nojq-bin"; mkdir -p "$NOJQ_BIN"
+for tool in bash cat dirname grep head sed; do ln -s "$(command -v "$tool")" "$NOJQ_BIN/$tool"; done
+copy_metadata_nojq() {  # <file> -> accepted|refused, by the reader that has no jq
+    PATH="$NOJQ_BIN" "$NOJQ_BIN/bash" -c 'source "$1"; if install_metadata_is_copy "$2"; then echo accepted; else echo refused; fi' \
+        _ "$REPO_ROOT/lib/linked-install.sh" "$1" 2>&1
+}
+assert_eq "copy metadata is recognised without jq" "accepted" "$(copy_metadata_nojq "$SCRATCH/copy-metadata.valid")"
+assert_eq "a linked receipt is not copy metadata without jq" "refused" "$(copy_metadata_nojq "$SCRATCH/linked-receipt")"
+jq '{tool: .}' "$SCRATCH/copy-metadata.valid" >"$SCRATCH/copy-metadata.nested"
+assert_eq "nested fields are not copy metadata without jq" "refused" "$(copy_metadata_nojq "$SCRATCH/copy-metadata.nested")"
+split_linked_mode "$RD"
+UN_OUT="$(HOME="$FAKE_HOME" PATH="$NOJQ_BIN" "$NOJQ_BIN/bash" "$UNINSTALL_SH" -y "$RD" 2>&1)"; UN_RC=$?
+assert_eq "uninstall without jq refuses a receipt whose mode it cannot read" "1" "$UN_RC"
+assert_contains "...and names the receipt" "$UN_OUT" "from $RD_META without jq"
+assert_eq "...and keeps every preserved directory" "4" "$(find "$RD" -name team-notes.md | wc -l | tr -d ' ')"
+cp "$SCRATCH/linked-receipt" "$RD_META"
 for run in 1 2; do
     UN_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$RD" 2>&1)"; UN_RC=$?
     assert_eq "linked uninstall over preserved directories exits 0 on run $run" "0" "$UN_RC"
