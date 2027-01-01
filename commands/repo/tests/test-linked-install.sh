@@ -1387,20 +1387,73 @@ if git -C "$REPO_ROOT" cat-file -e 'v0.26.12:commands/repo/remote.md' 2>/dev/nul
 else
     skip "a retired reference behind a link that appears mid-run" "checkout lacks v0.26.12"
 fi
+# The other checkout pinned an edited pre-#676 reference. The linking one has the
+# same legacy names to migrate, and a stale repo-tidy unless it selected that verb.
+echo 'Local edit' >"$PAIR_A/.agents/skills/repo/references/tidy.md"
+mkdir -p "$PAIR_A/.repo"; echo '.agents/skills/repo/references/tidy.md' >"$PAIR_A/.repo/resync-ignore"
 PAIR_A_LATE_FP="$(tree_fingerprint "$PAIR_A/.agents")"
-for change in "mkdir:.claude/skills/repo:.agents/skills:after planning" \
-              "mkdir:.claude/skills/repo:.agents/skills/repo:after planning" \
-              "mv:.claude/skills/repo/install-metadata.json:.agents/skills:before the Codex stamp"; do
-    IFS=: read -r tool suffix rel when <<<"$change"
-    PAIR_H="$SCRATCH/pair-h"; rm -rf "$PAIR_H"; new_target "$PAIR_H"
-    copy_install "$PAIR_H" --skills=help
+PAIR_LATE_CHANGES=(  # <tool>:<suffix>:<linked path>:<when>:<verb installed>:<exit status>:<what it says, if not that the link appeared>
+    "mkdir:.claude/skills/repo:.agents/skills:after planning:help:0:"
+    "mkdir:.claude/skills/repo:.agents/skills/repo:after planning:help:0:"
+    "mktemp:repo-tidy/.resync-installed.XXXXXX:.agents/skills:while a skill is staged:tidy:0:"
+    "rm:/help.md:.agents/skills:between two migrated references:help:1:"
+    "rm:/help.md:.agents:between two migrated references:help:1:"
+    "rm:/help.md:.agents/skills/repo:between two migrated references:help:1:"
+    "find:-print:.agents/skills:after a stale skill was inspected:help:1:.agents/skills/repo-tidy/ (stale skill removal failed)"
+    "mv:.claude/skills/repo/install-metadata.json:.agents/skills:before the Codex stamp:help:0:"
+    "mktemp:.agents/skills/repo/.install-metadata.XXXXXX:.agents/skills:while the Codex stamp is staged:help:0:Could not update .agents/skills/repo/install-metadata.json"
+)
+if [[ -f "$PAIR_A/.agents/skills/repo/references/remote.md" ]] && command -v sha256sum >/dev/null 2>&1; then
+    PAIR_LATE_CHANGES+=("sha256sum:sha256sum:.agents/skills:after a retired reference was verified:help:1:.agents/skills/repo/references/remote.md (retirement failed)")
+else
+    skip "a link that appears after a retired reference was verified" "checkout lacks v0.26.12 or the host lacks sha256sum"
+fi
+for change in "${PAIR_LATE_CHANGES[@]}"; do
+    IFS=: read -r tool suffix rel when verb rc says <<<"$change"
+    PAIR_H="$SCRATCH/pair-h"; rm -rf "$PAIR_H" "$SCRATCH/swap-in"; new_target "$PAIR_H"
+    copy_install "$PAIR_H" --skills="$verb"
+    [[ -d "$PAIR_H/.agents/skills/repo-tidy" ]] || cp -R "$PAIR_H/.agents/skills/repo-help" "$PAIR_H/.agents/skills/repo-tidy"
+    for name in help tidy; do echo legacy >"$PAIR_H/.agents/skills/repo/references/$name.md"; done
+    [[ "$tool" != sha256sum ]] || cp "$PAIR_A/.agents/skills/repo/references/remote.md" "$PAIR_H/.agents/skills/repo/references/"
     ln -s "$PAIR_A/$rel" "$SCRATCH/swap-in"
     PAIR_OUT="$(cd "$PAIR_H" && swap_after "$tool" "$suffix" "$PAIR_H/$rel" "$SCRATCH/swap-in" \
         bash "$PAIR_H/.claude/skills/repo/scripts/resync-installed.sh" --source "$REPO_ROOT" 2>&1)"; PAIR_RC=$?
     assert_swapped "$PAIR_H/$rel"
-    assert_eq "a resync with $rel linked $when exits 0" "0" "$PAIR_RC"
-    assert_contains "...and says it left the link alone" "$PAIR_OUT" "$rel became a symlink during this run"
-    assert_eq "...and retires, removes and stamps nothing behind it" "$PAIR_A_LATE_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+    assert_eq "a resync with $rel linked $when exits $rc" "$rc" "$PAIR_RC"
+    assert_contains "...and says what it left alone" "$PAIR_OUT" "${says:-$rel became a symlink during this run}"
+    assert_eq "...and writes, retires, removes and stamps nothing behind it" "$PAIR_A_LATE_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+done
+# The migration's last step removes the emptied directory. A current source always
+# ships references, so the resync never gets there. Ask the library itself.
+PAIR_J="$SCRATCH/pair-j"; PAIR_K="$SCRATCH/pair-k"
+for root in "$PAIR_J" "$PAIR_K"; do
+    mkdir -p "$root/.agents/skills/repo/references"
+    cp "$PAIR_A/.agents/skills/repo/SKILL.md" "$root/.agents/skills/repo/"
+done
+echo legacy >"$PAIR_J/.agents/skills/repo/references/help.md"
+rm -rf "$SCRATCH/swap-in"; ln -s "$PAIR_K/.agents/skills" "$SCRATCH/swap-in"
+PAIR_OUT="$(swap_after rm /help.md "$PAIR_J/.agents/skills" "$SCRATCH/swap-in" \
+    bash -c 'source "$1/lib/codex-skill.sh"; codex_migrate_unpinned_references "$2" false echo' _ "$REPO_ROOT" "$PAIR_J" 2>&1)"; PAIR_RC=$?
+assert_swapped "$PAIR_J/.agents/skills"
+assert_eq "a migration whose directory became a link before the last step fails" "1" "$PAIR_RC"
+assert_eq "...having reported only its own file" "removed .agents/skills/repo/references/help.md" "$PAIR_OUT"
+if [[ -d "$PAIR_K/.agents/skills/repo/references" ]]; then ok "...and keeps the other checkout's empty references/"; else no "...and keeps the other checkout's empty references/"; fi
+# A hand-written skill can appear in the same way. It is not overwritten, so no
+# marker lands in it and a later uninstall leaves it too.
+for name in repo repo-help; do
+    PAIR_H="$SCRATCH/pair-h"; rm -rf "$PAIR_H" "$SCRATCH/swap-in"; new_target "$PAIR_H"
+    copy_install "$PAIR_H" --skills=help
+    mkdir "$SCRATCH/swap-in"; echo 'by hand' >"$SCRATCH/swap-in/SKILL.md"; echo 'notes' >"$SCRATCH/swap-in/notes.txt"
+    HAND_FP="$(tree_fingerprint "$SCRATCH/swap-in")"
+    PAIR_OUT="$(cd "$PAIR_H" && swap_after mkdir .claude/skills/repo "$PAIR_H/.agents/skills/$name" "$SCRATCH/swap-in" \
+        bash "$PAIR_H/.claude/skills/repo/scripts/resync-installed.sh" --source "$REPO_ROOT" 2>&1)"; PAIR_RC=$?
+    # Not assert_swapped: the resync may drop repo-help.aside as a stale skill.
+    if [[ ! -e "$SCRATCH/swap-in" ]]; then ok "fixture: $name was replaced during the run"; else no "fixture: $name was replaced during the run"; fi
+    assert_eq "a resync exits 0 when a hand-written $name skill appears after planning" "0" "$PAIR_RC"
+    assert_contains "...reports it as skipped" "$PAIR_OUT" "skipped   .agents/skills/$name/SKILL.md"
+    assert_eq "...and leaves it as it was" "$HAND_FP" "$(tree_fingerprint "$PAIR_H/.agents/skills/$name")"
+    HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$PAIR_H" >/dev/null 2>&1
+    assert_eq "...as does the uninstall after it" "$HAND_FP" "$(tree_fingerprint "$PAIR_H/.agents/skills/$name")"
 done
 # A source clone older than the link check would install an updater without it.
 # The current updater refuses that, before it writes anything. It has no reason to
@@ -1424,6 +1477,25 @@ if git -C "$REPO_ROOT" cat-file -e 'v0.31.20^{commit}' 2>/dev/null; then
     rm "$PAIR_I/.agents/skills"; ln -s "$SCRATCH/unmarked-skills" "$PAIR_I/.agents/skills"
     PAIR_OUT="$(cd "$PAIR_I" && bash "$PAIR_I/.claude/skills/repo/scripts/resync-installed.sh" --source "$OLD_SRC" 2>&1)"; PAIR_RC=$?
     assert_eq "the same source still refreshes a checkout whose link leads to unmarked skills" "0" "$PAIR_RC"
+    # The link may appear after that refusal was passed. The older updater must not
+    # be installed then either, or the same command would do the damage next time.
+    for flags in "" --no-codex; do
+        PAIR_H="$SCRATCH/pair-h"; rm -rf "$PAIR_H" "$SCRATCH/swap-in"; new_target "$PAIR_H"
+        copy_install "$PAIR_H" --skills=help $flags
+        mkdir -p "$PAIR_H/.agents/skills"
+        ln -s "$PAIR_A/.agents/skills" "$SCRATCH/swap-in"
+        PAIR_RESYNC="$PAIR_H/.claude/skills/repo/scripts/resync-installed.sh"
+        PAIR_OUT="$(cd "$PAIR_H" && swap_after mkdir .claude/skills/repo "$PAIR_H/.agents/skills" "$SCRATCH/swap-in" \
+            bash "$PAIR_RESYNC" --source "$OLD_SRC" 2>&1)"; PAIR_RC=$?
+        assert_swapped "$PAIR_H/.agents/skills"
+        assert_eq "an older source is refused the updater when the link appears after planning (exit 1${flags:+, $flags})" "1" "$PAIR_RC"
+        assert_contains "...says how to go on" "$PAIR_OUT" "update the source clone and retry"
+        if cmp -s "$RESYNC" "$PAIR_RESYNC"; then ok "...and the installed updater stays"; else no "...and the installed updater stays"; fi
+        PAIR_OUT="$(cd "$PAIR_H" && bash "$PAIR_RESYNC" --source "$OLD_SRC" 2>&1)"; PAIR_RC=$?
+        assert_eq "...so the same command again refuses before writing" "1" "$PAIR_RC"
+        assert_contains "...and says so" "$PAIR_OUT" "Nothing was written"
+        assert_eq "...with the other checkout as it was after both" "$PAIR_A_LATE_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+    done
 else
     skip "resync from a source without the link check" "checkout lacks v0.31.20"
 fi

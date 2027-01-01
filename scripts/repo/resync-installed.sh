@@ -603,6 +603,21 @@ linked_parent() {
   return 1
 }
 
+# linked_codex_skill — print the link when a marked router skill is reached
+# through one. Only a regular file is opened: reading a FIFO would block.
+linked_codex_skill() {
+  local link
+  [[ "$CODEX_EMITTER" == true ]] && link="$(linked_parent "$CODEX_SKILL_REL/SKILL.md")" || return 1
+  [[ -f "$TARGET/$CODEX_SKILL_REL/SKILL.md" ]] &&
+    grep -qF "$CODEX_MANAGED_MARKER" "$TARGET/$CODEX_SKILL_REL/SKILL.md" && printf '%s\n' "$link"
+}
+
+# unsafe_updater_link — print the same link when the source predates the check in
+# lib/codex-skill.sh. This updater leaves the link alone. The one that source
+# would install over it does not: its next run would delete what is behind the
+# link. Asked when planning, and again when the updater is about to be replaced.
+unsafe_updater_link() { ! declare -F codex_skill_linked_parent >/dev/null && linked_codex_skill; }
+
 # The Codex surface, when this install actually has one (see the header). The
 # SKILL.md is emitted by the same lib/codex-skill.sh function install.sh used, so
 # an untouched install reports "unchanged" rather than phantom drift; the
@@ -611,19 +626,12 @@ linked_parent() {
 # A skill reached through a linked `.agents`, `.agents/skills` or router
 # directory is not this repository's, whatever marker it carries (repo#1692).
 # Nothing is planned, stamped or removed there. It is named once, ahead of the
-# plan, in the words sync_one uses for any other symlinked parent. Only a regular
-# file is opened: reading a FIFO would block.
+# plan, in the words sync_one uses for any other symlinked parent.
 CODEX_ROOT=""
-CODEX_LINKED_PARENT=""
-if [[ "$CODEX_EMITTER" == true ]] && CODEX_LINKED_PARENT="$(linked_parent "$CODEX_SKILL_REL/SKILL.md")"; then
-  if [[ ! -f "$TARGET/$CODEX_SKILL_REL/SKILL.md" ]] || ! grep -qF "$CODEX_MANAGED_MARKER" "$TARGET/$CODEX_SKILL_REL/SKILL.md"; then
-    CODEX_LINKED_PARENT=""
-  elif ! declare -F codex_skill_linked_parent >/dev/null; then
-    # This run could leave the link alone. The updater it would install over
-    # itself could not, and the next run would delete what is behind it.
-    die "$TARGET/$CODEX_LINKED_PARENT is a symlink, and $SOURCE_ROOT predates the check that keeps a resync from
+CODEX_LINKED_PARENT="$(linked_codex_skill)"
+if _link="$(unsafe_updater_link)"; then
+  die "$TARGET/$_link is a symlink, and $SOURCE_ROOT predates the check that keeps a resync from
        deleting Codex skills through one. Update the source clone and retry. Nothing was written."
-  fi
 elif [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKILL_REL/SKILL.md"; then
   CODEX_ROOT="$TARGET/$CODEX_SKILL_REL"
   if [[ -d "$TARGET/$CODEX_REFERENCES_REL" ]] && ! declare -F codex_migrate_unpinned_references >/dev/null; then
@@ -689,7 +697,8 @@ fi
 # Deferred self-update: this script is one of the files it refreshes, so it goes
 # last (see the header). rename(2) already makes the swap safe; ordering makes it
 # obviously safe.
-plan "scripts/repo/resync-installed.sh" ".claude/skills/repo/scripts/resync-installed.sh" 1
+UPDATER_REL=".claude/skills/repo/scripts/resync-installed.sh"
+plan "scripts/repo/resync-installed.sh" "$UPDATER_REL" 1
 
 # ---------------------------------------------------------------------------
 # Apply (or, under --dry-run, evaluate) the plan.
@@ -721,8 +730,47 @@ emit() {
 # whose bytes match but which nobody can run is drift, not `unchanged`.
 exec_bit_missing() { [[ "$1" == 1 && ! -x "$2" ]]; }
 
+# write_refusal <dest-rel> — print why a destination must be left alone. Status 1
+# when it may be written.
+#
+# A symlinked PARENT (repo#880) is the first reason. In a linked consumer
+# .claude/skills/repo points into the link root, so a write "into" it would land
+# in the read-only tree every consumer on the machine shares — and a resync that
+# can write there is not a refresh of this repo. Every component between the
+# target root and the destination's directory counts.
+#
+# The other is a Codex path that is not ours, by the marker on the router skill
+# and on the skill itself. The plan left those out, but a hand-written skill can
+# have appeared since (repo#1692).
+write_refusal() {
+  local link router="${CODEX_SKILL_REL:-}/SKILL.md"
+  if link="$(linked_parent "$1")"; then printf 'symlinked parent (%s is a link)\n' "$link"; return 0; fi
+  [[ "$1" == .agents/* ]] || return 1
+  if ! codex_skill_is_managed "$TARGET/$router"; then
+    printf '%s carries no Repo Skills marker\n' "$router"
+  elif [[ "$1" == */SKILL.md && -e "$TARGET/$1" ]] && ! codex_skill_is_managed "$TARGET/$1" --include-pinned; then
+    printf 'it carries no Repo Skills marker\n'
+  else
+    return 1
+  fi
+}
+
+# publish <staged-abs> <dest-rel> — rename a staged file over its destination.
+# The refusals are asked again here, because staging takes time. The rename uses
+# relative names from inside the directory they were asked about, so a link that
+# replaces it afterwards is not followed. Status 1 when the rename fails, 3 for a
+# refusal and 4 for an updater that must not be installed, with the reason or the
+# link on stdout.
+publish() (
+  dir="$TARGET/${2%/*}"
+  cd -P -- "$dir" 2>/dev/null || return 1
+  write_refusal "$2" && return 3
+  [[ "$2" == "$UPDATER_REL" ]] && unsafe_updater_link && return 4
+  [[ . -ef "$dir" ]] && mv -f -- "./${1##*/}" "./${2##*/}" 2>/dev/null
+)
+
 sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
-  local src="$SOURCE_ROOT/$1" dst="$TARGET/$2" is_exec="$3" xform="$4" tmp dstdir link
+  local src="$SOURCE_ROOT/$1" dst="$TARGET/$2" is_exec="$3" xform="$4" tmp dstdir why status
 
   # The C10 pin check runs FIRST, ahead of even the missing-source check: a pin
   # is a statement about the destination, so it must hold whether or not the
@@ -742,15 +790,10 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
   if [[ -L "$dst" ]]; then
     N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "$2" "symlinked (dev-mode install)"; return
   fi
-  # A symlinked PARENT (repo#880). The check above covers a destination that is
-  # itself a link; it does not cover a DIRECTORY on the way to the destination
-  # being one. In a linked consumer .claude/skills/repo points into the link
-  # root, so a write "into" it would land in the read-only tree every consumer
-  # on the machine shares — and a resync that can write there is not a refresh
-  # of this repo. Walk every component between the target root and the
-  # destination's directory; any link skips the file, under --dry-run too.
-  if link="$(linked_parent "$2")"; then
-    N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "$2" "symlinked parent ($link is a link)"; return
+  # The check above covers a destination that is itself a link, not a DIRECTORY
+  # on the way to it, nor a skill someone else wrote. Under --dry-run too.
+  if why="$(write_refusal "$2")"; then
+    N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "$2" "$why"; return
   fi
 
   if [[ "$DRY_RUN" == true ]]; then
@@ -821,10 +864,18 @@ sync_one() {  # <source-rel> <dest-rel> <exec:0|1> <transform>
     N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (not executable)")
     report "FAILED" "$RED" "$2" "cannot make executable"; return
   fi
-  if ! mv -f "$tmp" "$dst" 2>/dev/null; then
-    rm -f "$tmp"
-    N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (rename failed)"); report "FAILED" "$RED" "$2" "cannot replace"; return
-  fi
+  status=0
+  why="$(publish "$tmp" "$2")" || status=$?
+  [[ "$status" -eq 0 ]] || rm -f "$tmp"
+  case "$status" in
+    0) ;;
+    3) N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "$2" "$why"; return ;;
+    4)
+      N_FAILED=$((N_FAILED + 1))
+      FAILED_PATHS+=("$2 ($why became a symlink, and $SOURCE_ROOT predates the check that keeps a resync from deleting Codex skills through one; update the source clone and retry)")
+      report "FAILED" "$RED" "$2" "the source's updater would follow $why"; return ;;
+    *) N_FAILED=$((N_FAILED + 1)); FAILED_PATHS+=("$2 (rename failed)"); report "FAILED" "$RED" "$2" "cannot replace"; return ;;
+  esac
   if [[ "$existed" == true ]]; then
     N_UPDATED=$((N_UPDATED + 1)); report "synced" "$GREEN" "$2" "$detail"
   else
@@ -1049,7 +1100,8 @@ stale_skill_dir_local_entries() {
 remove_stale_skill_dir() (
   local dir="$1" backup="$2"
   cd -P -- "$dir" || return 1
-  [[ . -ef "$dir" && ! -L "$dir" ]] && codex_skill_is_managed ./SKILL.md --include-pinned || return 1
+  codex_skill_is_managed ./SKILL.md --include-pinned && ! linked_parent "${dir#"$TARGET"/}/SKILL.md" >/dev/null &&
+    [[ . -ef "$dir" ]] || return 1
   mkdir -m 700 -- "$backup" || return 1
   if ! mv -- ./SKILL.md "$backup/"; then
     rmdir -- "$backup"
@@ -1221,6 +1273,7 @@ stamp_metadata() {  # <installed metadata path> <known layout>
   local dest="$1" layout="$2" tmp rel
   rel="${dest#"$TARGET"/}"
   tmp="$(mktemp "${dest%/*}/.install-metadata.XXXXXX")" || { warn "Could not stage $rel — version stamp skipped"; return; }
+  local -a put=(mv -f "$tmp" "$dest")
   if ! metadata_tracked_json "$VERSION" "$COMMIT" "${DEV_INSTALL:-false}" "${FILTERED:-false}" "$COMMANDS" "$GUARD_HOOK_INSTALLED" "$GUARD_POLICY" "$TAG" >"$tmp"; then
     rm -f "$tmp"
     warn "Could not write staged $rel — version stamp skipped"
@@ -1237,7 +1290,9 @@ stamp_metadata() {  # <installed metadata path> <known layout>
     warn "guard opt-out is not lost. Pull that source clone and resync again."
     return
   fi
-  mv -f "$tmp" "$dest" 2>/dev/null || { rm -f "$tmp"; warn "Could not update $rel — version stamp skipped"; }
+  # The Codex copy's directory may have been replaced while this was staged.
+  if [[ "$rel" == .agents/* ]]; then put=(publish "$tmp" "$rel"); fi
+  "${put[@]}" >/dev/null 2>&1 || { rm -f "$tmp"; warn "Could not update $rel — version stamp skipped"; }
 }
 
 stamp_sidecar() {

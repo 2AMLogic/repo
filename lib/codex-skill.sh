@@ -189,9 +189,24 @@ codex_skill_render() {
   fi
 }
 
+# _codex_remove_owned <root> <path> <command...>
+# Run <command> on <path> from inside the directory that holds it, once that
+# directory is known to be part of <root>'s own managed Codex surface. The
+# command gets a relative name, so if a link replaces the directory, or one above
+# it, after the check, the command still acts on the directory checked (repo#1692).
+# Status 1, with nothing run, when the directory is not <root>'s.
+_codex_remove_owned() (
+  local root="$1" dir="${2%/*}" name="${2##*/}"
+  shift 2
+  cd -P -- "$dir" 2>/dev/null || return 1
+  codex_skill_is_managed "$root/$CODEX_SKILL_REL/SKILL.md" && [[ ! -L "$dir" && . -ef "$dir" ]] || return 1
+  "$@" "./$name"
+)
+
 # Migrate flat command procedures from the old umbrella. Run the reporter
 # (<pinned|removed> <target-relative-path>) in the caller's shell so pin hits
-# and counts survive. Only remove the parent if all its children can go.
+# and counts survive. Only remove the parent if all its children can go. Each
+# removal asks again whose directory it is in; a refusal fails the migration.
 codex_migrate_unpinned_references() {
   local root="$1" dry="$2" report_path="$3" keep="${4:-}"
   local references="${root:?}/$CODEX_REFERENCES_REL" entry rel retained=false failed=0
@@ -222,7 +237,7 @@ codex_migrate_unpinned_references() {
       fi
       [[ "$dry" == true ]] && continue
     fi
-    if [[ "$dry" == true ]] || rm -f -- "$entry"; then
+    if [[ "$dry" == true ]] || _codex_remove_owned "$root" "$entry" rm -f --; then
       "$report_path" removed "$rel"
     else
       retained=true
@@ -233,7 +248,7 @@ codex_migrate_unpinned_references() {
     rel="$CODEX_REFERENCES_REL/"
     if [[ -n "${RESYNC_IGNORE_FILE:-}" ]] && resync_ignore_is_pinned "$rel"; then
       "$report_path" pinned "$rel"
-    elif [[ "$dry" == true ]] || rmdir -- "$references"; then
+    elif [[ "$dry" == true ]] || _codex_remove_owned "$root" "$references" rmdir --; then
       "$report_path" removed "$rel"
     else
       failed=1
