@@ -397,6 +397,60 @@ else
     no "uninstall kept the shared .agents/skills/ directory (a sibling lives there)"
 fi
 
+# A checkout path may hold a newline (repo#1676). The per-command scan handed
+# its paths on as newline-separated text, so such a path came back as two: the
+# part before the newline, and the rest as a path relative to the working
+# directory. `rm -rf` ran on both, and the skill the marker check had passed
+# stayed. The fixture is a copy, so that only the uninstaller meets the name.
+T6N_SRC="$(new_target uninstall-newline-src)"
+install_into "$T6N_SRC" --skills=help >/dev/null
+T6N_PARENT="$SCRATCH/uninstall-newline"
+T6N="$T6N_PARENT/"$'consumer\nexample'
+mkdir -p "$T6N_PARENT"
+cp -R "$T6N_SRC" "$T6N"
+# An unmarked sibling under the per-command prefix, and a directory symlink
+# whose target does carry the marker: both are foreign.
+mkdir -p "$T6N/.agents/skills/repo-mine" "$T6N_PARENT/linked-skill"
+printf -- '---\nname: repo-mine\ndescription: someone else\n---\n\nMINE\n' \
+    > "$T6N/.agents/skills/repo-mine/SKILL.md"
+printf -- '---\nname: repo-linked\ndescription: reached through a link\n---\n\n%s\n' "$MARKER" \
+    > "$T6N_PARENT/linked-skill/SKILL.md"
+ln -s "$T6N_PARENT/linked-skill" "$T6N/.agents/skills/repo-linked"
+# What the two halves of the split path named, seen from the parent directory.
+mkdir -p "$T6N_PARENT/consumer" "$T6N_PARENT/example/.agents/skills/repo-help"
+printf '%s\n' 'not the install' > "$T6N_PARENT/consumer/KEEP"
+printf '%s\n' 'not the install' > "$T6N_PARENT/example/.agents/skills/repo-help/KEEP"
+newline_outside_fp() {
+    local d
+    for d in consumer example linked-skill; do fingerprint "$T6N_PARENT/$d"; done
+}
+NL_TREE_FP="$(fingerprint "$T6N")"
+NL_OUTSIDE_FP="$(newline_outside_fp)"
+NL_MINE_FP="$(fingerprint "$T6N/.agents/skills/repo-mine")"
+
+OUT6N="$(cd "$T6N_PARENT" && printf 'n\n' | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$T6N" 2>&1)"; RC6N=$?
+assert_eq       "newline path: declining exits 0"                    "0" "$RC6N"
+assert_contains "newline path: the prompt counts the one managed command" \
+                "$OUT6N" "(1 per-command Codex skills)"
+assert_contains "newline path: the prompt lists the unmarked sibling as kept" \
+                "$OUT6N" "  .agents/skills/repo-mine/"
+assert_contains "newline path: the prompt lists the directory symlink as kept" \
+                "$OUT6N" "  .agents/skills/repo-linked/"
+assert_eq       "newline path: declining leaves the tree intact"     "$NL_TREE_FP" "$(fingerprint "$T6N")"
+assert_eq       "newline path: declining leaves its neighbours intact" \
+                "$NL_OUTSIDE_FP" "$(newline_outside_fp)"
+
+OUT6NY="$(cd "$T6N_PARENT" && printf 'y\n' | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$T6N" 2>&1)"; RC6NY=$?
+assert_eq       "newline path: confirming exits 0"                   "0" "$RC6NY"
+assert_absent   "newline path: the managed command is removed"       "$T6N/.agents/skills/repo-help"
+assert_absent   "newline path: the Codex skill dir is removed"       "$T6N/$CODEX_REL"
+assert_eq       "newline path: the unmarked sibling is intact" \
+                "$NL_MINE_FP" "$(fingerprint "$T6N/.agents/skills/repo-mine")"
+assert_eq       "newline path: the directory symlink still points at its target" \
+                "$T6N_PARENT/linked-skill" "$(readlink "$T6N/.agents/skills/repo-linked" 2>/dev/null)"
+assert_eq       "newline path: nothing outside the target was removed" \
+                "$NL_OUTSIDE_FP" "$(newline_outside_fp)"
+
 T7="$(new_target uninstall-prunes)"
 install_into "$T7" >/dev/null
 HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T7" >/dev/null 2>&1

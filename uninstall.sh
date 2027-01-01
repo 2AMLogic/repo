@@ -228,22 +228,28 @@ codex_dir_is_ours() {
 }
 
 # Per-command skills (repo#676): every `.agents/skills/repo-*/` whose SKILL.md
-# carries the marker. Unmarked ones (hand-made, or another tool's) are foreign.
-codex_command_dirs() {  # <managed|foreign>
-  local d
-  for d in "$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/; do
-    [[ -d "$d" ]] || continue
-    d="${d%/}"
-    if [[ ! -L "$d" ]] && codex_skill_is_managed "$d/SKILL.md"; then
-      [[ "$1" == managed ]] && echo "$d"
-    else
-      [[ "$1" == foreign ]] && echo "$d"
-    fi
-  done
-  return 0
-}
-CODEX_CMD_OURS="$(codex_command_dirs managed)"
-CODEX_CMD_FOREIGN="$(codex_command_dirs foreign)"
+# carries the marker. Unmarked ones (hand-made, or another tool's) are foreign,
+# and so is a symlinked directory, whatever it points at.
+#
+# One traversal fills two arrays, one whole pathname per element (repo#1676).
+# These were newline-separated strings read back a line at a time, so a target
+# path holding a newline came back as two paths, neither of them the directory
+# the marker check had passed, and the removal loop ran `rm -rf` on both.
+#
+# A pinned skill counts as ours: uninstall removes pins and names them in the
+# preview below (C10), so the pin-blind marker check is the right one here.
+CODEX_CMD_OURS=()
+CODEX_CMD_FOREIGN=()
+for _d in "$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/; do
+  [[ -d "$_d" ]] || continue
+  # Without its trailing slash, so that `-L` tests the entry and not its target.
+  _d="${_d%/}"
+  if [[ ! -L "$_d" ]] && codex_command_skill_is_managed "$_d"; then
+    CODEX_CMD_OURS+=("$_d")
+  else
+    CODEX_CMD_FOREIGN+=("$_d")
+  fi
+done
 
 agents_hooks_has_ours() {
   agents_json_read_object "$TARGET/.agents/hooks.json" | agents_hooks_has_owned_entries 2>/dev/null
@@ -283,7 +289,7 @@ agents_md_has_separate_block() {
 }
 
 agents_hooks_skip_symlink "$TARGET/.agents/hooks.json" || true
-[[ ( -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ) || ( -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ) ]] || codex_dir_is_ours || [[ -n "$CODEX_CMD_OURS" ]] || agents_hooks_has_ours || agents_md_has_separate_block \
+[[ ( -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ) || ( -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ) ]] || codex_dir_is_ours || [[ ${#CODEX_CMD_OURS[@]} -gt 0 ]] || agents_hooks_has_ours || agents_md_has_separate_block \
   || [[ "$LINKED" == true ]] \
   || { info "No Repo Skills install found in $TARGET"; exit 0; }
 
@@ -320,8 +326,8 @@ while IFS= read -r _rule; do
   [[ -n "$_rule" ]] || continue
   echo "  .gitignore $_rule entry (and its \"# Repo Skills\" comment line)"
 done < <(gitignore_rules_installed "$TARGET/.gitignore")
-if [[ "$LINKED" != true && -n "$CODEX_CMD_OURS" ]]; then
-  echo "  $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ ($(printf '%s\n' "$CODEX_CMD_OURS" | wc -l | tr -d ' ') per-command Codex skills)"
+if [[ "$LINKED" != true && ${#CODEX_CMD_OURS[@]} -gt 0 ]]; then
+  echo "  $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ (${#CODEX_CMD_OURS[@]} per-command Codex skills)"
 fi
 if codex_dir_is_ours && [[ "$LINKED" == true ]]; then
   echo "Will NOT remove (a real directory in a linked install; reported for manual cleanup):"
@@ -334,13 +340,15 @@ elif [[ -d "$CODEX_SKILL_DIR" ]]; then
   echo "Will NOT remove (present but not marked as installed by Repo Skills):"
   echo "  $CODEX_SKILL_REL/"
 fi
-if [[ -n "$CODEX_CMD_OURS" && "$LINKED" == true ]]; then
+# Each loop over these arrays sits behind a length check: Bash 3.2 under
+# `set -u` rejects "${array[@]}" on an empty array.
+if [[ ${#CODEX_CMD_OURS[@]} -gt 0 && "$LINKED" == true ]]; then
   echo "Will NOT remove (real directories in a linked install; reported for manual cleanup):"
-  while IFS= read -r _d; do echo "  ${_d#"$TARGET"/}/"; done <<<"$CODEX_CMD_OURS"
+  for _d in "${CODEX_CMD_OURS[@]}"; do echo "  ${_d#"$TARGET"/}/"; done
 fi
-if [[ -n "$CODEX_CMD_FOREIGN" ]]; then
+if [[ ${#CODEX_CMD_FOREIGN[@]} -gt 0 ]]; then
   echo "Will NOT remove (not marked as installed by Repo Skills):"
-  while IFS= read -r _d; do echo "  ${_d#"$TARGET"/}/"; done <<<"$CODEX_CMD_FOREIGN"
+  for _d in "${CODEX_CMD_FOREIGN[@]}"; do echo "  ${_d#"$TARGET"/}/"; done
 fi
 if [[ "$LINKED" == true && -n "$LINKED_ROOT" ]]; then
   echo "Will NOT touch the link root $LINKED_ROOT (shared by every consumer; prune it with: install.sh --host --root $(printf %q "$LINKED_ROOT") --prune)"
@@ -383,7 +391,7 @@ if [[ "$LINKED" == true ]]; then
   for rel in .claude/skills/repo .claude/commands/repo; do
     if [[ -d "$TARGET/$rel" && ! -L "$TARGET/$rel" ]]; then preserving_dirs=true; fi
   done
-  if codex_dir_is_ours || [[ -n "$CODEX_CMD_OURS" ]]; then preserving_dirs=true; fi
+  if codex_dir_is_ours || [[ ${#CODEX_CMD_OURS[@]} -gt 0 ]]; then preserving_dirs=true; fi
   if [[ "$preserving_dirs" == true ]] && ! linked_uninstall_receipt_present "$TARGET"; then
     mkdir -p "$TARGET/.repo"
     receipt="$TARGET/$LINKED_UNINSTALL_RECEIPT"
@@ -422,10 +430,10 @@ fi
 # marker proves it is ours. The parents are pruned with rmdir, not rm -rf, so a
 # sibling skill keeps its home. A linked surface is a symlink and goes as one;
 # in a linked install a copied (real) directory is left and reported.
-if [[ -n "$CODEX_CMD_OURS" ]]; then
-  while IFS= read -r _d; do
+if [[ ${#CODEX_CMD_OURS[@]} -gt 0 ]]; then
+  for _d in "${CODEX_CMD_OURS[@]}"; do
     if [[ "$LINKED" == true ]]; then leave_real_dir "${_d#"$TARGET"/}"; else rm -rf -- "$_d"; fi
-  done <<<"$CODEX_CMD_OURS"
+  done
   if [[ "$LINKED" != true ]]; then
     success "Removed per-command Codex skills ($CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/)"
   fi
