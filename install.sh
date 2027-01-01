@@ -1612,11 +1612,19 @@ clear_agents_wiring() {
 # holding EITHER marker goes to claude_md_block_rewrite, whose validation
 # refuses a lone half. Appending below a stray END marker would exit 0 and
 # leave two END markers, which the next install, resync and uninstall all
-# refuse (#1663).
+# refuse (#1663). Only a scan that found neither marker (grep status 1) allows
+# an append: a file that could not be scanned may hold either one.
 write_markdown_marker_block() {  # <md-file> <label> <block-file> [<success-note> [<already-in-place>]]
   local md_file="$1" label="$2" block_file="$3"
-  local note="${4:+ ($4)}" in_place="${5:-skills and commands were installed}"
-  if [[ -f "$md_file" ]] && grep -qF -e "$MARKER_BEGIN" -e "$MARKER_END" "$md_file"; then
+  local note="${4:+ ($4)}" in_place="${5:-skills and commands were installed}" scan=1
+  if [[ -f "$md_file" ]]; then
+    scan=0
+    grep -qF -e "$MARKER_BEGIN" -e "$MARKER_END" "$md_file" || scan=$?
+  fi
+  if [[ "$scan" -gt 1 ]]; then
+    rm -f "$block_file"
+    error "Could not scan $md_file for the REPO-SKILLS markers (grep exit $scan); $label is untouched. Make it readable and re-run ($in_place)."
+  elif [[ "$scan" -eq 0 ]]; then
     if claude_md_block_rewrite "$md_file" "$MARKER_BEGIN" "$MARKER_END" "$block_file"; then
       info "Backed up $label to $CLAUDE_MD_BLOCK_BACKUP before rewriting"
       success "Updated REPO-SKILLS block in $label$note"

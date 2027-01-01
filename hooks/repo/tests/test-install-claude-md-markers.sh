@@ -26,6 +26,7 @@
 #     untouched, and exits non-zero from install.sh
 #   - a file holding only one of the two markers is such a layout, in CLAUDE.md
 #     and AGENTS.md, in copy and linked mode: nothing is appended to it (#1663)
+#   - nor to a file whose marker scan fails, since its layout is unknown
 
 set -uo pipefail
 
@@ -49,7 +50,8 @@ for f in "$INSTALL_SH" "$UNINSTALL_SH" "$REPO_ROOT/lib/claude-md-block.sh"; do
 done
 
 SCRATCH="$(alloc_scratch)" || exit 1
-trap 'rm -rf "$SCRATCH"' EXIT
+# `--host` makes its version tree read-only; restore owner write so rm can empty it.
+trap 'find "$SCRATCH" -type d ! -perm -0200 -exec chmod u+w {} +; rm -rf "$SCRATCH"' EXIT
 
 # ---------------------------------------------------------------------------
 # Byte-exact file comparison. Deliberately file-to-file rather than
@@ -523,6 +525,21 @@ lone_end_install() {  # <copy|linked> <target> -> install output; returns the in
         bash "$INSTALL_SH" -y --skills=help "$2" 2>&1 </dev/null
     fi
 }
+# A grep that fails as on an unreadable file, for $LONE_UNREADABLE only. Denying
+# read permission instead would not stop a suite that runs as root.
+LONE_BIN="$SCRATCH/lone-end-bin"
+mkdir -p "$LONE_BIN"
+cat > "$LONE_BIN/grep" <<SHIM
+#!/usr/bin/env bash
+for arg in "\$@"; do
+    if [[ "\$arg" == "\$LONE_UNREADABLE" ]]; then
+        echo "grep: \$arg: Permission denied" >&2
+        exit 2
+    fi
+done
+exec "$(command -v grep)" "\$@"
+SHIM
+chmod +x "$LONE_BIN/grep"
 count_of() {  # <file> <needle> -> number of lines holding the needle
     grep -cF -- "$2" "$1" || true
 }
@@ -542,6 +559,20 @@ for LONE_MODE in copy linked; do
         printf 'Notes above.\n<!-- END REPO-SKILLS -->\nNotes below.\n' > "$LONE_T/$LONE_FILE"
         chmod 640 "$LONE_T/$LONE_FILE"
         cp "$LONE_T/$LONE_FILE" "$SCRATCH/lone-end-before"
+
+        # A failed scan says nothing about the markers, so it is no licence to append.
+        LONE_TMP="$SCRATCH/lone-end-tmp-$LONE_MODE-$LONE_FILE"
+        mkdir -p "$LONE_TMP"
+        LONE_OUT="$(export TMPDIR="$LONE_TMP" LONE_UNREADABLE="$LONE_T/$LONE_FILE" PATH="$LONE_BIN:$PATH"
+            lone_end_install "$LONE_MODE" "$LONE_T")"; LONE_RC=$?
+        assert_eq       "$LONE_CASE: a failed marker scan exits non-zero" "1" "$LONE_RC"
+        assert_contains "$LONE_CASE: the scan error names the file and what is in place" "$LONE_OUT" \
+            "Could not scan $LONE_T/$LONE_FILE for the REPO-SKILLS markers (grep exit 2); $LONE_FILE is untouched. Make it readable and re-run ($LONE_IN_PLACE)."
+        assert_not_contains "$LONE_CASE: a failed scan never claims an append" "$LONE_OUT" "Appended REPO-SKILLS block to $LONE_FILE"
+        assert_bytes    "$LONE_CASE: a failed scan leaves the bytes alone" "$LONE_T/$LONE_FILE" "$SCRATCH/lone-end-before"
+        assert_eq       "$LONE_CASE: a failed scan leaves the mode alone" "-rw-r-----" "$(mode_of "$LONE_T/$LONE_FILE")"
+        assert_eq       "$LONE_CASE: a failed scan leaves no temporary block behind" "" \
+            "$(grep -rlF '<!-- BEGIN REPO-SKILLS -->' "$LONE_TMP" || true)"
 
         LONE_OUT="$(lone_end_install "$LONE_MODE" "$LONE_T")"; LONE_RC=$?
         assert_eq       "$LONE_CASE: install exits non-zero" "1" "$LONE_RC"
