@@ -13,6 +13,23 @@ install_metadata_parses() {
   jq -se 'length == 1 and (.[0] | type == "object")' "$1" >/dev/null 2>&1
 }
 
+# True for the C5 file a copy install writes: a regular file holding a version,
+# a commit and a numeric layout_version. A linked receipt (L5) has no version or
+# commit. Without jq, accept only the lines metadata_tracked_json emits.
+install_metadata_is_copy() {  # <file>
+  local line
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  if command -v jq >/dev/null 2>&1; then
+    jq -se 'length == 1 and (.[0] | type == "object"
+      and ([.version, .commit] | all(type == "string" and . != ""))
+      and (.layout_version | type == "number"))' "$1" >/dev/null 2>&1
+  else
+    for line in '"version": "[^"]' '"commit": "[^"]' '"layout_version": [0-9]'; do
+      grep -q "^  $line" "$1" 2>/dev/null || return 1
+    done
+  fi
+}
+
 # Read a top-level string from either install metadata file, looking only at its
 # first JSON document. $(...) drops NULs and trailing newlines, so a value
 # holding either prints nothing: it must not reach a caller as the different
@@ -33,7 +50,9 @@ linked_metadata_field() {  # <file> <field>
 # as "not linked" would let uninstall delete real directories a linked consumer
 # keeps, and let an install drop the saved guard policy and strand the receipt.
 linked_metadata_require_readable() {  # <file>
-  [[ -f "$1" ]] || return 0
+  [[ -e "$1" || -L "$1" ]] || return 0
+  [[ -f "$1" ]] ||
+    error "cannot read $1: expected a file. Nothing was changed. Move it aside or restore it from Git, then run this again."
   if command -v jq >/dev/null 2>&1; then
     install_metadata_parses "$1" ||
       error "cannot read $1: expected exactly one JSON object. Nothing was changed. Repair the file or restore it from Git, then run this again."

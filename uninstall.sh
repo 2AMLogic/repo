@@ -215,14 +215,13 @@ fi
 
 # A receipt with any other mode is not proof of a copy install: a damaged
 # "linked" reads the same way. Before directories are deleted as copied payload,
-# the metadata every copy install writes has to be there too.
+# the C5 metadata every copy install writes has to be there too. Only the Claude
+# copy counts: .agents/skills/ is shared, so a file there may be another tool's.
 require_copy_evidence() {
-  local rel
+  local skill_dir="$TARGET/.claude/skills/repo"
   [[ "$LINKED" != true && ( -e "$LINKED_METADATA" || -L "$LINKED_METADATA" ) ]] || return 0
-  for rel in .claude/skills/repo "$CODEX_SKILL_REL"; do
-    [[ -L "$TARGET/$rel" || ! -f "$TARGET/$rel/install-metadata.json" ]] || return 0
-  done
-  error "cannot tell whether $TARGET is a linked or a copy install: $LINKED_METADATA exists without a \"mode\" of exactly \"linked\", and no copy-install metadata was found. Nothing was changed. Repair that file or restore it from Git. If this is a copy install, move the file aside. Then run this again."
+  if [[ ! -L "$skill_dir" ]] && install_metadata_is_copy "$skill_dir/install-metadata.json"; then return 0; fi
+  error "cannot tell whether $TARGET is a linked or a copy install: $LINKED_METADATA exists without a \"mode\" of exactly \"linked\", and $skill_dir/install-metadata.json is not the metadata a copy install writes. Nothing was changed. Repair .repo/install-metadata.json or restore it from Git. If this is a copy install, move .repo/install-metadata.json aside. Then run this again."
 }
 
 # Ours to remove only when the marker proves this package wrote it. A `repo`

@@ -121,31 +121,41 @@ split_linked_mode() {
 
 # Damage a receipt in ways that keep its first object readable, or not at all.
 # Every command given must refuse it, name it and change nothing.
-RECEIPT_DAMAGE=('{}' 'accidental trailing text' TRUNCATED)
+RECEIPT_DAMAGE=('{}' 'accidental trailing text' TRUNCATED DIRECTORY)
 assert_damaged_receipt_refused() {  # <target> <label> <command...>
     local tgt="$1" label="$2" file="$1/.repo/install-metadata.json" damage before out rc; shift 2
     cp "$file" "$SCRATCH/receipt.saved"
     for damage in "${RECEIPT_DAMAGE[@]}"; do
-        if [[ "$damage" == TRUNCATED ]]; then : >"$file"; else printf '%s\n' "$damage" >>"$file"; fi
+        case "$damage" in
+            TRUNCATED) : >"$file" ;;
+            DIRECTORY) rm "$file"; mkdir "$file" ;;
+            *) printf '%s\n' "$damage" >>"$file" ;;
+        esac
         before="$(tree_fingerprint "$tgt")"
         out="$(HOME="$FAKE_HOME" "$@" "$tgt" 2>&1 </dev/null)"; rc=$?
         assert_eq "$label refuses a damaged receipt ($damage)" "1" "$rc"
         assert_contains "$label names the damaged receipt ($damage)" "$out" "cannot read $file"
         assert_eq "$label changes nothing beside a damaged receipt ($damage)" "$before" "$(tree_fingerprint "$tgt")"
+        rm -rf "$file"
         cp "$SCRATCH/receipt.saved" "$file"
     done
 }
 
 # Run a command on a terminal. When it asks to proceed, append `{}` to the
-# receipt, as another process could, and then answer yes.
+# receipt, as another process could, and then answer yes. A command that asks
+# anything else is killed at the deadline, and its output is still printed.
 cat >"$SCRATCH/damage-at-prompt.py" <<'PY'
-import os, pty, sys
+import os, pty, select, signal, sys, time
 receipt, command = sys.argv[1], sys.argv[2:]
 pid, fd = pty.fork()
 if pid == 0:
     os.execvp(command[0], command)
-out, answered = b"", False
+out, answered, deadline = b"", False, time.monotonic() + 120
 while True:
+    if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+        os.killpg(pid, signal.SIGKILL)
+        out += b"\n[no exit within 120 seconds; killed]\n"
+        break
     try:
         data = os.read(fd, 4096)
     except OSError:  # Linux reports the closed terminal as EIO
@@ -170,6 +180,7 @@ assert_prompt_damage_refused() {  # <target> <label> <message> <command...> — 
     echo '{}' >>"$file"; damaged="$(tree_fingerprint "$tgt")"; rm "$file"
     if [[ -f "$SCRATCH/receipt.saved" ]]; then cp "$SCRATCH/receipt.saved" "$file"; fi
     PROMPT_OUT="$(HOME="$FAKE_HOME" python3 "$SCRATCH/damage-at-prompt.py" "$file" "$@" "$tgt" 2>&1 </dev/null)"; rc=$?
+    if [[ "$rc" == 99 ]]; then printf '%s\n' "$PROMPT_OUT" | sed 's/^/      | /'; fi
     assert_eq "$label refuses a receipt damaged at the prompt" "1" "$rc"
     assert_contains "$label names the receipt damaged at the prompt" "$PROMPT_OUT" "$message"
     assert_eq "$label changes nothing after the prompt" "$damaged" "$(tree_fingerprint "$tgt")"
@@ -1506,10 +1517,54 @@ done
 # Nor does a receipt that only appears while the prompt is open.
 rm "$RD_META"
 assert_prompt_damage_refused "$RD" "uninstall without a receipt" "$RD_META exists without" bash "$UNINSTALL_SH"
+# Nor does a file that merely has the name of copy metadata, or the real thing
+# in the shared .agents/skills/, whether the receipt is there from the start or
+# only appears at the prompt.
+(source "$REPO_ROOT/lib/metadata.sh" && metadata_tracked_json "$VER" abc1234 false false help) >"$SCRATCH/copy-metadata.valid"
+assert_stray_metadata_refused() {  # <target> <label>
+    local tgt="$1" label="$2" meta="$1/.repo/install-metadata.json" before out rc
+    jq 'del(.mode)' "$SCRATCH/linked-receipt" >"$meta"
+    before="$(tree_fingerprint "$tgt")"
+    out="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$tgt" 2>&1)"; rc=$?
+    assert_eq "uninstall refuses real directories beside $label" "1" "$rc"
+    assert_contains "...and names the receipt beside $label" "$out" "$meta exists without"
+    assert_eq "...and changes nothing beside $label" "$before" "$(tree_fingerprint "$tgt")"
+    rm "$meta"
+    assert_prompt_damage_refused "$tgt" "uninstall beside $label" "$meta exists without" bash "$UNINSTALL_SH"
+}
+STRAY="$RD/.claude/skills/repo/install-metadata.json"
+echo '{}' >"$STRAY"; assert_stray_metadata_refused "$RD" "an empty object"
+cp "$SCRATCH/linked-receipt" "$STRAY"; assert_stray_metadata_refused "$RD" "a copied linked receipt"
+jq 'del(.commit)' "$SCRATCH/copy-metadata.valid" >"$STRAY"; assert_stray_metadata_refused "$RD" "metadata without a commit"
+jq '.layout_version = "1"' "$SCRATCH/copy-metadata.valid" >"$STRAY"; assert_stray_metadata_refused "$RD" "metadata with a text layout_version"
+rm "$STRAY"; ln -s "$SCRATCH/copy-metadata.valid" "$STRAY"; assert_stray_metadata_refused "$RD" "a symlink to copy metadata"
+rm "$STRAY"
+STRAY="$RD/.agents/skills/repo/install-metadata.json"
+echo '{}' >"$STRAY"; assert_stray_metadata_refused "$RD" "an empty object in the Codex skill"
+cp "$SCRATCH/copy-metadata.valid" "$STRAY"; assert_stray_metadata_refused "$RD" "copy metadata in the Codex skill only"
+rm "$STRAY"
+# The same beside another tool's Codex skill, which never had a link.
+FC="$SCRATCH/foreign-codex-metadata"; new_target "$FC"; mkdir -p "$FC/.agents/skills/repo"
+printf '%s\n' 'hand-made skill' >"$FC/.agents/skills/repo/SKILL.md"
+echo '{"owner":"team"}' >"$FC/.agents/skills/repo/install-metadata.json"
+link_install "$FC" --link --root "$ROOT" --no-codex -y
+assert_eq "fixture: links beside a foreign Codex skill" "0" "$LINK_RC"
+for rel in .claude/skills/repo .claude/commands/repo; do
+    rm "$FC/$rel"; mkdir "$FC/$rel"; echo 'team notes' >"$FC/$rel/team-notes.md"
+done
+assert_stray_metadata_refused "$FC" "a foreign Codex skill's metadata"
 cp "$SCRATCH/linked-receipt" "$RD_META"
 # Without jq, a mode the flat reader cannot see is unreadable too.
 NOJQ_BIN="$SCRATCH/nojq-bin"; mkdir -p "$NOJQ_BIN"
 for tool in bash cat dirname grep head sed; do ln -s "$(command -v "$tool")" "$NOJQ_BIN/$tool"; done
+copy_metadata_nojq() {  # <file> -> accepted|refused, by the reader that has no jq
+    PATH="$NOJQ_BIN" "$NOJQ_BIN/bash" -c 'source "$1"; if install_metadata_is_copy "$2"; then echo accepted; else echo refused; fi' \
+        _ "$REPO_ROOT/lib/linked-install.sh" "$1" 2>&1
+}
+assert_eq "copy metadata is recognised without jq" "accepted" "$(copy_metadata_nojq "$SCRATCH/copy-metadata.valid")"
+assert_eq "a linked receipt is not copy metadata without jq" "refused" "$(copy_metadata_nojq "$SCRATCH/linked-receipt")"
+jq '{tool: .}' "$SCRATCH/copy-metadata.valid" >"$SCRATCH/copy-metadata.nested"
+assert_eq "nested fields are not copy metadata without jq" "refused" "$(copy_metadata_nojq "$SCRATCH/copy-metadata.nested")"
 split_linked_mode "$RD"
 UN_OUT="$(HOME="$FAKE_HOME" PATH="$NOJQ_BIN" "$NOJQ_BIN/bash" "$UNINSTALL_SH" -y "$RD" 2>&1)"; UN_RC=$?
 assert_eq "uninstall without jq refuses a receipt whose mode it cannot read" "1" "$UN_RC"
