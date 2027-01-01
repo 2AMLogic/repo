@@ -1129,10 +1129,33 @@ linked_warn_gitignored_links() {
   return 0
 }
 
-# linked_apply <staged-settings> <guard-matchers> — publish the prepared
-# settings once the links exist.
+# linked_settings_path — print the file a link merges its hooks into:
+# settings.json, or the regular file in this checkout that a settings.json
+# symlink resolves to. The consumer owns that link (L8), so the merge goes
+# through it and never replaces it. Prints the reason instead, and fails, for a
+# link that is dangling or leaves the checkout, for a path that is not a
+# regular file, and for a file inside a copied directory this link removes.
+linked_settings_path() {
+  local path dir d
+  if ! path="$(copy_hook_settings_path 2>/dev/null)"; then
+    printf '%s\n' "$SETTINGS_JSON is not a regular file or a link to one inside $TARGET, so its hooks cannot be merged. Point it at a file in this checkout, or replace it with a regular file."
+    return 1
+  fi
+  dir="$(cd "${path%/*}" 2>/dev/null && pwd -P)" || dir="${path%/*}"
+  for d in ${LINKED_COPY_DIRS[@]+"${LINKED_COPY_DIRS[@]}"}; do
+    if d="$(cd "$d" 2>/dev/null && pwd -P)" && [[ "$dir/" == "$d/"* ]]; then
+      printf '%s\n' "$SETTINGS_JSON resolves to $path, inside the copied ${d#"$TARGET"/} that linking removes. Move that file out of the directory and point the link at its new place."
+      return 1
+    fi
+  done
+  printf '%s\n' "$path"
+}
+
+# linked_apply <staged-settings> <guard-matchers> <settings> — publish the
+# prepared settings to <settings>, the path linked_settings_path resolved,
+# once the links exist.
 linked_apply() {
-  local staged="$1" guard_matchers="$2" rel sub p d meta_tmp
+  local staged="$1" guard_matchers="$2" settings="$3" rel sub p d meta_tmp
   local agy_guard=false agy_discovery=false LINKED_MANIFEST_OWNED=false
   if [[ "$CODEX" == true ]] && linked_agents_manifest_owned "$TARGET"; then
     LINKED_MANIFEST_OWNED=true
@@ -1164,7 +1187,17 @@ linked_apply() {
     ln -s "$LINKED_CHANNEL_HOME/$sub" "$p" || error "could not create the symlink $p"
     success "Linked $rel -> $LINK_ROOT/repo/$LINK_CHANNEL/$sub"
   done < <(linked_link_specs)
-  if ! cmp -s "$staged" "$SETTINGS_JSON"; then mv -f -- "$staged" "$SETTINGS_JSON"; fi
+  # Publish only to the file the contents were staged from: resolve it again,
+  # now that the payload has changed. agents_json_replace keeps that file's
+  # mode and refuses a symlink or a non-file in its place.
+  if ! cmp -s "$staged" "$settings"; then
+    # A re-run finds links, not copied directories, so it would keep the
+    # copy-mode entries a switch removes: they have to go by hand first.
+    local unmerged="its hooks were not merged. The links are in place and the file keeps the hook entries it had. Remove its Repo Skills entries by hand, then re-run install.sh --link."
+    [[ "$(linked_settings_path)" == "$settings" ]] ||
+      error "$SETTINGS_JSON stopped resolving to $settings while the links were written, so $unmerged"
+    agents_json_replace "$staged" "$settings" || error "could not replace $settings, so $unmerged"
+  fi
   if [[ "$CODEX" == true ]] && linked_agents_manifest "$TARGET" true; then
     warn_gitignored_payload "$TARGET" "$TARGET/$LINKED_AGENTS_MANIFEST_REL"
     if ! git -C "$TARGET" check-ignore -q "$LINKED_AGENTS_MANIFEST_REL" 2>/dev/null; then
@@ -1276,12 +1309,22 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     error "both copy and linked config paths exist. Merge the two by hand at .repo/config.json before linking."
   fi
 
-  # A preview stages outside the consumer. For a real link, stay on the
-  # destination filesystem so publishing settings takes a single rename.
-  local stage_parent="${TMPDIR:-/tmp}" stage_dir staged guard_matchers
+  local stage_parent="${TMPDIR:-/tmp}" stage_dir staged guard_matchers linked_settings
   if [[ "$DRY_RUN" != true ]]; then
     confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
-    stage_parent="$TARGET/.claude"
+  fi
+  # The hooks are merged into the file settings.json resolves to. Where that
+  # cannot be one, the run stops before it changes anything and a preview says
+  # so.
+  if ! linked_settings="$(linked_settings_path)"; then
+    [[ "$DRY_RUN" == true ]] || error "$linked_settings Nothing was changed."
+    warning "$linked_settings The real run stops there and writes nothing. Fix the file, then preview again."
+    exit 0
+  fi
+  # A preview stages outside the consumer. A real link stages beside the file
+  # it replaces, so publishing the settings takes a single rename.
+  if [[ "$DRY_RUN" != true ]]; then
+    stage_parent="${linked_settings%/*}"
     mkdir -p "$stage_parent"
   fi
   stage_dir="$(mktemp -d "$stage_parent/.settings.XXXXXX")" || error "could not create a scratch directory for linked settings"
@@ -1357,7 +1400,7 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     exit 0
   fi
 
-  linked_apply "$staged" "$guard_matchers"
+  linked_apply "$staged" "$guard_matchers" "$linked_settings"
   echo ""
   success "Repo Skills linked: $TARGET -> $LINK_ROOT/repo/$LINK_CHANNEL (v$LINKED_MIN_VERSION). Commit the symlinks and .repo/install-metadata.json. Try /repo:help in Claude Code."
   exit 0
