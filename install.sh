@@ -686,24 +686,6 @@ host_mode() {
 
 # --- consumer side (--link) --------------------------------------------------
 
-# linked_metadata_field <file> <field> — a string field of a metadata file.
-linked_metadata_field() {
-  local f="$1" k="$2"
-  if [[ -f "$f" ]]; then
-    if command -v jq >/dev/null 2>&1; then
-      jq -r --arg k "$k" 'if (.[$k]? | type) == "string" then .[$k] else empty end' "$f" 2>/dev/null || true
-    else
-      sed -n "s/.*\"$k\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$f" | head -n1
-    fi
-  fi
-  return 0
-}
-
-# linked_metadata_is_linked <file> — true when it records `"mode": "linked"`.
-linked_metadata_is_linked() {
-  [[ -f "$1" ]] && grep -q '"mode"[[:space:]]*:[[:space:]]*"linked"' "$1"
-}
-
 # linked_cmd <event> <what> — the version-independent, FAIL-CLOSED command wired
 # into settings.json (L6): it names the channel's dispatcher and an event, never
 # a shipped hook file, and when the dispatcher is missing or unexecutable it
@@ -1280,8 +1262,8 @@ linked_to_copy_switch() {
       info "Removed the linked $rel (switching to copy mode)"
     fi
   done < <(linked_link_specs)
-  if linked_metadata_is_linked "$TARGET/.repo/install-metadata.json"; then
-    rm -f -- "$TARGET/.repo/install-metadata.json"
+  if linked_metadata_is_linked "$LINKED_METADATA"; then
+    rm -f -- "$LINKED_METADATA"
     info "Removed .repo/install-metadata.json (linked-mode metadata)"
   fi
   return 0
@@ -1698,13 +1680,11 @@ saved_guard_policy() {
   # copy-mode file.
   for f in "$LINKED_METADATA" "$INSTALLED_METADATA"; do
     if [[ "$f" == "$LINKED_METADATA" ]] && ! linked_metadata_is_linked "$f"; then continue; fi
-    [[ -f "$f" ]] || continue
-    if command -v jq >/dev/null 2>&1; then
-      _s="$(jq -r 'if (.guardHook? | type) == "string" then .guardHook else empty end' "$f" 2>/dev/null || true)"
-    else
-      _s="$(sed -n 's/.*"guardHook"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -n1)"
+    SAVED_GUARD_POLICY="$(linked_metadata_field "$f" guardHook)"
+    if [[ -n "$SAVED_GUARD_POLICY" ]]; then
+      SAVED_GUARD_POLICY_FILE="$f"
+      return 0
     fi
-    if [[ -n "$_s" ]]; then SAVED_GUARD_POLICY_FILE="$f"; SAVED_GUARD_POLICY="$_s"; return 0; fi
   done
   return 0
 }

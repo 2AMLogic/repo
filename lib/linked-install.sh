@@ -8,6 +8,22 @@ linked_link_specs() {
   printf '%s\tcodex-skills\n' "$CODEX_SKILL_REL"
 }
 
+# Read a top-level string from either install metadata file. Without jq,
+# handle the flat, one-field-per-line format emitted by the installer.
+linked_metadata_field() {  # <file> <field>
+  local f="$1" k="$2"
+  [[ -f "$f" ]] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -r --arg k "$k" 'if (.[$k]? | type) == "string" then .[$k] else empty end' "$f" 2>/dev/null || true
+  else
+    sed -n "s/.*\"$k\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$f" | head -n1
+  fi
+}
+
+linked_metadata_is_linked() {
+  [[ "$(linked_metadata_field "$1" mode)" == linked ]]
+}
+
 # Antigravity's default scan stops at the linked parent. Its manifest scans the
 # children of that parent, so new skills become discoverable on channel updates.
 LINKED_AGENTS_MANIFEST_REL=.agents/skills.json

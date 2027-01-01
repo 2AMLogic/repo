@@ -183,18 +183,10 @@ LINKED_METADATA="$TARGET/.repo/install-metadata.json"
 LINKED=false
 LINKED_ROOT=""
 LINKED_CHANNEL=""
-_linked_field() {  # <json-field> -> value from $LINKED_METADATA, or empty
-  [[ -f "$LINKED_METADATA" ]] || return 0
-  if command -v jq >/dev/null 2>&1; then
-    jq -r --arg k "$1" 'if (.[$k]? | type) == "string" then .[$k] else empty end' "$LINKED_METADATA" 2>/dev/null || true
-  else
-    sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$LINKED_METADATA" | head -n1
-  fi
-}
-if [[ "$(_linked_field mode)" == linked ]]; then
+if linked_metadata_is_linked "$LINKED_METADATA"; then
   LINKED=true
-  LINKED_ROOT="$(_linked_field link_root)"
-  LINKED_CHANNEL="$(_linked_field channel)"
+  LINKED_ROOT="$(linked_metadata_field "$LINKED_METADATA" link_root)"
+  LINKED_CHANNEL="$(linked_metadata_field "$LINKED_METADATA" channel)"
   if [[ -n "$LINKED_ROOT" && -n "$LINKED_CHANNEL" ]]; then
     LINKED_DISPATCH_PATH="$LINKED_ROOT/repo/$LINKED_CHANNEL/hooks/dispatch.sh"
   fi
@@ -459,7 +451,7 @@ fi
 # The linked-mode metadata file, and nothing else under .repo/ — the directory
 # is the consumer's own config home (config.json, logs/, release policy, scrub
 # settings all live there). Removed only when it records a linked install.
-if [[ "$(_linked_field mode)" == linked ]]; then
+if linked_metadata_is_linked "$LINKED_METADATA"; then
   rm -f -- "$LINKED_METADATA"
   success "Removed .repo/install-metadata.json"
   rmdir "$TARGET/.repo" 2>/dev/null || true

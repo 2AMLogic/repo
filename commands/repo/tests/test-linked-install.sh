@@ -109,6 +109,16 @@ copy_install() {  # <target> [install.sh args...] — the default, copy mode
     (cd "$tgt" && HOME="$FAKE_HOME" bash "$INSTALL_SH" -y "$@" "$tgt" >/dev/null 2>&1 </dev/null)
 }
 
+# A newline between the key and value must not change the install mode.
+split_linked_mode() {
+    local file="$1/.repo/install-metadata.json"
+    sed 's/"mode":[[:space:]]*"linked"/"mode":\
+    "linked"/' "$file" >"$file.tmp"
+    assert_contains "fixture puts the mode value on the next line" "$(cat "$file.tmp")" $'"mode":\n    "linked"'
+    assert_eq "reformatting preserves the linked metadata" "$(jq -Sc . "$file")" "$(jq -Sc . "$file.tmp")"
+    mv "$file.tmp" "$file"
+}
+
 guard_decision() {  # <cwd> <command> [hook] -> deny|ask|allow, as the harness would see it
     local cwd="$1" cmd="$2" hook="${3:-$GUARD}" out
     out="$(jq -nc --arg c "$cmd" --arg w "$cwd" '{tool_input:{command:$c}, cwd:$w}' \
@@ -882,10 +892,18 @@ assert_eq "--link --no-guard exits 0" "0" "$LINK_RC"
 assert_eq "--no-guard wires no PreToolUse dispatcher" "" "$(wired_cmd "$CG" PreToolUse Bash)"
 assert_eq "--no-guard is persisted in the linked metadata" "disabled" "$(jq -r .guardHook "$CG/.repo/install-metadata.json" 2>/dev/null)"
 assert_eq "the SessionStart dispatcher is still wired under --no-guard" "2" "$(wired_count "$CG" "dispatch.sh")"
-link_install "$CG" --link --root "$ROOT" -y
-assert_eq "a plain re-link keeps the saved opt-out" "disabled" "$(jq -r .guardHook "$CG/.repo/install-metadata.json" 2>/dev/null)"
-assert_contains "a plain re-link reports the saved policy from .repo/install-metadata.json" "$LINK_OUT" "saved in .repo/install-metadata.json"
-assert_eq "...and still wires no PreToolUse dispatcher" "" "$(wired_cmd "$CG" PreToolUse Bash)"
+for format in original multiline; do
+    if [[ "$format" == multiline ]]; then split_linked_mode "$CG"; fi
+    link_install "$CG" --link --root "$ROOT" --dry-run
+    assert_eq "re-link preview succeeds ($format)" "0" "$LINK_RC"
+    assert_contains "re-link preview honors the saved opt-out ($format)" "$LINK_OUT" "disabled via saved in .repo/install-metadata.json"
+    link_install "$CG" --link --root "$ROOT" -y
+    assert_eq "a plain re-link succeeds ($format)" "0" "$LINK_RC"
+    assert_eq "a plain re-link keeps the saved opt-out ($format)" "disabled" "$(jq -r .guardHook "$CG/.repo/install-metadata.json" 2>/dev/null)"
+    assert_contains "a plain re-link reports the saved policy ($format)" "$LINK_OUT" "saved in .repo/install-metadata.json"
+    assert_eq "...and still wires no PreToolUse dispatcher" "" "$(wired_cmd "$CG" PreToolUse Bash)"
+    assert_eq "...and keeps both SessionStart dispatchers" "2" "$(wired_count "$CG" "SessionStart")"
+done
 # Coexistence: another guard already wired under Bash -> the dispatcher is not
 # doubled up for PreToolUse, and SessionStart is still wired.
 CO="$SCRATCH/consumer-coexist"; new_target "$CO"
@@ -1204,6 +1222,7 @@ assert_not_contains "...and not as a symlinked parent" "$SY_DEV" "symlinked pare
 # uninstall.sh removes the links and the tool's entries, never the link root.
 CU="$SCRATCH/consumer-uninstall"; new_target "$CU"
 link_install "$CU" --link --root "$ROOT" -y
+split_linked_mode "$CU"
 printf '%s' '{"guards":{"rmScope":"repo"}}' >"$CU/.repo/config.json"
 (cd "$CU" && git add -A >/dev/null 2>&1 && git commit -qm "linked" >/dev/null 2>&1)
 ROOT_FP="$(tree_fingerprint "$ROOT")"
@@ -1305,13 +1324,28 @@ assert_eq "copy mode writes nothing under the foreign link" "" "$(ls -A "$FOREIG
 
 # Switching linked -> copy is a plain copy install, and leaves no link behind.
 link_install "$CG" --link --root "$ROOT" -y --no-guard >/dev/null 2>&1
-copy_install "$CG" -y
+split_linked_mode "$CG"
+COPY_OUT="$(cd "$CG" && HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run "$CG" 2>&1)"
+assert_eq "copy preview succeeds with multiline mode" "0" "$?"
+assert_contains "copy preview honors the saved opt-out" "$COPY_OUT" "disabled via saved in .repo/install-metadata.json"
+copy_install "$CG"
+assert_eq "copy install succeeds with multiline mode" "0" "$?"
 assert_eq "switching linked -> copy removes the links" "" "$(find "$CG/.claude" "$CG/.agents" -type l 2>/dev/null)"
 if [[ -f "$CG/.claude/skills/repo/SKILL.md" && ! -L "$CG/.claude/skills/repo" ]]; then ok "switching linked -> copy restores a real copied skill directory"; else no "switching linked -> copy restores a real copied skill directory"; fi
 if [[ ! -e "$CG/.repo/install-metadata.json" ]]; then ok "the linked metadata is removed by the switch"; else no "the linked metadata is removed by the switch"; fi
 assert_eq "no linked dispatcher entry survives the switch to copy mode" "" "$(wired_count "$CG" "dispatch.sh" | sed 's/^0$//')"
 assert_eq "the copy-mode guard policy carries into copy-mode metadata" "disabled" "$(jq -r .guardHook "$CG/.claude/skills/repo/install-metadata.json" 2>/dev/null)"
+assert_eq "copy mode keeps the guard unwired" "0" "$(wired_count "$CG" "guard-destructive.sh")"
+assert_eq "copy mode keeps both SessionStart hooks" "2" "$(wired_count "$CG" "session-start-handoff.sh")"
 assert_contains "the copy-mode CLAUDE.md block states the version again" "$(cat "$CG/CLAUDE.md")" "v$VER"
+if [[ ! -L "$CG/.claude/commands/repo" && -f "$CG/.claude/commands/repo/help.md" ]]; then
+    printf '\nLocal edit\n' >>"$CG/.claude/commands/repo/help.md"
+    RS_OUT="$(cd "$CG" && bash .claude/skills/repo/scripts/resync-installed.sh --dry-run 2>&1)"; RS_RC=$?
+    assert_eq "installed resync detects drift after switching to copy mode" "2" "$RS_RC"
+    assert_contains "resync names the edited command" "$RS_OUT" "would sync .claude/commands/repo/help.md"
+else
+    no "switching to copy mode installs a local help.md"
+fi
 assert_eq "the switch to copy leaves the link root untouched" "$ROOT_FP" "$(tree_fingerprint "$ROOT")"
 
 # L8: what stays in the consumer states no version and is committed.
