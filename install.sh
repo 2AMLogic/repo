@@ -1861,43 +1861,74 @@ fi
 
 SIDECAR_PATH=".claude/skills/repo/.install-local.json"
 GITIGNORE_PREVIEW=""
-PREVIEW_INDEX=""
+PREVIEW_DIR=""
+PREVIEW_GIT_DIR=""
+PREVIEW_PREFIX=""
 ROOT_IGNORE_UNRESOLVED=false
 
 # Apply changes the index and the root .gitignore between its probes. Dry run
 # makes the same index changes to a private copy, so Git answers each probe as
-# it will during apply. The -c settings keep writes to the copy from running
-# index hooks or adding shared indexes and trees to the target's Git directory.
+# it will during apply. Ignore probes still need the target's working files.
 target_git() {
-  if [[ -n "$PREVIEW_INDEX" ]]; then
-    GIT_INDEX_FILE="$PREVIEW_INDEX" git -C "$TARGET" -c core.hooksPath=/dev/null \
-      -c core.splitIndex=false -c index.sparse=false "$@"
+  if [[ -n "$PREVIEW_DIR" ]]; then
+    GIT_INDEX_FILE="$PREVIEW_DIR/index" git -C "$TARGET" -c core.fsmonitor=false "$@"
   else
     git -C "$TARGET" "$@"
   fi
 }
 
+# Rewriting even a private index can run clean filters on working files.
+# Run writes from an empty worktree (git rm --cached also looks in its cwd),
+# with hooks, monitoring and shared index/tree writes disabled. Paths now
+# start at the repository root, so include the target's subdirectory prefix.
+edit_target_index() {  # <target-relative path> <git command and options...>
+  local path="$1"
+  shift
+  if [[ "$DRY_RUN" == true ]]; then
+    [[ -n "$PREVIEW_DIR" ]] || return 1
+    GIT_INDEX_FILE="$PREVIEW_DIR/index" git -C "$PREVIEW_DIR/empty" \
+      --git-dir="$PREVIEW_GIT_DIR" --work-tree=. --literal-pathspecs \
+      -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.splitIndex=false \
+      -c index.sparse=false "$@" -- "$PREVIEW_PREFIX$path"
+  else
+    git -C "$TARGET" "$@" -- "$path"
+  fi
+}
+
 # Git refuses this for a path outside the sparse checkout.
 untrack_sidecar() {
-  target_git rm --cached --quiet --force "$SIDECAR_PATH" 2>/dev/null
+  edit_target_index "$SIDECAR_PATH" rm --cached --quiet --force 2>/dev/null
 }
 
 start_ignore_preview() {
   local dir index
+  # Git locks the resolved index, including in linked worktrees and when
+  # .git/index is a symlink. Older Git reports a target-relative path.
+  if ! index="$(git -C "$TARGET" rev-parse --path-format=absolute --git-path index 2>/dev/null)" \
+    || [[ "$index" != /* ]]; then
+    index="$(git -C "$TARGET" rev-parse --git-path index 2>/dev/null)" || return 0
+    [[ "$index" == /* ]] || index="$TARGET/$index"
+  fi
+  [[ -f "$index" ]] || return 0
+  PREVIEW_GIT_DIR="$(git -C "$TARGET" rev-parse --absolute-git-dir)"
+  PREVIEW_PREFIX="$(git -C "$TARGET" rev-parse --show-prefix)"
   dir="$(mktemp -d)" || error "could not create a directory for the preview index"
-  PREVIEW_INDEX="$(cd "$dir" && pwd)/index"
-  trap 'rm -rf -- "${PREVIEW_INDEX%/*}"' EXIT
-  # The path can be relative to the target. A new repository has no index yet,
-  # and a target with an unusable .git has none to find.
-  index="$(git -C "$TARGET" rev-parse --git-path index 2>/dev/null)" || return 0
-  [[ "$index" == /* ]] || index="$TARGET/$index"
-  if [[ -e "$index" ]]; then
-    cp -- "$index" "$PREVIEW_INDEX" || error "could not copy the Git index for the preview"
+  PREVIEW_DIR="$(cd "$dir" && pwd -P)"
+  trap 'rm -rf -- "$PREVIEW_DIR"' EXIT
+  mkdir "$PREVIEW_DIR/empty"
+  cp -- "$index" "$PREVIEW_DIR/index" || error "could not copy the Git index for the preview"
+
+  # If apply cannot lock the index, keep the sidecar tracked. We may still
+  # need the private index to model a later root .gitignore write.
+  if [[ -e "$index.lock" || -L "$index.lock" || ! -w "${index%/*}" || ! -x "${index%/*}" ]] \
+    || ! target_git ls-files --error-unmatch -- "$SIDECAR_PATH" >/dev/null 2>&1; then
+    return 0
   fi
   # Apply writes the sidecar before untracking it. In a sparse checkout, Git
-  # clears the skip-worktree flag of a file it finds on disk.
-  if [[ "$(git -C "$TARGET" config --bool core.sparseCheckout)" == true ]]; then
-    target_git update-index --no-skip-worktree -- "$SIDECAR_PATH" 2>/dev/null || true
+  # normally clears the skip-worktree flag of a file it finds on disk.
+  if [[ "$(git -C "$TARGET" config --bool core.sparseCheckout)" == true \
+    && "$(git -C "$TARGET" config --bool sparse.expectFilesOutsideOfPatterns)" != true ]]; then
+    edit_target_index "$SIDECAR_PATH" update-index --no-skip-worktree 2>/dev/null || true
   fi
   untrack_sidecar || true
 }
@@ -1906,14 +1937,14 @@ start_ignore_preview() {
 # reading the copy a sparse checkout keeps in the index.
 preview_root_ignore_write() {  # <condition, empty if the rule is certain>
   local file="$TARGET/.gitignore"
-  if [[ -z "$PREVIEW_INDEX" || -e "$file" || -L "$file" ]] \
+  if [[ -z "$PREVIEW_DIR" || -e "$file" || -L "$file" ]] \
     || ! target_git ls-files --error-unmatch -- .gitignore >/dev/null 2>&1; then
     return 0
   fi
   if [[ -n "$1" ]]; then
     ROOT_IGNORE_UNRESOLVED=true
   else
-    target_git update-index --force-remove -- .gitignore
+    edit_target_index .gitignore update-index --force-remove
   fi
 }
 

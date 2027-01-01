@@ -294,6 +294,54 @@ assert_eq "fixture tracks both sidecars" "0" "$?"
 echo '*.json' >"$C4_TRACKED/.gitignore"
 check_ignore_preview "$C4_TRACKED"
 
+C4_SIDECAR_REL=.claude/skills/repo/.install-local.json
+track_ignored_sidecar() {
+    mkdir -p "$1/${C4_SIDECAR_REL%/*}"
+    echo '*.json' >"$1/.gitignore"
+    echo '{}' >"$1/$C4_SIDECAR_REL"
+    git -C "$1" add -f .gitignore "$C4_SIDECAR_REL"
+}
+
+# Refreshing an index can run a clean filter on a file with changed stat
+# data. The log is part of the fingerprint checked before apply.
+C4_FILTER="$SCRATCH/clean-filter"; new_target "$C4_FILTER"
+git -C "$C4_FILTER" config filter.record.clean 'echo %f >>.git/clean.log; cat'
+echo '*.json filter=record' >"$C4_FILTER/.gitattributes"
+track_ignored_sidecar "$C4_FILTER"
+assert_contains "clean-filter: staging runs the filter" "$(cat "$C4_FILTER/.git/clean.log")" "$C4_SIDECAR_REL"
+touch -t 202401010000 "$C4_FILTER/$C4_SIDECAR_REL"
+check_ignore_preview "$C4_FILTER" --no-codex
+
+# The glob covers the sidecar only if Git can lock the real index and
+# untrack it. The installer still appends the literal rule on failure.
+for restriction in locked symlink-locked read-only; do
+    C4_BLOCKED="$SCRATCH/$restriction-index"; new_target "$C4_BLOCKED"
+    track_ignored_sidecar "$C4_BLOCKED"
+    if [[ "$restriction" == locked ]]; then
+        touch "$C4_BLOCKED/.git/index.lock"
+    elif [[ "$restriction" == symlink-locked ]]; then
+        mv "$C4_BLOCKED/.git/index" "$C4_BLOCKED/.git/actual"
+        ln -s actual "$C4_BLOCKED/.git/index"
+        touch "$C4_BLOCKED/.git/actual.lock"
+    else
+        chmod a-w "$C4_BLOCKED/.git"
+        if [[ -w "$C4_BLOCKED/.git" ]]; then
+            chmod u+w "$C4_BLOCKED/.git"
+            skip "read-only-index" "this user can still write to the directory"
+            continue
+        fi
+    fi
+    check_ignore_preview "$C4_BLOCKED" --no-codex
+    if [[ "$restriction" == read-only ]]; then chmod u+w "$C4_BLOCKED/.git"; fi
+    assert_eq "$restriction-index: apply leaves the sidecar tracked" "$C4_SIDECAR_REL" \
+        "$(git -C "$C4_BLOCKED" ls-files -- "$C4_SIDECAR_REL")"
+done
+
+# A target can sit below the worktree root. Untracking must use its prefix.
+C4_PARENT="$SCRATCH/subdir"; new_target "$C4_PARENT"
+track_ignored_sidecar "$C4_PARENT/nested target"
+check_ignore_preview "$C4_PARENT/nested target" --no-codex
+
 # A sparse checkout can leave .claude/.gitignore only in the index. Its rule
 # can negate a root glob or cover the untracked sidecar on its own.
 check_sparse_ignore_preview() {  # <target> <nested rule> [root rule] [tracked]
@@ -328,7 +376,6 @@ fi
 
 # A non-cone checkout can include the sidecar while nested rules stay in the
 # index. Git can untrack the sidecar, and those rules still decide the probe.
-C4_SIDECAR_REL=.claude/skills/repo/.install-local.json
 check_sparse_untracking_preview() {  # <target> <nested rule> <root rule>
     local target="$1"
     new_target "$target"
@@ -347,17 +394,18 @@ check_sparse_untracking_preview "$SCRATCH/sparse-untrack-negation" '!*.json' '*.
 check_sparse_untracking_preview "$SCRATCH/sparse-untrack-ignore" '.install-local.json' '# no rules'
 
 # The patterns now select a tracked sidecar that is still missing from disk and
-# flagged as skipped. Apply writes the file, so Git can untrack it after all.
-C4_STALE="$SCRATCH/sparse-stale-flag"; new_target "$C4_STALE"
-mkdir -p "$C4_STALE/${C4_SIDECAR_REL%/*}"
-echo '*.json' >"$C4_STALE/.gitignore"
-echo '{}' >"$C4_STALE/$C4_SIDECAR_REL"
-git -C "$C4_STALE" add -f .gitignore "$C4_SIDECAR_REL"
-git -C "$C4_STALE" sparse-checkout set --no-cone /.gitignore
-echo "/$C4_SIDECAR_REL" >>"$C4_STALE/.git/info/sparse-checkout"
-assert_eq "sparse-stale-flag: the sidecar is only in the index" \
-    "S $C4_SIDECAR_REL" "$(git -C "$C4_STALE" ls-files -t .claude)"
-check_ignore_preview "$C4_STALE" --no-codex
+# flagged as skipped. Git normally clears the flag when apply writes the file,
+# unless configured to expect files outside the sparse patterns.
+for expect_files in false true; do
+    C4_STALE="$SCRATCH/sparse-stale-flag-$expect_files"; new_target "$C4_STALE"
+    track_ignored_sidecar "$C4_STALE"
+    git -C "$C4_STALE" sparse-checkout set --no-cone /.gitignore
+    git -C "$C4_STALE" config sparse.expectFilesOutsideOfPatterns "$expect_files"
+    echo "/$C4_SIDECAR_REL" >>"$C4_STALE/.git/info/sparse-checkout"
+    assert_eq "sparse-stale-flag-$expect_files: the sidecar is only in the index" \
+        "S $C4_SIDECAR_REL" "$(git -C "$C4_STALE" ls-files -t .claude)"
+    check_ignore_preview "$C4_STALE" --no-codex
+done
 
 # The first appended rule creates a root file that was only in the index. Git
 # then stops reading the indexed copy, so its rules cannot cover later probes.
@@ -369,6 +417,13 @@ git -C "$C4_ROOT" add .gitignore src
 git -C "$C4_ROOT" sparse-checkout set --no-cone /src/
 assert_eq "sparse-root: the root .gitignore is only in the index" \
     "S .gitignore" "$(git -C "$C4_ROOT" ls-files -t .gitignore)"
+# An unrelated file newer than the index can be filtered on every rewrite,
+# including the one that drops the indexed root rule.
+git -C "$C4_ROOT" config filter.record.clean 'echo %f >>.git/clean.log; cat'
+echo '*.md filter=record' >"$C4_ROOT/src/.gitattributes"
+touch -t 203701010000 "$C4_ROOT/src/doc.md"
+git -C "$C4_ROOT" add src
+assert_contains "sparse-root: staging runs the filter" "$(cat "$C4_ROOT/.git/clean.log")" "src/doc.md"
 check_ignore_preview "$C4_ROOT"
 
 # The installer accepts any .git directory, including one Git cannot read.
