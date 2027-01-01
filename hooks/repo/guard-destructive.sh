@@ -8991,31 +8991,14 @@ normalize_abs_path() {
     fi
 }
 
-# guards.rmAllowDirs: validated, normalized, cached list (newline-separated).
+# Cache the validated directories for this request, including an empty list.
 _RM_ALLOW_DIRS_DONE=""
-_RM_ALLOW_DIRS_CACHE=""
-rm_allow_dirs() {
-    if [[ -z "$_RM_ALLOW_DIRS_DONE" ]]; then
-        _RM_ALLOW_DIRS_DONE=1
-        local raw ent home=""
-        [[ -n "${HOME:-}" && "$HOME" == /* ]] && home=$(normalize_abs_path "$HOME")
-        raw=$(guard_cfg_array rmAllowDirs) || raw=""
-        while IFS= read -r ent; do
-            [[ "$ent" == /* && "$ent" != *..* && "$ent" != *'$'* ]] || continue
-            ent=$(normalize_abs_path "$ent")
-            [[ "$ent" == /* && "$ent" != "/" ]] || continue
-            [[ "$ent" =~ ^/[^/]+$ ]] && continue
-            [[ -n "$home" && "$ent" == "$home" ]] && continue
-            _RM_ALLOW_DIRS_CACHE+="$ent"$'\n'
-        done <<< "$raw"
-    fi
-    printf '%s' "$_RM_ALLOW_DIRS_CACHE"
-}
+_RM_ALLOW_DIRS_CACHE=()
 
 # =============================================================================
 # _rm_scope_in_scope() — is an ABSOLUTE, already-normalized path inside the
-# guards.rmScope=repo containment area (repo root, worktree areas, or the
-# built-in ephemeral allowlist)?
+# guards.rmScope=repo containment area (repo root, worktree areas, the
+# built-in ephemeral allowlist, or guards.rmAllowDirs)?
 #
 # Factored out of the rm-scope target loop below (#239) so the SAME
 # containment test can be applied both to a target's fully-resolved ABS_PATH
@@ -9058,14 +9041,27 @@ _rm_scope_in_scope() {
             return 0 ;;
     esac
 
-    # guards.rmAllowDirs (config-only): path-boundary match, checked last.
-    local _ad
-    while IFS= read -r _ad; do
-        [[ -n "$_ad" ]] || continue
-        if [[ "$path" == "$_ad" || "$path" == "$_ad"/* ]]; then
+    # Load guards.rmAllowDirs last, in this shell so later targets reuse it.
+    local ent
+    if [[ -z "$_RM_ALLOW_DIRS_DONE" ]]; then
+        _RM_ALLOW_DIRS_DONE=1
+        local raw home=""
+        [[ -n "${HOME:-}" && "$HOME" == /* ]] && home=$(normalize_abs_path "$HOME")
+        raw=$(guard_cfg_array rmAllowDirs) || raw=""
+        while IFS= read -r ent; do
+            [[ "$ent" == /* && "$ent" != *..* && "$ent" != *'$'* ]] || continue
+            ent=$(normalize_abs_path "$ent")
+            [[ "$ent" == /* && "$ent" != "/" ]] || continue
+            [[ "$ent" =~ ^/[^/]+$ ]] && continue
+            [[ -n "$home" && "$ent" == "$home" ]] && continue
+            _RM_ALLOW_DIRS_CACHE+=("$ent")
+        done <<< "$raw"
+    fi
+    for ent in "${_RM_ALLOW_DIRS_CACHE[@]}"; do
+        if [[ "$path" == "$ent" || "$path" == "$ent"/* ]]; then
             return 0
         fi
-    done < <(rm_allow_dirs)
+    done
 
     return 1
 }

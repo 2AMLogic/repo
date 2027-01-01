@@ -1682,6 +1682,49 @@ assert_deny "rmAllowDirs: default-deny /opt case unchanged" \
     "rm -rf /opt/vendor/thing" "$RMALLOW_REPO"
 assert_deny "rmAllowDirs: catastrophic floor unaffected" \
     "rm -rf /srv" "$RMALLOW_REPO"
+
+# Count just the jq calls for this key (#1652). Compare with one target so
+# the test doesn't depend on how many jq calls a single config lookup takes.
+cat > "$RMALLOW_REPO/count-jq.bash" <<'JQ_SHIM'
+jq() {
+    if [[ " $* " == *" --arg k rmAllowDirs "* ]]; then
+        printf '1\n' >> "$BASH_ENV.calls"
+    fi
+    command jq "$@"
+}
+JQ_SHIM
+local RMALLOW_CALLS
+_rmallow_count() {
+    local shim="$RMALLOW_REPO/count-jq.bash"
+    : > "$shim.calls"
+    REPO_GUARD_ENGINE=bash BASH_ENV="$shim" \
+        assert_allow_silent "rmAllowDirs: $1" "$1" "$RMALLOW_REPO"
+    RMALLOW_CALLS=$(wc -l < "$shim.calls")
+}
+_rmallow_count 'rm -rf /srv/clones/x'
+local one=$RMALLOW_CALLS
+_rmallow_count 'rm -rf /srv/clones/x /srv/clones/y /srv/clones/z'
+local three=$RMALLOW_CALLS
+_rmallow_count "rm -rf /srv/clones/\$name/x /srv/clones/y"
+local mixed=$RMALLOW_CALLS
+_rmallow_count 'rm -rf local-file'
+if (( one > 0 && three == one && mixed == one && RMALLOW_CALLS == 0 )); then
+    gi_assert "rmAllowDirs: one lazy lookup per request" 0
+else
+    gi_assert "rmAllowDirs: one lazy lookup per request" 1 \
+        "jq calls for one=$one three=$three known prefix + literal=$mixed in-repo=$RMALLOW_CALLS"
+fi
+assert_deny_reason_matches "rmAllowDirs: still checks the third target's directory boundary" \
+    'rm -rf /srv/clones/x /srv/clones/y /srv/clones-other/x' '/srv/clones-other/x' "$RMALLOW_REPO"
+
+mkdir -p "$RMALLOW_REPO/.repo"
+printf '%s' '{"guards":{"rmAllowDirs":[]}}' > "$RMALLOW_REPO/.repo/config.json"
+assert_deny "rmAllowDirs: empty .repo list overrides the populated .loom list" \
+    'rm -rf /srv/clones/x' "$RMALLOW_REPO"
+printf '%s' '{"guards":{"rmAllowDirs":["/srv/clones/","/srv/build cache/"]}}' > "$RMALLOW_REPO/.repo/config.json"
+assert_allow_silent "rmAllowDirs: next request sees both edited entries, including a space" \
+    'rm -rf /srv/clones/x "/srv/build cache/y"' "$RMALLOW_REPO"
+
 RMALLOW_BAD=$(make_sql_repo '{"guards":{"rmAllowDirs":["/","/var","relative/dir","$HOME","/srv/../etc/x","/srv/$D/y",5]}}')
 assert_deny "rmAllowDirs: ignored entries admit nothing (/var/lib/x)" \
     "rm -rf /var/lib/x" "$RMALLOW_BAD"
