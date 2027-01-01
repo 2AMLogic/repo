@@ -676,6 +676,95 @@ RDA="$(lib_rewrite "$TDA/one.md" "$BLOCKFILE")"
 assert_eq       "adjacent count: two END markers on one line are refused" "1" "${RDA%%|*}"
 assert_contains "adjacent count: the count is two, not one matching line" "${RDA#*|}" "found 2 occurrences"
 
+# Bytes that are not valid UTF-8 are still bytes. In a UTF-8 locale bash 5.2's
+# `read` drops one of two \x01 after an incomplete sequence, so the intact file
+# was refused as a short read.
+printf 'a\303\001\001b\n<!-- BEGIN REPO-SKILLS -->\nOLD body\n<!-- END REPO-SKILLS -->\nc\303\001\001d\n' > "$TLN/bytes.md"
+printf 'a\303\001\001b\n<!-- BEGIN REPO-SKILLS -->\nNEW body\n<!-- END REPO-SKILLS -->\nc\303\001\001d\n' > "$SCRATCH/expected-lib-bytes"
+RWU="$(LC_ALL=en_US.UTF-8 lib_rewrite "$TLN/bytes.md" "$BLOCKFILE" 2>/dev/null)"
+assert_eq    "invalid UTF-8: the rewrite goes through" "0|" "$RWU"
+assert_bytes "invalid UTF-8: every byte around the block survives" "$TLN/bytes.md" "$SCRATCH/expected-lib-bytes"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- claude_md_block_rewrite: a save made during the rewrite is never overwritten --"
+
+# The text written back comes from one early read, so a note saved after it
+# would vanish in the rename. Saving from a `cp` shim, as the last staging step
+# runs, makes the interleaving independent of machine speed and file size.
+TCS="$(new_target concurrent-save)"
+EDITBIN="$SCRATCH/editor-cp"
+mkdir -p "$EDITBIN"
+cat > "$EDITBIN/cp" <<'SH'
+#!/usr/bin/env bash
+"$REAL_CP" "$@" || exit 1
+if [[ "$1" == -p ]]; then printf 'later note\n' >> "$EDITED_FILE" || exit 1; fi
+SH
+chmod +x "$EDITBIN/cp"
+REAL_CP="$(command -v cp)"
+make_marked "$SCRATCH/expected-concurrent"
+printf 'later note\n' >> "$SCRATCH/expected-concurrent"
+make_marked "$TCS/plain.md"
+make_marked "$TCS/removed.md"
+make_marked "$TCS/AGENTS.md"
+ln -s AGENTS.md "$TCS/linked.md"
+for spec in "plain:plain:$BLOCKFILE" "removed:removed:" "linked:AGENTS:$BLOCKFILE"; do
+    name="${spec%%:*}"; real="${spec#*:}"; blk="${real#*:}"; real="$TCS/${real%%:*}.md"
+    RCSV="$(REAL_CP="$REAL_CP" EDITED_FILE="$real" PATH="$EDITBIN:$PATH" \
+            lib_rewrite "$TCS/$name.md" "$blk")"
+    assert_eq       "concurrent save, $name: rewrite refuses (rc 1)" "1" "${RCSV%%|*}"
+    assert_contains "concurrent save, $name: error names the conflict" "${RCSV#*|}" "changed while it was being rewritten"
+    assert_bytes    "concurrent save, $name: the note and the old block survive" "$real" "$SCRATCH/expected-concurrent"
+done
+if [[ -L "$TCS/linked.md" ]]; then
+    ok "concurrent save, linked: the link is still a link"
+else
+    no "concurrent save, linked: the link is still a link" "$(ls -l "$TCS")"
+fi
+LEFTC="$(find "$TCS" -name '.*.md.*' -print)"
+assert_eq "concurrent save: no temporary file is left next to the target" "" "$LEFTC"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- nocasematch: a marker in the wrong case is not a marker --"
+
+# Pattern substitution honors nocasematch and the slicing does not. Counting a
+# lower-case marker that the slicing then cannot find wrote the notes twice.
+TNC="$(new_target nocasematch)"
+printf 'Intro\n<!-- BEGIN REPO-SKILLS -->\nOLD body\n<!-- end repo-skills -->\nOutro\n' > "$TNC/end.md"
+printf 'Intro\n<!-- begin repo-skills -->\nOLD body\n<!-- END REPO-SKILLS -->\nOutro\n' > "$TNC/begin.md"
+for which in begin end; do
+    cp "$TNC/$which.md" "$SCRATCH/expected-nocase-$which"
+    RNC="$(shopt -s nocasematch; lib_rewrite "$TNC/$which.md" "$BLOCKFILE")"
+    assert_eq       "nocasematch $which: rewrite refuses (rc 1)" "1" "${RNC%%|*}"
+    assert_contains "nocasematch $which: no exact marker is counted" "${RNC#*|}" "found 0 occurrences"
+    assert_bytes    "nocasematch $which: the file is byte-identical" "$TNC/$which.md" "$SCRATCH/expected-nocase-$which"
+done
+
+# A lower-case marker in the notes is plain text, and the caller's option is
+# still set after the rewrite.
+printf 'Ends with <!-- end repo-skills -->\n<!-- BEGIN REPO-SKILLS -->\nOLD body\n<!-- END REPO-SKILLS -->\nOutro\n' > "$TNC/prose.md"
+printf 'Ends with <!-- end repo-skills -->\n<!-- BEGIN REPO-SKILLS -->\nNEW body\n<!-- END REPO-SKILLS -->\nOutro\n' > "$SCRATCH/expected-nocase-prose"
+RNP="$(shopt -s nocasematch
+       # shellcheck source=/dev/null
+       source "$REPO_ROOT/lib/claude-md-block.sh"
+       claude_md_block_rewrite "$TNC/prose.md" "<!-- BEGIN REPO-SKILLS -->" "<!-- END REPO-SKILLS -->" "$BLOCKFILE"
+       rc=$?
+       if shopt -q nocasematch; then printf '%s|on' "$rc"; else printf '%s|off' "$rc"; fi)"
+assert_eq    "nocasematch prose: rewrite succeeds and leaves the option on" "0|on" "$RNP"
+assert_bytes "nocasematch prose: the lower-case marker is kept as text" "$TNC/prose.md" "$SCRATCH/expected-nocase-prose"
+
+# The same malformed layout through the two scripts that own a marker block.
+cp "$TNC/end.md" "$TNC/CLAUDE.md"
+OUTNC="$(bash -O nocasematch "$INSTALL_SH" -y "$TNC" 2>&1)"; RCNC=$?
+assert_eq       "nocasematch: install exits non-zero" "1" "$RCNC"
+assert_contains "nocasematch: install reports the missing end marker" "$OUTNC" "found 0 occurrences of '<!-- END REPO-SKILLS -->'"
+assert_bytes    "nocasematch: install leaves CLAUDE.md byte-identical" "$TNC/CLAUDE.md" "$SCRATCH/expected-nocase-end"
+fake_installed "$TNC"
+OUTNU="$(bash -O nocasematch "$UNINSTALL_SH" -y "$TNC" 2>&1)"
+assert_not_contains "nocasematch: uninstall never claims removal" "$OUTNU" "Removed REPO-SKILLS block from CLAUDE.md"
+assert_bytes    "nocasematch: uninstall leaves CLAUDE.md byte-identical" "$TNC/CLAUDE.md" "$SCRATCH/expected-nocase-end"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- claude_md_block_rewrite: legacy Repo Skills link in the block body (#870) --"

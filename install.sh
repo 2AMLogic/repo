@@ -195,9 +195,9 @@ reconcile_orphaned_block() {
       success "Removed orphaned REPO-SKILLS block from CLAUDE.md"
     else
       warning "Refusing to rewrite $TARGET/CLAUDE.md: $CLAUDE_MD_BLOCK_ERROR"
-      warning "The marker layout cannot be resolved unambiguously, and guessing risks"
+      warning "The block cannot be replaced safely as the file stands, and guessing risks"
       warning "deleting content this installer does not own. CLAUDE.md is untouched."
-      error "Could not safely remove the orphaned REPO-SKILLS block; fix the markers in $TARGET/CLAUDE.md by hand (skills and commands were installed)."
+      error "Could not safely remove the orphaned REPO-SKILLS block; resolve the problem named above in $TARGET/CLAUDE.md and re-run (skills and commands were installed)."
     fi
   else
     warning "Keeping the stale block. install.sh no longer manages it; update or remove it by hand."
@@ -987,7 +987,7 @@ linked_write_claude_md_block() {
     else
       rm -f "$block_file"
       warning "Refusing to update the REPO-SKILLS block in $claude_md: $CLAUDE_MD_BLOCK_ERROR"
-      error "Could not safely update the REPO-SKILLS block; fix the markers in $claude_md by hand (the links are in place)."
+      error "Could not safely update the REPO-SKILLS block; resolve the problem named above in $claude_md and re-run (the links are in place)."
     fi
   else
     if [[ -s "$claude_md" ]]; then echo "" >>"$claude_md"; fi
@@ -1629,9 +1629,9 @@ write_markdown_marker_block() {  # <md-file> <label> <block-file>
     else
       rm -f "$block_file"
       warning "Refusing to update the REPO-SKILLS block in $md_file: $CLAUDE_MD_BLOCK_ERROR"
-      warning "The marker layout cannot be resolved unambiguously, and guessing risks"
+      warning "The block cannot be replaced safely as the file stands, and guessing risks"
       warning "deleting content this installer does not own. $label is untouched."
-      error "Could not safely update the REPO-SKILLS block; fix the markers in $md_file by hand (skills and commands were installed)."
+      error "Could not safely update the REPO-SKILLS block; resolve the problem named above in $md_file and re-run (skills and commands were installed)."
     fi
   else
     { [[ -s "$md_file" ]] && echo ""; cat "$block_file"; } >>"$md_file"

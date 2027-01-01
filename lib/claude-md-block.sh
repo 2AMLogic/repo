@@ -43,7 +43,9 @@
 # The file is read exactly once, by claude_md_block_validate, and the rewrite
 # slices that same text. A file Bash cannot hold intact — one with a NUL byte
 # — is refused rather than written back a byte short, and so is a file that
-# could not be read in full (repo#1698).
+# could not be read in full (repo#1698). Because the text written back comes
+# from that one read, the file is compared with it again just before the
+# rename: a save made in between is refused, never overwritten.
 
 # Set by the functions below; read by callers after a non-zero return. (These
 # are the file's public output channel, so shellcheck's unused-variable warning
@@ -66,10 +68,13 @@ _CLAUDE_MD_CURRENT_LINK="[Repo Skills](https://github.com/2AMLogic/repo)"
 # precisely in the adjacency case where two markers share one line.
 #
 # Call it inside `$(...)`: it sets LC_ALL=C so the lengths are bytes (a UTF-8
-# locale makes bash's substitution scan much slower), and the subshell keeps
-# that setting off the caller.
+# locale makes bash's substitution scan much slower) and clears nocasematch,
+# which pattern substitution honors but the `%%`/`#` slicing does not — a
+# differently cased marker would be counted here and then not found there. The
+# subshell keeps both settings off the caller.
 _claude_md_count() {  # <text> <needle> -> count on stdout
   local LC_ALL=C text="$1" needle="$2" rest
+  shopt -u nocasematch
   if [[ -z "$needle" ]]; then printf '0'; return 0; fi
   rest="${text//"$needle"/}"
   printf '%s' "$(( (${#text} - ${#rest}) / ${#needle} ))"
@@ -87,7 +92,9 @@ _CLAUDE_MD_SLURPED=""
 _claude_md_slurp() {  # <file> -> sets _CLAUDE_MD_SLURPED; 1 = CLAUDE_MD_BLOCK_ERROR set
   local rc=0
   _CLAUDE_MD_SLURPED=""
-  IFS= read -r -d '' _CLAUDE_MD_SLURPED <"$1" || rc=$?
+  # LC_ALL=C reads bytes: in a UTF-8 locale bash 5.2 can drop a \x01 that follows
+  # an incomplete sequence, and cmp would then refuse a file that is intact.
+  IFS= LC_ALL=C read -r -d '' _CLAUDE_MD_SLURPED <"$1" || rc=$?
   if [[ $rc -eq 0 ]]; then
     CLAUDE_MD_BLOCK_ERROR="$1 contains a NUL byte, which a rewrite cannot preserve; remove it by hand and re-run"
     return 1
@@ -128,7 +135,7 @@ claude_md_block_validate() {  # <file> <begin> <end>
   fi
 
   prefix="${content%%"$begin"*}"
-  if [[ "$prefix" == *"$end"* ]]; then
+  if [[ "$(_claude_md_count "$prefix" "$end")" -ne 0 ]]; then
     CLAUDE_MD_BLOCK_ERROR="'$end' appears before '$begin' (markers are out of order)"
     return 1
   fi
@@ -138,7 +145,7 @@ claude_md_block_validate() {  # <file> <begin> <end>
 
 claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
   local file="$1" begin="$2" end="$3" block="${4:-}"
-  local content prefix suffix rest_of_line body backup tmp
+  local original content prefix suffix rest_of_line body backup tmp
 
   CLAUDE_MD_BLOCK_BACKUP=""
   # A symlinked CLAUDE.md (commonly CLAUDE.md -> AGENTS.md) is rewritten
@@ -168,9 +175,10 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
   # Anything sharing those physical lines with a marker lands in one of these
   # two halves and survives verbatim — that is the whole point of the fix.
   # Both halves are cut from the text validate read, never from a second read.
-  content="$_CLAUDE_MD_SLURPED"
-  prefix="${content%%"$begin"*}"
-  suffix="${content#*"$end"}"
+  # `original` outlives _CLAUDE_MD_SLURPED, which the block file's read replaces.
+  original="$_CLAUDE_MD_SLURPED"
+  prefix="${original%%"$begin"*}"
+  suffix="${original#*"$end"}"
 
   if [[ -n "$block" ]]; then
     if [[ ! -f "$block" ]]; then
@@ -239,6 +247,15 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
   if ! printf '%s' "$content" >"$tmp"; then
     rm -f "$tmp"
     CLAUDE_MD_BLOCK_ERROR="could not write the rewritten CLAUDE.md"
+    return 1
+  fi
+  # An editor or another installer may have saved the file since it was read.
+  # Compare the live bytes with the text this rewrite was built from just
+  # before renaming, as lib/gitignore-rules.sh does.
+  if [[ ! -f "$file" || -L "$file" || ! "$1" -ef "$file" ]] ||
+     ! cmp -s "$file" <(printf '%s' "$original"); then
+    rm -f "$tmp"
+    CLAUDE_MD_BLOCK_ERROR="$file changed while it was being rewritten, or could not be verified; re-run to pick up the new content"
     return 1
   fi
   if ! mv "$tmp" "$file"; then
