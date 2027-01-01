@@ -27,6 +27,8 @@
 #   - a file holding only one of the two markers is such a layout, in CLAUDE.md
 #     and AGENTS.md, in copy and linked mode: nothing is appended to it (#1663)
 #   - nor to a file whose marker scan fails, since its layout is unknown
+#   - a symlink is followed to exactly the file it names, even when that name
+#     ends in a newline: no other file is validated or rewritten in its place
 
 set -uo pipefail
 
@@ -605,6 +607,47 @@ for LONE_MODE in copy linked; do
     done
 done
 
+# The refusal has to judge the file the scan read. `$(...)` drops trailing
+# newlines, so resolving a link with it can name a different file: one with a
+# valid block would be rewritten, and the install would exit 0. The newline is
+# tried in the file's name and in its directory's, which are resolved apart.
+# CLAUDE.md only: the install never writes to a symlinked AGENTS.md.
+make_newline_links() {  # <target> <name|dir> -> sets NL_REAL, NL_OTHER
+    if [[ "$2" == name ]]; then
+        NL_REAL="$1/"$'notes.md\n'
+        NL_OTHER="$1/notes.md"
+        ln -s $'notes.md\n' "$1/CLAUDE.md"
+    else
+        mkdir -p "$1/"$'docs\n' "$1/docs"
+        NL_REAL="$1/"$'docs\n/real.md'
+        NL_OTHER="$1/docs/real.md"
+        ln -s real.md "$1/"$'docs\n/hop.md'
+        ln -s $'docs\n/hop.md' "$1/CLAUDE.md"
+    fi
+}
+for LONE_MODE in copy linked; do
+    for NL_SHAPE in name dir; do
+        LONE_T="$(new_target "lone-end-newline-$NL_SHAPE-$LONE_MODE")"
+        LONE_CASE="lone END behind a link, newline in the $NL_SHAPE, $LONE_MODE"
+        make_newline_links "$LONE_T" "$NL_SHAPE"
+        printf 'Notes.\n<!-- END REPO-SKILLS -->\n' > "$NL_REAL"
+        printf '<!-- BEGIN REPO-SKILLS -->\nexample\n<!-- END REPO-SKILLS -->\n' > "$NL_OTHER"
+        cp "$NL_REAL" "$SCRATCH/newline-real-before"
+        cp "$NL_OTHER" "$SCRATCH/newline-other-before"
+        LONE_OUT="$(lone_end_install "$LONE_MODE" "$LONE_T")"; LONE_RC=$?
+        assert_eq       "$LONE_CASE: install exits non-zero" "1" "$LONE_RC"
+        assert_contains "$LONE_CASE: refusal names the file and the missing marker" "$LONE_OUT" \
+            "Refusing to update the REPO-SKILLS block in $LONE_T/CLAUDE.md: found 0 occurrences of '<!-- BEGIN REPO-SKILLS -->'"
+        assert_bytes    "$LONE_CASE: the linked file is untouched" "$NL_REAL" "$SCRATCH/newline-real-before"
+        assert_bytes    "$LONE_CASE: the similarly named file is untouched" "$NL_OTHER" "$SCRATCH/newline-other-before"
+        if [[ -L "$LONE_T/CLAUDE.md" && "$LONE_T/CLAUDE.md" -ef "$NL_REAL" ]]; then
+            ok "$LONE_CASE: the link still leads to the same file"
+        else
+            no "$LONE_CASE: the link still leads to the same file" "$(ls -lR "$LONE_T")"
+        fi
+    done
+done
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- install.sh update path: CLAUDE.md is a symlink to AGENTS.md (2AMLogic/2am#4508) --"
@@ -684,6 +727,31 @@ if [[ -L "$TD/h8" && -L "$TD/h1" ]]; then
 else
     no "8 hops: the chain is still links" "$(ls -l "$TD")"
 fi
+
+# A valid block behind a newline-ended name is rewritten in place, in the file
+# the link names and not in the one the shortened name would reach.
+for NL_SHAPE in name dir; do
+    TN="$(new_target "link-newline-$NL_SHAPE")"
+    make_newline_links "$TN" "$NL_SHAPE"
+    make_marked "$NL_REAL"
+    make_marked "$NL_OTHER"
+    cp "$NL_OTHER" "$SCRATCH/newline-other-before"
+    RN="$(lib_rewrite "$TN/CLAUDE.md" "$BLOCKFILE")"
+    assert_eq       "newline in the $NL_SHAPE: rewrite succeeds" "0|" "$RN"
+    assert_contains "newline in the $NL_SHAPE: the linked file got the new block" "$(slurp "$NL_REAL")" "NEW body"
+    assert_bytes    "newline in the $NL_SHAPE: the similarly named file is untouched" \
+        "$NL_OTHER" "$SCRATCH/newline-other-before"
+    assert_eq       "newline in the $NL_SHAPE: no temporary file is left behind" "" \
+        "$(find "$TN" -name '.*.md*.??????' -print)"
+done
+
+# A bare relative name has no directory part to resolve its link against.
+TB="$(new_target link-bare-name)"
+make_marked "$TB/AGENTS.md"
+ln -s AGENTS.md "$TB/CLAUDE.md"
+RB="$(cd "$TB" && lib_rewrite CLAUDE.md "$BLOCKFILE")"
+assert_eq       "bare name: rewrite through the link succeeds" "0|" "$RB"
+assert_contains "bare name: the target got the new block" "$(slurp "$TB/AGENTS.md")" "NEW body"
 
 # The rewrite keeps the target's mode: a bare mktemp file is 0600, and the
 # rename used to carry that onto the link target and onto a plain CLAUDE.md.

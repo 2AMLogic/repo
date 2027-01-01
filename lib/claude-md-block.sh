@@ -123,15 +123,23 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
   # link with a regular file, forking the instructions into two copies that
   # drift apart (2AMLogic/2am#4508). Follow the chain to the real file, and
   # refuse a dangling or looping one rather than guess.
+  #
+  # Each destination is kept byte for byte. A bare `$(readlink ...)` or
+  # `$(dirname ...)` drops trailing newlines from the name, which can turn it
+  # into the name of some other file, and that file would be rewritten instead
+  # (#1663). So readlink's own newline is removed behind a sentinel, and the
+  # directory comes from a parameter expansion, which needs a slash to cut at.
   local link hops=0
+  [[ "$file" == */* ]] || file="./$file"
   while [[ -L "$file" ]]; do
-    if ! link="$(readlink "$file")"; then
+    if ! link="$(readlink "$file" && printf 'X')"; then
       CLAUDE_MD_BLOCK_ERROR="could not read the symlink $file"
       return 1
     fi
+    link="${link%$'\n'X}"
     case "$link" in
       /*) file="$link" ;;
-      *)  file="$(dirname "$file")/$link" ;;
+      *)  file="${file%/*}/$link" ;;
     esac
     hops=$((hops + 1))
     if [[ $hops -gt 8 ]]; then
@@ -203,7 +211,7 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
   # target's mode: a bare mktemp file is 0600, and the rename would otherwise
   # leave CLAUDE.md (or the file it links to) readable by its owner only.
   # Writing the new content truncates the copy, keeping that mode.
-  if ! tmp="$(mktemp "$(dirname "$file")/.$(basename "$file").XXXXXX")"; then
+  if ! tmp="$(mktemp "${file%/*}/.$(basename "$file").XXXXXX")"; then
     CLAUDE_MD_BLOCK_ERROR="could not create a temporary file next to $file"
     return 1
   fi
