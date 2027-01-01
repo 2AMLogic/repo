@@ -159,19 +159,26 @@ agents_hooks_only_owned() {
 # Git ignoring the hook file is expected (shareable) or the point (local).
 #
 # Every refusal comes before anything is created or staged, and the preview
-# ($DRY_RUN, install.sh) comes after them, so the plan never promises a write
-# the real run would decline: a symlink is skipped, and a file that does not
-# hold exactly one JSON object is diagnosed and left alone. A removal rechecks
-# ownership against the object it read, after the uninstaller's confirmation,
-# and the file is deleted only when removing our keys leaves an empty object.
+# comes after them, so the plan never promises a write the real run would
+# decline: a symlink is skipped, and a file that does not hold exactly one JSON
+# object is diagnosed and left alone. $DRY_RUN, like $TARGET, is the caller's
+# own global: both scripts set it, so an exported DRY_RUN from the environment
+# cannot turn a real run into a preview.
+#
+# A removal has nothing to do, or to diagnose, when the file is absent.
+# Otherwise it rechecks ownership against the object it read, after the
+# uninstaller's confirmation, and deletes the file only when removing our keys
+# leaves an empty object.
 merge_agents_hooks_json() {
   local want_handoff="$1" want_guard="$2" sharing="${3:-local}"
   local guard_cmd="${4:-}" handoff_cmd="${5:-}"
   # shellcheck disable=SC2153 # $TARGET is the installer's / uninstaller's global.
-  local hooks_json="$TARGET/.agents/hooks.json" hooks='{}' tmp
-  local dry_run="${DRY_RUN:-false}" action=wiring
+  local hooks_json="$TARGET/.agents/hooks.json" hooks='{}' tmp action=wiring
   if agents_hooks_skip_symlink "$hooks_json"; then return 0; fi
-  if [[ "$want_handoff" == false ]]; then action=cleanup; fi
+  if [[ "$want_handoff" == false ]]; then
+    [[ -e "$hooks_json" ]] || return 0
+    action=cleanup
+  fi
   if ! command -v jq >/dev/null 2>&1; then
     warning "Skipping .agents/hooks.json $action: jq not found"
     return 0
@@ -183,7 +190,7 @@ merge_agents_hooks_json() {
   if [[ "$want_handoff" == false ]] && ! agents_hooks_has_owned_entries <<<"$hooks" 2>/dev/null; then
     return 0
   fi
-  if [[ "$dry_run" == true ]]; then
+  if [[ "$DRY_RUN" == true ]]; then
     if [[ "$want_handoff" == false ]]; then
       echo "  $hooks_json (drop repo-skills-guard and repo-skills-handoff)"
     else

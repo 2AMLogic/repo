@@ -142,6 +142,10 @@ remove_settings_hook_entry() {  # <settings-path> <hook-key> <command> <label>
 
 TARGET=""
 YES=false
+# Read by merge_agents_hooks_json (lib/gitignore-check.sh). There is no preview
+# flag here, and an exported DRY_RUN must not skip one file of a real uninstall.
+# shellcheck disable=SC2034
+DRY_RUN=false
 GLOBAL=false
 for arg in "$@"; do
   case "$arg" in
@@ -416,7 +420,8 @@ elif [[ -d "$CODEX_SKILL_DIR" ]]; then
   warning "Left $CODEX_SKILL_REL/ in place: its SKILL.md carries no Repo Skills marker,"
   warning "so it was authored elsewhere. Remove it by hand if you do want it gone."
 fi
-merge_agents_hooks_json false false
+# A symlinked hook file was already reported, and is left alone.
+if [[ ! -L "$TARGET/.agents/hooks.json" ]]; then merge_agents_hooks_json false false; fi
 remove_agents_local_ignore "$TARGET"
 rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
 

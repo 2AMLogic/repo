@@ -838,6 +838,19 @@ settings_strip_copy_hook() {
   return 0
 }
 
+# linked_strip_replaced_hooks <settings> <previous-dispatch> — remove the entries
+# a link replaces from a staged copy of settings.json: the previous channel's
+# dispatchers and, when converting a copy install, its copied hooks. What is
+# still wired afterwards is somebody else's, so linked_hook_other_wired is asked
+# only after this, by linked_apply and by the --dry-run preview alike.
+linked_strip_replaced_hooks() {
+  linked_unwire_settings "$1" "$2"
+  if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
+    settings_strip_copy_hook "$1" PreToolUse "$HOOK_CMD" "$TARGET/$HOOK_INSTALL_REL" "PreToolUse guard entry"
+    settings_strip_copy_hook "$1" SessionStart "$SESSIONSTART_HOOK_CMD" "$TARGET/$SESSIONSTART_HOOK_INSTALL_REL" "SessionStart handoff entry"
+  fi
+}
+
 # linked_foreign_files <abs-dir> <consumer-rel> — print every file under a
 # copied directory that Repo Skills did not ship (L3). Payload names come from
 # the same enumeration the host install stages, plus this tool's own
@@ -1060,11 +1073,7 @@ linked_apply() {
     echo '{}' >"$staged"
   fi
   jq -se 'length == 1 and (.[0] | type == "object")' "$staged" >/dev/null || error "invalid settings in $SETTINGS_JSON"
-  linked_unwire_settings "$staged" "$previous_dispatch"
-  if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
-    settings_strip_copy_hook "$staged" PreToolUse "$HOOK_CMD" "$TARGET/$HOOK_INSTALL_REL" "PreToolUse guard entry"
-    settings_strip_copy_hook "$staged" SessionStart "$SESSIONSTART_HOOK_CMD" "$TARGET/$SESSIONSTART_HOOK_INSTALL_REL" "SessionStart handoff entry"
-  fi
+  linked_strip_replaced_hooks "$staged" "$previous_dispatch"
   guard_cmd="$(linked_cmd PreToolUse "the destructive-command guard")"
   handoff_cmd="$(linked_cmd SessionStart "the session-start handoff hook")"
   if [[ "$GUARD_POLICY" != disabled ]]; then
@@ -1223,12 +1232,20 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
       echo "  $TARGET/$rel -> $LINK_ROOT/repo/$LINK_CHANNEL/$sub"
     done < <(linked_link_specs)
     echo "  $TARGET/.repo/install-metadata.json (mode: linked, channel: $LINK_CHANNEL, min_version: $LINKED_MIN_VERSION)"
-    # The guard decision linked_apply makes for the Antigravity keys is the one
-    # made for settings.json: preview it with the same predicate.
-    local agy_guard=false
+    # linked_apply makes one guard decision for settings.json and the
+    # Antigravity keys, after removing the entries it replaces. Make the same
+    # one here on a scratch copy outside the consumer; otherwise a copy
+    # install's own guard would pass for another tool's.
+    local agy_guard=false other_guard=false staged
+    if [[ "$GUARD_POLICY" != disabled && -f "$SETTINGS_JSON" ]]; then
+      staged="$(mktemp)"
+      (cat "$SETTINGS_JSON" >"$staged" && linked_strip_replaced_hooks "$staged" "$previous_dispatch") >/dev/null 2>&1 || true
+      if linked_hook_other_wired "$staged" PreToolUse 'guard-destructive\.sh' Bash; then other_guard=true; fi
+      rm -f -- "$staged"
+    fi
     if [[ "$GUARD_POLICY" == disabled ]]; then
       echo "  (guard policy: disabled via $GUARD_POLICY_REASON — no PreToolUse dispatcher; install-metadata.json records \"guardHook\": \"disabled\")"
-    elif linked_hook_other_wired "$SETTINGS_JSON" PreToolUse 'guard-destructive\.sh' Bash; then
+    elif [[ "$other_guard" == true ]]; then
       echo "  (guard policy: auto — another destructive-command guard is already wired; no linked dispatcher added)"
     else
       agy_guard=true

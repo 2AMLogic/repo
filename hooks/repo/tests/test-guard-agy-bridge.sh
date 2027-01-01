@@ -420,6 +420,18 @@ HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_CLEAN" >/dev/null 2>&1
 assert_absent "uninstall deletes .agents/hooks.json when empty" "$T_CLEAN/.agents/hooks.json"
 assert_absent "uninstall prunes empty .agents/ directory" "$T_CLEAN/.agents"
 
+# install.sh's preview flag is a shell global, and uninstall.sh shares the hook
+# editor that reads it. An exported DRY_RUN must not leave wiring behind that
+# points at the hooks the same run deletes.
+T_ENV_DRY="$(new_target agy-uninstall-env-dry-run)"
+install_into "$T_ENV_DRY" >/dev/null
+assert_file "fixture: the install wired .agents/hooks.json" "$T_ENV_DRY/.agents/hooks.json"
+ENV_DRY_OUT="$(DRY_RUN=true HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_ENV_DRY" 2>&1)"
+assert_eq "uninstall with DRY_RUN=true exported exits 0" "0" "$?"
+assert_absent "uninstall with DRY_RUN=true exported removes the payload" "$T_ENV_DRY/.claude/skills/repo"
+assert_absent "uninstall with DRY_RUN=true exported removes the Antigravity wiring too" "$T_ENV_DRY/.agents/hooks.json"
+assert_not_contains "uninstall with DRY_RUN=true exported prints no preview line" "$ENV_DRY_OUT" "(drop repo-skills-guard and repo-skills-handoff)"
+
 # A stream of JSON objects is not a hook configuration. In particular,
 # deleting Repo Skills keys from the last object can leave it empty even
 # though the first object contained consumer hooks.
@@ -465,7 +477,7 @@ ln -sfn ../config/agy.json "$T_HOOK_LINK/.agents/hooks.json"
 printf '%s\n' '{"mine":{},"repo-skills-handoff":{}}' >"$T_HOOK_LINK/config/agy.json"
 git -C "$T_HOOK_LINK" add config/agy.json
 HOOK_LINK_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_HOOK_LINK" 2>&1)"
-assert_contains "uninstall diagnoses a symlinked hook file" "$HOOK_LINK_OUT" "is a symlink"
+assert_eq "uninstall diagnoses a symlinked hook file once" "1" "$(grep -c "is a symlink" <<<"$HOOK_LINK_OUT")"
 assert_eq "uninstall preserves the tracked hook symlink and its target" "" \
     "$(git -C "$T_HOOK_LINK" diff -- .agents/hooks.json config/agy.json)"
 
@@ -1048,8 +1060,40 @@ done
 T_L3="$(new_target agy-link-convert)"
 HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_L3" >/dev/null 2>&1 </dev/null
 assert_file "copy install wrote the Claude reference" "$T_L3/.claude/skills/repo/references/shared-guide.md"
+# The preview decides the guard as the link does, once the copy install's own
+# entries are gone: previewed_guard and the installed keys must agree.
+previewed_guard() {  # <--link --dry-run output> — true | false | none
+    case "$1" in
+        *".agents/hooks.json (merge repo-skills-handoff + repo-skills-guard; idempotent)"*) echo true ;;
+        *".agents/hooks.json (merge repo-skills-handoff; drop repo-skills-guard; idempotent)"*) echo false ;;
+        *) echo none ;;
+    esac
+}
+T_L3_SETTINGS="$(cat "$T_L3/.claude/settings.json")"
+T_L3_HOOKS="$(cat "$T_L3/.agents/hooks.json")"
+link_into "$T_L3" --dry-run
+assert_eq "copy -> --link --dry-run exits 0" "0" "$LINK6_RC"
+L3_PREVIEWED="$(previewed_guard "$LINK6_OUT")"
+assert_eq "the copy -> link preview keeps the guard" "true" "$L3_PREVIEWED"
+assert_not_contains "...and does not take the copy install's guard for another tool's" "$LINK6_OUT" "another destructive-command guard is already wired"
+assert_eq "...and leaves settings.json as it was" "$T_L3_SETTINGS" "$(cat "$T_L3/.claude/settings.json")"
+assert_eq "...and leaves .agents/hooks.json as it was" "$T_L3_HOOKS" "$(cat "$T_L3/.agents/hooks.json")"
 link_into "$T_L3"
 assert_eq "copy -> --link converts shipped references (exit 0)" "0" "$LINK6_RC"
+assert_eq "the link installs the guard decision the preview named" "$L3_PREVIEWED" "$(jq 'has("repo-skills-guard")' "$T_L3/.agents/hooks.json")"
+
+# Another tool's guard beside the copy install's own is still deferred to.
+T_L3_OTHER="$(new_target agy-link-convert-other-guard)"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_L3_OTHER" >/dev/null 2>&1 </dev/null
+jq '.hooks.PreToolUse += [{matcher:"Bash",hooks:[{type:"command",command:"${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh"}]}]' \
+    "$T_L3_OTHER/.claude/settings.json" >"$SCRATCH/other-guard.json"
+cp "$SCRATCH/other-guard.json" "$T_L3_OTHER/.claude/settings.json"
+link_into "$T_L3_OTHER" --dry-run
+L3_PREVIEWED="$(previewed_guard "$LINK6_OUT")"
+assert_eq "the copy -> link preview defers to another tool's guard" "false" "$L3_PREVIEWED"
+link_into "$T_L3_OTHER"
+assert_eq "copy -> --link beside another guard exits 0" "0" "$LINK6_RC"
+assert_eq "...and the link defers as previewed" "$L3_PREVIEWED" "$(jq 'has("repo-skills-guard")' "$T_L3_OTHER/.agents/hooks.json")"
 if [[ -L "$T_L3/.claude/skills/repo" ]]; then ok "converted consumer links .claude/skills/repo"; else no "converted consumer links .claude/skills/repo" "$LINK6_OUT"; fi
 
 T_L4="$(new_target agy-link-foreign)"
