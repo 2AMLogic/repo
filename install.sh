@@ -2695,6 +2695,8 @@ preview_shell_wrappers() (  # <rcfile> <shell> <flags>
   after="$dir/rc"
   if [[ -f "$rc" ]]; then
     cp "$rc" "$after" || preview_error "could not copy $rc"
+    # A read-only copy would make the helper's mv prompt before the diff.
+    chmod u+rw "$after" || preview_error "could not make the preview copy writable"
   fi
 
   # Claude creates a missing rc and backs up the original (possibly empty)

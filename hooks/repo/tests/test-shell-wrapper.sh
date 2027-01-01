@@ -169,25 +169,58 @@ assert_tmp_contents "strict no-op"
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "-- install.sh: preview both wrappers, then decline --"
+echo "-- install.sh: preview both wrappers for a read-only rc, then decline --"
 
 IFS=$'\t' read -r H_DECLINE T_DECLINE TMPDIR <<<"$(new_home_target decline)"
 printf 'export KEEP=decline\n' > "$H_DECLINE/.bashrc"
 cp "$H_DECLINE/.bashrc" "$SCRATCH/decline-before.bashrc"
-# confirm requires a TTY on stdin. Accept the install, then decline the wrappers.
+chmod 0444 "$H_DECLINE/.bashrc" || exit 1
+# With a TTY, mv can ask a non-root user before replacing a read-only copy.
+# Wait for the wrapper question so we can inspect TMPDIR before answering.
 OUT_DECLINE="$(HOME="$H_DECLINE" SHELL=/bin/bash python3 - "$INSTALL_SH" "$T_DECLINE" 2>&1 <<'PY'
-import os, subprocess, sys
+import os, select, subprocess, sys
 
 master, slave = os.openpty()
-os.write(master, b"y\nn\n")
-sys.exit(subprocess.run(["bash", *sys.argv[1:]], stdin=slave, timeout=60).returncode)
+os.write(master, b"y\n")
+proc = subprocess.Popen(["bash", *sys.argv[1:]], stdin=slave,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+try:
+    preview = b""
+    prompt = b"Install the claude shell wrapper into "
+    while prompt not in preview and b"mv: " not in preview:
+        if not select.select([proc.stdout], [], [], 60)[0]:
+            sys.exit("Timed out waiting for the wrapper question")
+        chunk = os.read(proc.stdout.fileno(), 8192)
+        if not chunk:
+            break
+        preview += chunk
+    leftovers = os.listdir(os.environ["TMPDIR"])
+    os.write(master, b"n\n")
+    rest, _ = proc.communicate(timeout=60)
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+if prompt not in preview:
+    sys.exit(f"Expected the wrapper question, got {preview[-300:]!r}")
+if leftovers:
+    sys.exit(f"Files left at the wrapper question: {leftovers}")
+sys.stdout.buffer.write(preview + rest)
+sys.exit(proc.returncode)
 PY
 )"; RC_DECLINE=$?
-assert_eq "decline: install exits 0" "0" "$RC_DECLINE"
-assert_contains "decline: previews Claude" "$OUT_DECLINE" "+# BEGIN REPO-SKILLS CLAUDE WRAPPER"
-assert_contains "decline: previews Codex" "$OUT_DECLINE" "+# BEGIN REPO-SKILLS CODEX WRAPPER"
+if [[ "$RC_DECLINE" == 0 ]]; then
+    ok "decline: TMPDIR empty at the wrapper question and install exits 0"
+else
+    no "decline: expected a clean preview and successful install" "$OUT_DECLINE"
+fi
+PREVIEW_DECLINE="${OUT_DECLINE%%Install the claude shell wrapper into *}"
+assert_contains "decline: previews Claude before asking" "$PREVIEW_DECLINE" "+# BEGIN REPO-SKILLS CLAUDE WRAPPER"
+assert_contains "decline: previews Codex before asking" "$PREVIEW_DECLINE" "+# BEGIN REPO-SKILLS CODEX WRAPPER"
 assert_contains "decline: skips both edits" "$OUT_DECLINE" "Skipped the claude + codex shell wrappers"
 assert_file_bytes_eq "decline: rc byte-identical" "$SCRATCH/decline-before.bashrc" "$H_DECLINE/.bashrc"
+assert_eq "decline: rc remains read-only" "444" \
+    "$(stat -c '%a' "$H_DECLINE/.bashrc" 2>/dev/null || stat -f '%Lp' "$H_DECLINE/.bashrc")"
 assert_tmp_contents "decline"
 
 # ---------------------------------------------------------------------------
