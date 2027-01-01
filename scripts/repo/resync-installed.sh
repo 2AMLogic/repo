@@ -59,6 +59,10 @@
 # one whose operator declined it with `install.sh --no-codex`, is left without
 # it: a refresh must not quietly add a surface nobody asked for. Re-run install.sh
 # to adopt it (that is what the layout_version warning below is telling you).
+# A marker reached through a symlinked `.agents`, `.agents/skills` or
+# `.agents/skills/repo` does not count: that skill belongs to wherever the link
+# points, so nothing there is refreshed, stamped or removed, and the skill is
+# reported as `skipped`.
 #
 # EXPLICITLY OUT OF SCOPE (owned by install.sh / uninstall.sh, not by resync),
 # WITH ONE NARROW EXCEPTION for the pointer blocks' version token (repo#407):
@@ -592,6 +596,7 @@ done <<<"$COMMANDS"
 # an untouched install reports "unchanged" rather than phantom drift; the
 # legacy references/ directory is migrated away (repo#676).
 CODEX_ROOT=""
+CODEX_LINKED_PARENT=""
 if [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKILL_REL/SKILL.md"; then
   CODEX_ROOT="$TARGET/$CODEX_SKILL_REL"
   if [[ -d "$TARGET/$CODEX_REFERENCES_REL" ]] && ! declare -F codex_migrate_unpinned_references >/dev/null; then
@@ -611,6 +616,14 @@ if [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKIL
       plan "commands/repo/$cmd.md" "$_cmd_dir/SKILL.md" 0 codex-command
     fi
   done <<<"$COMMANDS"
+elif [[ "$CODEX_EMITTER" == true ]] && declare -F codex_skill_linked_parent >/dev/null &&
+     grep -qF "$CODEX_MANAGED_MARKER" "$TARGET/$CODEX_SKILL_REL/SKILL.md" 2>/dev/null; then
+  # The marker is there, and the check above still said no: the skill is reached
+  # through a linked `.agents`, `.agents/skills` or router directory, so it is
+  # not this repository's (lib/codex-skill.sh, repo#1692). Nothing is planned,
+  # stamped or removed there. It is named once, ahead of the plan, in the words
+  # sync_one uses for any other symlinked parent.
+  CODEX_LINKED_PARENT="$(codex_skill_linked_parent "$TARGET/$CODEX_SKILL_REL/SKILL.md")" || CODEX_LINKED_PARENT=""
 fi
 
 # A partial reinstall can leave the managed copies at different layouts.
@@ -903,6 +916,9 @@ say ""
 # line for a file that was never part of PLAN_SRC/PLAN_DST in the first place.
 sync_claude_md_block
 sync_agents_md_block
+if [[ -n "$CODEX_LINKED_PARENT" ]]; then
+  N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "$CODEX_SKILL_REL/SKILL.md" "symlinked parent (${CODEX_LINKED_PARENT#"$TARGET"/} is a link)"
+fi
 
 i=0
 while [[ $i -lt ${#PLAN_SRC[@]} ]]; do

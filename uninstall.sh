@@ -199,10 +199,25 @@ if [[ "$(_linked_field mode)" == linked ]]; then
     LINKED_DISPATCH_PATH="$LINKED_ROOT/repo/$LINKED_CHANNEL/hooks/dispatch.sh"
   fi
 fi
+# A symlink at `.agents` or `.agents/skills` leads out of this repository, so
+# nothing behind it is this install's to remove, whatever marker or link shape
+# it carries: another checkout that shares its skills this way would lose them
+# (repo#1692). Printed target-relative, or empty. The preview names the link;
+# removal asks again, since the confirmation prompt sits in between. A link at
+# `.agents/skills/repo` itself is not one of these: it is either this install's
+# channel link or someone's own skill, and is handled as such below.
+agents_link() {
+  local link
+  link="$(codex_skill_linked_parent "$CODEX_SKILL_MD")" || return 0
+  [[ "$link" == "$CODEX_SKILL_DIR" ]] || printf '%s\n' "${link#"$TARGET"/}"
+}
+AGENTS_LINK="$(agents_link)"
+
 # The three links of the layout (lib/metadata.sh REPO_SKILLS_LINKED_LAYOUT_VERSION).
 linked_links_present() {
   local rel sub
   while IFS=$'\t' read -r rel sub; do
+    [[ "$rel" == "$CODEX_SKILL_REL" && -n "$AGENTS_LINK" ]] && continue
     if linked_surface_channel "$TARGET" "$rel" >/dev/null 2>&1; then
       printf '%s\n' "$rel"
     fi
@@ -220,21 +235,27 @@ if linked_uninstall_receipt_present "$TARGET"; then
   LINKED=true
 fi
 
-# Ours to remove only when the marker proves this package wrote it. A `repo`
+# Ours to remove only when the marker proves this package wrote it, by the one
+# check the installer and the resync also use (lib/codex-skill.sh). A `repo`
 # skill someone else hand-authored under the shared .agents/skills/ namespace is
-# reported and left alone rather than deleted on a name collision.
-codex_dir_is_ours() {
-  [[ -d "$CODEX_SKILL_DIR" && ! -L "$CODEX_SKILL_DIR" ]] && codex_skill_is_managed "$CODEX_SKILL_MD"
-}
+# reported and left alone rather than deleted on a name collision, and so is one
+# reached through a link. Asked once here for the preview, and again at removal.
+CODEX_DIR_OURS=false
+if codex_skill_is_managed "$CODEX_SKILL_MD"; then CODEX_DIR_OURS=true; fi
 
 # Per-command skills (repo#676): every `.agents/skills/repo-*/` whose SKILL.md
 # carries the marker. Unmarked ones (hand-made, or another tool's) are foreign.
+# The marker alone is asked for: uninstall removes a pinned skill too.
+codex_command_dir_is_ours() {  # <absolute-dir>
+  [[ ! -L "$1" ]] && codex_skill_is_managed "$1/SKILL.md" --include-pinned
+}
 codex_command_dirs() {  # <managed|foreign>
   local d
+  [[ -z "$AGENTS_LINK" ]] || return 0
   for d in "$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/; do
     [[ -d "$d" ]] || continue
     d="${d%/}"
-    if [[ ! -L "$d" ]] && codex_skill_is_managed "$d/SKILL.md"; then
+    if codex_command_dir_is_ours "$d"; then
       [[ "$1" == managed ]] && echo "$d"
     else
       [[ "$1" == foreign ]] && echo "$d"
@@ -245,12 +266,18 @@ codex_command_dirs() {  # <managed|foreign>
 CODEX_CMD_OURS="$(codex_command_dirs managed)"
 CODEX_CMD_FOREIGN="$(codex_command_dirs foreign)"
 
+# hooks.json sits in `.agents` itself, so it is this install's unless `.agents`
+# is the link. lib/gitignore-check.sh applies the same rule to the ignore file.
+agents_dir_is_linked() { [[ -L "$TARGET/${CODEX_SKILLS_ROOT_REL%/*}" ]]; }
+
 agents_hooks_has_ours() {
+  agents_dir_is_linked && return 1
   agents_json_read_object "$TARGET/.agents/hooks.json" | agents_hooks_has_owned_entries 2>/dev/null
 }
 
 remove_agents_hooks_json() {
   local hooks_json="$TARGET/.agents/hooks.json" hooks tmp
+  agents_dir_is_linked && return 0
   [[ -e "$hooks_json" && ! -L "$hooks_json" ]] || return 0
   command -v jq >/dev/null 2>&1 || return 0
   hooks="$(agents_json_read_object "$hooks_json")" || {
@@ -282,8 +309,8 @@ agents_md_has_separate_block() {
     && grep -qF "$MARKER_BEGIN" "$TARGET/AGENTS.md" 2>/dev/null
 }
 
-agents_hooks_skip_symlink "$TARGET/.agents/hooks.json" || true
-[[ ( -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ) || ( -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ) ]] || codex_dir_is_ours || [[ -n "$CODEX_CMD_OURS" ]] || agents_hooks_has_ours || agents_md_has_separate_block \
+agents_dir_is_linked || agents_hooks_skip_symlink "$TARGET/.agents/hooks.json" || true
+[[ ( -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ) || ( -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ) ]] || [[ "$CODEX_DIR_OURS" == true ]] || [[ -n "$CODEX_CMD_OURS" ]] || agents_hooks_has_ours || agents_md_has_separate_block \
   || [[ "$LINKED" == true ]] \
   || { info "No Repo Skills install found in $TARGET"; exit 0; }
 
@@ -294,7 +321,7 @@ if [[ "$LINKED" == true ]]; then
     [[ -n "$_ll" ]] || continue
     echo "  $_ll (symlink -> $(readlink "$TARGET/$_ll" 2>/dev/null || echo '?'))"
   done < <(linked_links_present)
-  linked_agents_manifest "$TARGET" false true || true
+  [[ -n "$AGENTS_LINK" ]] || linked_agents_manifest "$TARGET" false true || true
   [[ -f "$LINKED_METADATA" ]] && echo "  .repo/install-metadata.json (linked-mode metadata; other .repo/ files stay)"
 fi
 [[ "$LINKED" != true && -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ]]   && echo "  .claude/skills/repo/ (incl. hooks/guard-destructive.sh, hooks/session-start-handoff.sh, hooks/guard-agy-bridge.sh, scripts/repo-optimize-ci.py, scripts/resync-installed.sh)"
@@ -323,11 +350,13 @@ done < <(gitignore_rules_installed "$TARGET/.gitignore")
 if [[ "$LINKED" != true && -n "$CODEX_CMD_OURS" ]]; then
   echo "  $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ ($(printf '%s\n' "$CODEX_CMD_OURS" | wc -l | tr -d ' ') per-command Codex skills)"
 fi
-if codex_dir_is_ours && [[ "$LINKED" == true ]]; then
+if [[ "$CODEX_DIR_OURS" == true && "$LINKED" == true ]]; then
   echo "Will NOT remove (a real directory in a linked install; reported for manual cleanup):"
   echo "  $CODEX_SKILL_REL/"
-elif codex_dir_is_ours; then
+elif [[ "$CODEX_DIR_OURS" == true ]]; then
   echo "  $CODEX_SKILL_REL/ (the Codex skill: SKILL.md, install-metadata.json)"
+elif [[ -n "$AGENTS_LINK" ]]; then
+  echo "Will NOT follow $AGENTS_LINK (a symlink -> $(readlink "$TARGET/$AGENTS_LINK" 2>/dev/null || echo '?')): what is behind it belongs to wherever it points"
 elif [[ -L "$CODEX_SKILL_DIR" ]]; then
   : # a linked Codex surface — already listed among the symlinks above
 elif [[ -d "$CODEX_SKILL_DIR" ]]; then
@@ -383,7 +412,7 @@ if [[ "$LINKED" == true ]]; then
   for rel in .claude/skills/repo .claude/commands/repo; do
     if [[ -d "$TARGET/$rel" && ! -L "$TARGET/$rel" ]]; then preserving_dirs=true; fi
   done
-  if codex_dir_is_ours || [[ -n "$CODEX_CMD_OURS" ]]; then preserving_dirs=true; fi
+  if [[ "$CODEX_DIR_OURS" == true || -n "$CODEX_CMD_OURS" ]]; then preserving_dirs=true; fi
   if [[ "$preserving_dirs" == true ]] && ! linked_uninstall_receipt_present "$TARGET"; then
     mkdir -p "$TARGET/.repo"
     receipt="$TARGET/$LINKED_UNINSTALL_RECEIPT"
@@ -419,34 +448,39 @@ fi
 
 # The Codex surface. Only ever this package's own directory — never
 # `.agents/skills/` itself, which other tools' skills share — and only when the
-# marker proves it is ours. The parents are pruned with rmdir, not rm -rf, so a
-# sibling skill keeps its home. A linked surface is a symlink and goes as one;
-# in a linked install a copied (real) directory is left and reported.
+# marker proves it is ours. Ownership is asked again here: the preview's answer
+# predates the confirmation prompt. The parents are pruned with rmdir, not
+# rm -rf, so a sibling skill keeps its home. A linked surface is a symlink and
+# goes as one; in a linked install a copied (real) directory is left and
+# reported. Nothing behind a linked `.agents` or `.agents/skills` is touched.
+AGENTS_LINK="$(agents_link)"
 if [[ -n "$CODEX_CMD_OURS" ]]; then
+  _removed_cmd=false
   while IFS= read -r _d; do
-    if [[ "$LINKED" == true ]]; then leave_real_dir "${_d#"$TARGET"/}"; else rm -rf -- "$_d"; fi
+    codex_command_dir_is_ours "$_d" || continue
+    if [[ "$LINKED" == true ]]; then leave_real_dir "${_d#"$TARGET"/}"; else rm -rf -- "$_d"; _removed_cmd=true; fi
   done <<<"$CODEX_CMD_OURS"
-  if [[ "$LINKED" != true ]]; then
+  if [[ "$_removed_cmd" == true ]]; then
     success "Removed per-command Codex skills ($CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/)"
   fi
 fi
-if linked_surface_channel "$TARGET" "$CODEX_SKILL_REL" >/dev/null 2>&1; then
+if [[ -n "$AGENTS_LINK" ]]; then
+  warning "Left $AGENTS_LINK in place: it is a symlink, and what is behind it belongs to wherever"
+  warning "it points. Remove the link by hand if you do want it gone."
+elif linked_surface_channel "$TARGET" "$CODEX_SKILL_REL" >/dev/null 2>&1; then
   linked_agents_manifest "$TARGET" false || true
   rm -f -- "$CODEX_SKILL_DIR"
   success "Removed $CODEX_SKILL_REL symlink"
-  rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
-elif codex_dir_is_ours && [[ "$LINKED" == true ]]; then
-  leave_real_dir "$CODEX_SKILL_REL"
-elif codex_dir_is_ours; then
-  rm -rf "$CODEX_SKILL_DIR"
-  success "Removed $CODEX_SKILL_REL/"
+elif codex_skill_is_managed "$CODEX_SKILL_MD"; then
+  remove_installed_path "$CODEX_SKILL_REL"
+  [[ "$LINKED" == true ]] || success "Removed $CODEX_SKILL_REL/"
 elif [[ -d "$CODEX_SKILL_DIR" ]]; then
   warning "Left $CODEX_SKILL_REL/ in place: its SKILL.md carries no Repo Skills marker,"
   warning "so it was authored elsewhere. Remove it by hand if you do want it gone."
 fi
 remove_agents_hooks_json
 remove_agents_local_ignore "$TARGET"
-rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
+[[ -n "$AGENTS_LINK" ]] || rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
 
 # Remove the settings.json hook entry BEFORE pruning empty .claude dirs, so the
 # rmdir below can clean up an empty .claude if settings.json was the only file.

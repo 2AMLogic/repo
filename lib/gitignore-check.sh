@@ -114,9 +114,13 @@ agents_local_ignore_contents() {
   printf '%s\n' '# Repo Skills machine-local Antigravity hooks' '/hooks.json' '/.gitignore'
 }
 
+# The file is left alone when it is a symlink, and when `.agents` is: it then
+# sits wherever that link points, which may be another checkout (repo#1692).
 agents_hooks_skip_symlink() {
-  [[ -L "$1" ]] || return 1
-  warning "Skipping .agents/hooks.json: $1 is a symlink"
+  local link="${1%/*}"
+  [[ -L "$link" ]] || link="$1"
+  [[ -L "$link" ]] || return 1
+  warning "Skipping .agents/hooks.json: $link is a symlink"
 }
 
 # Slurp before selecting the object. A stream of JSON values could otherwise
@@ -150,6 +154,7 @@ agents_hooks_only_owned() {
 
 remove_agents_local_ignore() {
   local target="$1" hooks="$1/.agents/hooks.json" ignore="$1/.agents/.gitignore"
+  [[ ! -L "$1/.agents" ]] || return 0
   [[ -f "$ignore" && ! -L "$ignore" ]] && cmp -s "$ignore" <(agents_local_ignore_contents) || return 0
   [[ ! -L "$hooks" ]] || return 0
   # A consumer may have added private hooks since installation. Keep them private.

@@ -1201,6 +1201,102 @@ SY_DEV="$(cd "$SY_TGT" && bash "$SY_TGT/.claude/skills/repo/scripts/resync-insta
 assert_contains "a --dev per-file symlink is still skipped as a dev link" "$SY_DEV" ".claude/skills/repo/SKILL.md  (symlinked (dev-mode install))"
 assert_not_contains "...and not as a symlinked parent" "$SY_DEV" "symlinked parent (.claude/skills"
 
+# Nor does it read OWNERSHIP through one (repo#1692). Checkout B links its
+# .agents/skills at checkout A's. A's marker is then not B's permission to drop
+# a stale skill, stamp metadata or uninstall anything there. The resync and the
+# uninstaller both ask lib/codex-skill.sh, and so does an updater installed from
+# an older release: it sources that file from the clone.
+PAIR_A="$SCRATCH/pair-a"; PAIR_B="$SCRATCH/pair-b"
+new_target "$PAIR_A"; new_target "$PAIR_B"
+copy_install "$PAIR_A" --skills=tidy
+copy_install "$PAIR_B" --no-codex --skills=help
+printf '\nLocal edit\n' >>"$PAIR_A/.agents/skills/repo-tidy/SKILL.md"
+mkdir -p "$PAIR_B/.agents"
+ln -s "$PAIR_A/.agents/skills" "$PAIR_B/.agents/skills"
+# A third checkout links the router and one command directory, not a parent.
+PAIR_D="$SCRATCH/pair-d"; mkdir -p "$PAIR_D/.agents/skills"
+ln -s "$PAIR_A/.agents/skills/repo" "$PAIR_D/.agents/skills/repo"
+ln -s "$PAIR_A/.agents/skills/repo-tidy" "$PAIR_D/.agents/skills/repo-tidy"
+if [[ -f "$PAIR_A/.agents/hooks.json" && -f "$PAIR_A/.agents/skills/repo/install-metadata.json" ]]; then
+    ok "fixture: the owning checkout has Codex skills, metadata and .agents/hooks.json"
+else
+    no "fixture: the owning checkout has Codex skills, metadata and .agents/hooks.json" "$(ls -A "$PAIR_A/.agents" 2>&1)"
+fi
+PAIR_A_FP="$(tree_fingerprint "$PAIR_A/.agents")"
+pair_predicate() (  # the shared check, asked the ways its callers ask it
+    source "$REPO_ROOT/lib/codex-skill.sh"
+    codex_skill_is_managed "$PAIR_A/.agents/skills/repo/SKILL.md" || { echo "owner: router not managed"; exit 1; }
+    codex_command_skill_is_managed "$PAIR_A/.agents/skills/repo-tidy" || { echo "owner: command not managed"; exit 1; }
+    ! codex_skill_is_managed "$PAIR_B/.agents/skills/repo/SKILL.md" || { echo "linked parent: router managed"; exit 1; }
+    ! codex_skill_is_managed "$PAIR_B/.agents/skills/repo-tidy/SKILL.md" --include-pinned || { echo "linked parent: command managed"; exit 1; }
+    ! codex_command_skill_is_managed "$PAIR_B/.agents/skills/repo-tidy" || { echo "linked parent: command dir managed"; exit 1; }
+    [[ "$(codex_skill_linked_parent "$PAIR_B/.agents/skills/repo/SKILL.md")" == "$PAIR_B/.agents/skills" ]] || { echo "linked parent: link not named"; exit 1; }
+    ! codex_skill_is_managed "$PAIR_D/.agents/skills/repo/SKILL.md" || { echo "linked router: managed"; exit 1; }
+    # Retirement removes a linked command directory as a link, so its marker still reads.
+    codex_skill_is_managed "$PAIR_D/.agents/skills/repo-tidy/SKILL.md" --include-pinned || { echo "linked command: not managed"; exit 1; }
+    # A remover re-reads the marker as ./SKILL.md from inside the directory it verified.
+    cd -P "$PAIR_A/.agents/skills/repo-tidy" && codex_skill_is_managed ./SKILL.md --include-pinned || { echo "relative path: not managed"; exit 1; }
+)
+if PAIR_PRED="$(pair_predicate 2>&1)"; then
+    ok "the shared marker check rejects a linked .agents/skills or router, and nothing else"
+else
+    no "the shared marker check rejects a linked .agents/skills or router, and nothing else" "$PAIR_PRED"
+fi
+PAIR_RESYNC="$PAIR_B/.claude/skills/repo/scripts/resync-installed.sh"
+PAIR_DRY="$(cd "$PAIR_B" && bash "$PAIR_RESYNC" --source "$REPO_ROOT" --dry-run 2>&1)"; PAIR_RC=$?
+assert_eq "a resync preview behind a linked .agents/skills finds no drift (exit 0)" "0" "$PAIR_RC"
+assert_not_contains "...and proposes removing nothing behind the link" "$PAIR_DRY" "would drop"
+assert_contains "...and names the link" "$PAIR_DRY" ".agents/skills/repo/SKILL.md  (symlinked parent (.agents/skills is a link))"
+assert_eq "...once, not per file behind it" "1" "$(grep -c 'symlinked parent' <<<"$PAIR_DRY")"
+printf 'local drift\n' >>"$PAIR_B/.claude/commands/repo/help.md"
+PAIR_OUT="$(cd "$PAIR_B" && bash "$PAIR_RESYNC" --source "$REPO_ROOT" 2>&1)"; PAIR_RC=$?
+assert_eq "applying that resync exits 0" "0" "$PAIR_RC"
+assert_contains "a real Claude edit in the linking checkout is still repaired" "$PAIR_OUT" "synced    .claude/commands/repo/help.md"
+assert_not_contains "...on disk too" "$(cat "$PAIR_B/.claude/commands/repo/help.md")" "local drift"
+assert_eq "the resync leaves the other checkout's skills and Codex metadata as they were" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+# The installer asks the same question, so a reinstall writes nothing there either.
+PAIR_OUT="$(cd "$PAIR_B" && HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --skills=help "$PAIR_B" 2>&1 </dev/null)"; PAIR_RC=$?
+assert_eq "reinstalling the linking checkout with Codex on exits 0" "0" "$PAIR_RC"
+assert_contains "...and names the link instead of a missing marker" "$PAIR_OUT" ".agents/skills/repo is reached through the symlink .agents/skills"
+assert_eq "...and leaves the other checkout as it was" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+link_install "$PAIR_B" --link --root "$ROOT" -y
+assert_eq "install.sh --link refuses to replace a skill behind the link (exit 1)" "1" "$LINK_RC"
+assert_contains "...naming the link" "$LINK_OUT" ".agents/skills/repo is reached through the symlink .agents/skills"
+assert_eq "...with the other checkout as it was" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+PAIR_UN="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$PAIR_B" 2>&1)"; PAIR_RC=$?
+assert_eq "uninstalling the linking checkout exits 0" "0" "$PAIR_RC"
+assert_contains "the uninstall preview names the link it will not follow" "$PAIR_UN" "Will NOT follow .agents/skills (a symlink -> $PAIR_A/.agents/skills)"
+assert_not_contains "...and lists no Codex skill for removal" "$PAIR_UN" "per-command Codex skills"
+assert_eq "the uninstall leaves the other checkout as it was" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+assert_eq "...and the link in place" "$PAIR_A/.agents/skills" "$(readlink "$PAIR_B/.agents/skills")"
+if [[ ! -e "$PAIR_B/.claude/skills/repo" && ! -e "$PAIR_B/.claude/commands/repo" ]]; then
+    ok "...while the linking checkout's own Claude surface is removed"
+else
+    no "...while the linking checkout's own Claude surface is removed"
+fi
+# One level higher, .agents itself is the link: hooks.json and the local ignore
+# file behind it are the other checkout's as well.
+PAIR_C="$SCRATCH/pair-c"; new_target "$PAIR_C"
+copy_install "$PAIR_C" --no-codex --skills=help
+rm -rf "$PAIR_C/.agents"
+ln -s "$PAIR_A/.agents" "$PAIR_C/.agents"
+PAIR_OUT="$(cd "$PAIR_C" && bash "$PAIR_C/.claude/skills/repo/scripts/resync-installed.sh" --source "$REPO_ROOT" 2>&1)"; PAIR_RC=$?
+assert_eq "a resync behind a linked .agents exits 0" "0" "$PAIR_RC"
+assert_contains "...and names .agents as the link" "$PAIR_OUT" "symlinked parent (.agents is a link)"
+PAIR_OUT="$(cd "$PAIR_C" && HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --skills=help "$PAIR_C" 2>&1 </dev/null)"; PAIR_RC=$?
+assert_eq "reinstalling behind a linked .agents exits 0" "0" "$PAIR_RC"
+assert_contains "...and skips the hooks file behind it" "$PAIR_OUT" "Skipping .agents/hooks.json: $PAIR_C/.agents is a symlink"
+assert_eq "...leaving the other checkout's skills and hooks.json as they were" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+PAIR_UN="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$PAIR_C" 2>&1)"; PAIR_RC=$?
+assert_eq "uninstalling behind a linked .agents exits 0" "0" "$PAIR_RC"
+assert_contains "that preview names .agents as the link" "$PAIR_UN" "Will NOT follow .agents (a symlink -> $PAIR_A/.agents)"
+assert_not_contains "...and offers nothing behind it for removal" "$PAIR_UN" ".agents/hooks.json"
+assert_eq "the other checkout keeps its skills, hooks.json and ignore file" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+assert_eq "...and .agents stays a link" "$PAIR_A/.agents" "$(readlink "$PAIR_C/.agents")"
+# The owner's own uninstall is unchanged: its real directories still go.
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$PAIR_A" >/dev/null 2>&1
+assert_eq "the owning checkout's own uninstall still removes its Codex skills" "" "$(find "$PAIR_A/.agents" -name SKILL.md 2>/dev/null)"
+
 # uninstall.sh removes the links and the tool's entries, never the link root.
 CU="$SCRATCH/consumer-uninstall"; new_target "$CU"
 link_install "$CU" --link --root "$ROOT" -y
