@@ -813,7 +813,9 @@ for other tools and adds no row to the tables above; the README section
   `settings.json` stay per-repository.
 - A path that holds anything the installer did not write is never replaced.
   The run names each such path and stops before writing anything — L3's rule,
-  applied to a home directory.
+  applied to a home directory. The receipt's own path is no exception: the
+  install stops when it holds anything but a receipt, and
+  `uninstall.sh --global` leaves that in place.
 - `uninstall.sh --global` removes only what the receipt records, plus a link of
   the exact shape the installer writes, and never touches the link root (L7).
 - A user-level skill overrides a project skill of the same name in Claude
