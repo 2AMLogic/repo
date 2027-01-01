@@ -21,6 +21,11 @@
 # to prove the fixture still trips it on this host, so the cases that expect a
 # correct verdict cannot pass vacuously.
 #
+# The last section covers part 4's _wtc1189_guard_check (repo#1683), which
+# calls $GUARD itself: it is pointed at a stub guard script. It used to read
+# the decision with bare jq assignments over stdout and stderr merged, so one
+# stray line ended the part under `set -e` with jq's status and no summary.
+#
 # Delegated from run.sh; self-contained, so it stays runnable standalone:
 #   ./hooks/repo/tests/test-guard-destructive-reason-assert.sh
 # Exit status: 0 if all cases pass, 1 otherwise.
@@ -388,6 +393,131 @@ else
     check 1 "diagnostic: the whole FAIL block survives run.sh's print_failures" \
         "print_failures kept only:" "$(printf '%s\n' "$kept" | sed 's/^/           /')"
 fi
+
+# --- Part 4's verdict helper (repo#1683) --------------------------------------
+
+echo "-- _wtc1189_guard_check: streams, exit status and the summary --"
+
+lifted=0
+for fn in make_input _wtc1189_guard_check; do
+    define_fn "$fn" "$MONOLITH" || lifted=1
+done
+check "$lifted" "make_input and _wtc1189_guard_check lift from the monolith by name" \
+    "no top-level definition in test-guard-destructive.sh for one of them"
+for fn in suite_count record_suite gd4_aggregate_suite; do
+    define_fn "$fn" "$RUN_SH" || { echo "FATAL: cannot lift $fn() from $RUN_SH" >&2; exit 1; }
+done
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+# The stub guard: the command names the response. Its denial carries the
+# confinement tag in the decision log and the physical path in the reason.
+GUARD="$WORK/stub-guard.sh"
+cat > "$GUARD" <<'STUB'
+#!/usr/bin/env bash
+cmd="$(jq -r '.tool_input.command')"
+case "$cmd" in *+stderr*) echo 'stub guard: a stray diagnostic' >&2 ;; esac
+case "$cmd" in
+    deny*)
+        echo '{"pattern":"worktree-write-confinement"}' >> "$REPO_GUARD_DECISION_LOG_FILE"
+        echo '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"/physical/main/z is outside the worktree"}}'
+        ;;
+    malformed*) echo 'not a decision object' ;;
+esac
+case "$cmd" in *+exit7*) exit 7 ;; esac
+exit 0
+STUB
+chmod +x "$GUARD"
+export GUARD WTC1189_WT="$WORK" WTC1189_MAIN=/logical/main WTC1189_MAIN_PHYS=/physical/main
+TAG="worktree-write-confinement"
+
+run_case "" _wtc1189_guard_check "allow" "allow" allow
+expect_verdict PASS "allow: silent stdout and exit 0 PASSes" "$out"
+
+run_case "" _wtc1189_guard_check "noisy allow" "allow +stderr" allow
+expect_verdict PASS "allow: a stderr diagnostic beside silent stdout PASSes" "$out"
+
+run_case "" _wtc1189_guard_check "noisy deny" "deny +stderr" deny "$TAG" /logical/main/z
+expect_verdict PASS "deny: a stderr diagnostic beside a valid denial PASSes, matched on the resolved path" "$out"
+
+run_case "" _wtc1189_guard_check "tag" "deny" deny another-tag /logical/main/z
+expect_verdict FAIL "deny: another decision-log pattern FAILs" "$out"
+expect_in "$out" "Failed condition: the decision-log pattern is '$TAG'" \
+    "deny: ... and reports the pattern it got"
+
+run_case "" _wtc1189_guard_check "reason" "deny" deny "$TAG" /logical/main/other
+expect_verdict FAIL "deny: a reason naming another path FAILs" "$out"
+expect_in "$out" "Failed condition: the reason does not name the expected text" \
+    "deny: ... and names the reason mismatch as the failed condition"
+
+run_case "" _wtc1189_guard_check "decision" "deny" allow
+expect_verdict FAIL "allow: a denial FAILs" "$out"
+expect_in "$out" "Failed condition: permissionDecision is 'deny'" \
+    "allow: ... and reports the decision it got"
+
+run_case "" _wtc1189_guard_check "status" "deny +exit7" deny "$TAG" /logical/main/z
+expect_verdict FAIL "deny: a matching denial from a guard that exits 7 FAILs" "$out"
+expect_in "$out" "Guard exit status: 7" "deny: ... and reports the guard's exit status"
+
+# One process shaped like the part: the monolith's counters, errexit, three
+# cases, and the monolith's own summary block.
+{
+    echo 'set -euo pipefail'
+    sed -n '/^PASS=0$/,/^NC=/p' "$MONOLITH"
+    for fn in make_input print_labeled print_raw _wtc1189_guard_check; do
+        lift_fn "$fn" "$MONOLITH"
+    done
+    cat <<'CASES'
+_wtc1189_guard_check 'control before: silent allow' 'allow' allow
+_wtc1189_guard_check 'broken: malformed stdout' 'malformed +stderr' deny worktree-write-confinement
+_wtc1189_guard_check 'control after: valid denial' 'deny' deny worktree-write-confinement /logical/main/z
+CASES
+    sed -n '/^# Summary$/,$p' "$MONOLITH"
+} > "$WORK/part.sh"
+part_rc=0
+part_out="$(bash "$WORK/part.sh" 2>&1)" || part_rc=$?
+part_text="$(strip_ansi "$part_out")"
+
+ok=0
+[[ "$part_text" == *"PASS: control before: silent allow"*"FAIL: broken: malformed stdout"*"PASS: control after: valid denial"* ]] || ok=1
+check "$ok" "part: the case after a broken one still runs" "$(indent "$part_out")"
+ok=0
+[[ "$(suite_count Passed "$part_out")" == 2 && "$(suite_count Failed "$part_out")" == 1 ]] || ok=1
+check "$ok" "part: the summary reports two passes and one failure" "$(indent "$part_out")"
+ok=0
+[[ "$part_rc" -eq 1 ]] || ok=1
+check "$ok" "part: the process exits 1" "it exited $part_rc"
+
+# The runner's own aggregation over that output, in run.sh's shell mode. The
+# globals it reads and moves are locals here, so this suite's counters stay.
+runner_fold() {
+    # shellcheck disable=SC2034  # read by the lifted gd4_aggregate_suite
+    local RUN_TMP="$WORK" SHARD_TOTAL=1 SUITE_PASS_SUM=0 SUITE_FAIL_SUM=0 PASS=0 FAIL=0 \
+          T_PART=(4) SUITE_LINES=()
+    gd4_aggregate_suite test-guard-destructive.sh "$MONOLITH" "full regression" 0
+    echo "@@RESULT pass=$PASS fail=$FAIL"
+}
+printf '%s\n' "$part_rc" > "$WORK/task-0.rc"
+printf '%s\n' "$part_out" > "$WORK/task-0.out"
+runner_out="$(set +e; runner_fold)"
+
+ok=0
+[[ "$runner_out" == *"part 4: 2 pass, 1 fail (exit 1); failures follow"*"@@RESULT pass=2 fail=1" \
+   && "$runner_out" != *"no parseable summary"* ]] || ok=1
+check "$ok" "runner: the part keeps its 2 pass / 1 fail, not 'no parseable summary'" "$(indent "$runner_out")"
+# jq's wording and exit status differ between releases: neither is pinned.
+ok=0
+for want in "FAIL: broken: malformed stdout" \
+            "Failed condition: jq could not read the decision and reason from stdout (exit " \
+            "Guard exit status: 0" \
+            "Raw stdout (21 bytes): " \
+            "Raw stderr (30 bytes): "; do
+    [[ "$runner_out" == *"$want"* ]] || ok=1
+done
+[[ "$runner_out" == *"jq error: "[![:space:]]* ]] || ok=1
+check "$ok" "runner: the failure shows the guard status, stdout, stderr and jq error on their own lines" \
+    "$(indent "$runner_out")"
 
 # =========================================================================
 # Summary

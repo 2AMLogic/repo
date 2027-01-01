@@ -17171,36 +17171,69 @@ _wtc1189_parse_check 'unclosed quote signals ambiguity' \
 read -r WTC1189_MAIN WTC1189_WT <<< "$(make_wt_confinement_repo)"
 WTC1189_MAIN_PHYS="$(cd "$WTC1189_MAIN" && pwd -P)"
 
+# Judge one verdict from the guard's stdout alone. Its contract (STABLE
+# INTERFACE, in the guard's header) is silence or one decision object there,
+# and exit 0 for every verdict. Stderr is captured apart, so a diagnostic
+# cannot spoil a valid decision. Stdout that jq cannot read, or a nonzero
+# exit, fails this one case and shows each stream. The two reads used to be
+# bare assignments from jq over stdout and stderr merged: one stray line ended
+# the part under `set -e` with jq's status 5, before any verdict or summary,
+# and a denial that exited nonzero passed (repo#1683).
 _wtc1189_guard_check() {
     local desc="$1" cmd="$2" want="$3" want_tag="${4:-}" want_substr="${5:-}"
     TOTAL=$((TOTAL + 1))
-    local logdir log out decision reason tag guard_rc=0
+    local logdir log out err decision="" reason="" tag guard_rc=0 parse_rc=0 parse_err=""
     logdir=$(mktemp -d 2>/dev/null)
     log="$logdir/decisions.log"
     out=$(make_input "$cmd" "$WTC1189_WT" | \
-        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || guard_rc=$?
-    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
-    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
+        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>"$logdir/stderr") || guard_rc=$?
+    err=$(cat "$logdir/stderr" 2>/dev/null) || err=""
+    if [[ -n "$out" ]]; then
+        decision=$(jq -r '.hookSpecificOutput.permissionDecision // ""' <<<"$out" 2>"$logdir/jq-error") || parse_rc=$?
+        if [[ "$parse_rc" -eq 0 ]]; then
+            reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // ""' <<<"$out" 2>"$logdir/jq-error") || parse_rc=$?
+        fi
+        parse_err=$(cat "$logdir/jq-error" 2>/dev/null) || parse_err=""
+    fi
     tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern // ""' 2>/dev/null) || tag=""
     rm -rf "$logdir"
-    if [[ "$want" == "allow" ]]; then
-        if [[ "$guard_rc" -eq 0 && -z "$decision" ]]; then
-            PASS=$((PASS + 1))
-            echo -e "  ${GREEN}PASS${NC}: $desc"
-        else
-            FAIL=$((FAIL + 1))
-            echo -e "  ${RED}FAIL${NC}: $desc (expected allow, got exit $guard_rc / $decision / tag '$tag' / $reason)"
-        fi
-        return 0
-    fi
+
+    local expected="allow (no decision)" problem=""
     local substr_phys="${want_substr/#$WTC1189_MAIN/$WTC1189_MAIN_PHYS}"
-    if [[ "$decision" == "deny" && "$tag" == "$want_tag" ]] && \
-       { [[ -z "$want_substr" ]] || [[ "$reason" == *"$want_substr"* ]] || [[ "$reason" == *"$substr_phys"* ]]; }; then
+    if [[ "$want" != "allow" ]]; then
+        expected="deny with decision-log pattern '$want_tag'"
+        [[ -z "$want_substr" ]] || expected="$expected and a reason naming '$want_substr'"
+    fi
+    if [[ "$guard_rc" -ne 0 ]]; then
+        problem="the guard exited $guard_rc (its contract is exit 0 for every verdict)"
+    elif [[ "$parse_rc" -ne 0 ]]; then
+        problem="jq could not read the decision and reason from stdout (exit $parse_rc)"
+    elif [[ "$want" == "allow" ]]; then
+        [[ -z "$decision" ]] || problem="permissionDecision is '$decision'"
+    elif [[ "$decision" != "deny" ]]; then
+        problem="permissionDecision is '$decision', not 'deny'"
+    elif [[ "$tag" != "$want_tag" ]]; then
+        problem="the decision-log pattern is '$tag'"
+    elif [[ -n "$want_substr" && "$reason" != *"$want_substr"* && "$reason" != *"$substr_phys"* ]]; then
+        problem="the reason does not name the expected text"
+    fi
+
+    if [[ -z "$problem" ]]; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $desc"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $desc (expected deny/$want_tag naming '$want_substr', got '$decision'/'$tag'/$reason)"
+        return 0
+    fi
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: $desc"
+    print_labeled Command "$cmd"
+    print_labeled Expected "$expected"
+    print_labeled "Failed condition" "$problem"
+    print_labeled "Guard exit status" "$guard_rc"
+    print_labeled "Decision-log pattern" "'$tag'"
+    print_raw stdout "$out"
+    print_raw stderr "$err"
+    if [[ "$parse_rc" -ne 0 ]]; then
+        print_labeled "jq error" "$parse_err"
     fi
 }
 
