@@ -124,10 +124,9 @@ except subprocess.TimeoutExpired:
 ' "$@"
 }
 
-# uninstall_during_prompt <target> <function> — uninstall without -y, and run
+# uninstall_during_prompt <target> <function> [preview text] — uninstall without -y, and run
 # <function> <target> after the preview but before the confirmation is answered.
-# Output in UN_OUT, status in UN_RC. The prompt is read from a pipe, which this
-# side writes only once the preview is complete: its last line is the link root.
+# Output in UN_OUT, status in UN_RC. A linked preview ends with the link root.
 uninstall_during_prompt() {
     local tgt="$1" change="$2" tick out="$SCRATCH/prompt.out" answer="$SCRATCH/prompt.in"
     rm -f "$out" "$answer"; mkfifo "$answer"
@@ -135,7 +134,7 @@ uninstall_during_prompt() {
     local pid=$!
     exec 7>"$answer"
     for ((tick=0; tick<600; tick++)); do
-        grep -q "Will NOT touch the link root" "$out" && break
+        grep -qF "${3:-Will NOT touch the link root}" "$out" && break
         sleep 0.05
     done
     "$change" "$tgt"
@@ -1695,6 +1694,23 @@ assert_eq "uninstall with .agents/skills linked during the prompt exits 0" "0" "
 assert_contains "...and names the link it left" "$UN_OUT" "Left .agents/skills in place: it is a symlink"
 assert_eq "...and keeps the channel link behind it" "$ROOT/repo/stable/codex-skills" "$(readlink "$PW_SHARED/repo")"
 
+# A copy uninstall must recheck the previewed command without adding a new
+# command to the removal list, even when the checkout name spans two lines.
+replace_command() {
+    mv "$1/.agents/skills/repo-help" "$1/previewed"
+    mkdir "$1/.agents/skills/repo-help"
+    echo 'local notes' >"$1/.agents/skills/repo-help/team-notes.md"
+    real_codex_dir "$1" repo-readme
+}
+PW="$SCRATCH/"$'prompt-copy\nexample'
+real_codex_dir "$PW" repo-help
+uninstall_during_prompt "$PW" replace_command "(1 per-command Codex skills)"
+assert_eq "copy uninstall with a replacement at the prompt exits 0" "0" "$UN_RC"
+assert_contains "the preview counted the original command" "$UN_OUT" "(1 per-command Codex skills)"
+assert_eq "the unmarked replacement survives" "local notes" "$(cat "$PW/.agents/skills/repo-help/team-notes.md")"
+assert_eq "the new command was never offered for removal" "notes for repo-readme" "$(cat "$PW/.agents/skills/repo-readme/team-notes.md")"
+assert_not_contains "no command removal is reported" "$UN_OUT" "Removed per-command Codex skills"
+
 # Nor do the answers hold once removal has begun. Each of these changes the tree
 # after the Claude surface is gone and before the Codex one is looked at.
 late_uninstall() {  # <target> <path-in-target> — swap in $SCRATCH/swap-in, output in UN_OUT
@@ -1703,6 +1719,15 @@ late_uninstall() {  # <target> <path-in-target> — swap in $SCRATCH/swap-in, ou
     assert_eq "uninstall with $2 replaced after the Claude cleanup exits 0" "0" "$UN_RC"
 }
 unmarked_skill() { mkdir -p "$1"; echo 'by hand' >"$1/SKILL.md"; echo 'local notes' >"$1/team-notes.md"; }
+# Even a marked command belongs to the other checkout behind a new parent link.
+LATE="$SCRATCH/"$'late-command\nexample'
+real_codex_dir "$LATE" repo-help
+real_codex_dir "$SCRATCH/other" repo-help
+ln -s "$SCRATCH/other/.agents/skills" "$SCRATCH/swap-in"
+late_uninstall "$LATE" .agents/skills
+assert_eq "the other checkout keeps its marked command" "notes for repo-help" "$(cat "$SCRATCH/other/.agents/skills/repo-help/team-notes.md")"
+assert_not_contains "no removal through the parent link is reported" "$UN_OUT" "Removed per-command Codex skills"
+
 LATE_SHARED="$SCRATCH/late-shared"; unmarked_skill "$LATE_SHARED/repo"
 LATE_FP="$(tree_fingerprint "$LATE_SHARED")"
 LATE="$SCRATCH/late-parent"; new_target "$LATE"; copy_install "$LATE" --skills=help

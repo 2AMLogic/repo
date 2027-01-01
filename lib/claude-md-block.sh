@@ -128,10 +128,13 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
   # below would strip trailing newlines from the checkout path (repo#1676).
   [[ "$file" == */* ]] || file="./$file"
   while [[ -L "$file" ]]; do
-    if ! link="$(readlink "$file")"; then
+    # Protect trailing newlines from command substitution, then strip only
+    # readlink's output newline and our sentinel (repo#1676).
+    if ! link="$(readlink "$file" && printf '.')"; then
       CLAUDE_MD_BLOCK_ERROR="could not read the symlink $file"
       return 1
     fi
+    link="${link%$'\n.'}"
     case "$link" in
       /*) file="$link" ;;
       *)  file="${file%/*}/$link" ;;
@@ -218,6 +221,12 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
   if ! printf '%s' "$content" >"$tmp"; then
     rm -f "$tmp"
     CLAUDE_MD_BLOCK_ERROR="could not write the rewritten CLAUDE.md"
+    return 1
+  fi
+  # A link can be redirected while the replacement is being prepared.
+  if [[ ! -f "$file" || -L "$file" || ! "$1" -ef "$file" ]]; then
+    rm -f "$tmp"
+    CLAUDE_MD_BLOCK_ERROR="$1 changed during the rewrite or could not be verified"
     return 1
   fi
   if ! mv "$tmp" "$file"; then

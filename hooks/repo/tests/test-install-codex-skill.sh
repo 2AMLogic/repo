@@ -442,6 +442,7 @@ assert_eq       "newline path: declining leaves its neighbours intact" \
 
 OUT6NY="$(cd "$T6N_PARENT" && printf 'y\n' | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$T6N" 2>&1)"; RC6NY=$?
 assert_eq       "newline path: confirming exits 0"                   "0" "$RC6NY"
+assert_contains "newline path: confirming reports the removal"       "$OUT6NY" "Removed per-command Codex skills"
 assert_absent   "newline path: the managed command is removed"       "$T6N/.agents/skills/repo-help"
 assert_absent   "newline path: the Codex skill dir is removed"       "$T6N/$CODEX_REL"
 assert_eq       "newline path: the unmarked sibling is intact" \
@@ -480,6 +481,31 @@ assert_absent   "trailing newline: confirming removes the requested command" "$T
 assert_eq       "trailing newline: cleans the target's linked instructions" "Local notes" "$(cat "$T6N_TRAILING/notes")"
 assert_eq       "trailing newline: cleans the target's linked ignore file" "local/" "$(cat "$T6N_TRAILING/ignore")"
 assert_eq       "trailing newline: confirming preserves the edited neighbour" "$NEIGHBOUR_FP" "$(fingerprint "$T6N_NEIGHBOUR")"
+
+# The destination of each link can itself end in newlines. Give the shorter
+# names removable blocks too, so rewriting the wrong file cannot pass silently.
+T6L="$SCRATCH/"$'linked-files\n'
+mkdir -p "$T6L/.agents/skills"
+cp -R "$T6N_SRC/.agents/skills/repo-help" "$T6L/.agents/skills/"
+LINK_NOTES=$'notes\n'
+LINK_IGNORE="$T6L/"$'ignore.\n\n'
+printf 'Notes\n<!-- BEGIN REPO-SKILLS -->\ninstalled\n<!-- END REPO-SKILLS -->\n' > "$T6L/$LINK_NOTES"
+cp "$T6L/$LINK_NOTES" "$T6L/notes"
+printf 'Unrelated notes\n' >> "$T6L/notes"
+cp "$T6N_SRC/.gitignore" "$LINK_IGNORE"
+cp "$LINK_IGNORE" "$T6L/ignore."
+printf 'unrelated/\n' >> "$T6L/ignore."
+printf 'local/\n' >> "$LINK_IGNORE"
+ln -s "$LINK_NOTES" "$T6L/CLAUDE.md"
+ln -s "$LINK_IGNORE" "$T6L/.gitignore"
+NOTES_BEFORE="$(cksum < "$T6L/notes")"
+IGNORE_BEFORE="$(cksum < "$T6L/ignore.")"
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T6L" >/dev/null 2>&1
+assert_eq "newline link destinations: uninstall exits 0" "0" "$?"
+assert_eq "the relative destination loses just its block" "Notes" "$(cat "$T6L/$LINK_NOTES")"
+assert_eq "the absolute destination loses just the installed rules" "local/" "$(cat "$LINK_IGNORE")"
+assert_eq "the shorter notes file stays intact" "$NOTES_BEFORE" "$(cksum < "$T6L/notes")"
+assert_eq "the shorter ignore file stays intact" "$IGNORE_BEFORE" "$(cksum < "$T6L/ignore.")"
 
 T7="$(new_target uninstall-prunes)"
 install_into "$T7" >/dev/null
