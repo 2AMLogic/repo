@@ -908,6 +908,9 @@ linked_scan_targets() {
     if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]] && ! codex_skill_is_managed "$p/SKILL.md"; then continue; fi
     if [[ -d "$p" ]]; then
       if [[ "$rel" == "$CODEX_SKILL_REL" && -f "$p/SKILL.md" ]] && ! codex_skill_is_managed "$p/SKILL.md"; then
+        if foreign="$(codex_skill_linked_parent "$p/SKILL.md")"; then
+          error "$rel is reached through the symlink ${foreign#"$TARGET"/}, so it belongs to wherever that points. Remove that link before linking the Codex surface, or pass --no-codex."
+        fi
         error "$rel/SKILL.md carries no Repo Skills marker. Move or rename that skill before linking the Codex surface, or pass --no-codex."
       fi
       LINKED_COPY_DIRS+=("$p")
@@ -2582,6 +2585,12 @@ if [[ "$CODEX" == true ]]; then
 fi
 if [[ "$CODEX" != true ]]; then
   info "Skipping the Codex skill surface at $CODEX_SKILL_REL/ (--no-codex)"
+elif _codex_link="$(codex_skill_linked_parent "$CODEX_SKILL_MD")" && codex_target_is_foreign; then
+  # Its marker, if it has one, is another checkout's (lib/codex-skill.sh, repo#1692).
+  warning "$CODEX_SKILL_REL is reached through the symlink ${_codex_link#"$TARGET"/}, so it belongs to"
+  warning "wherever that points. Leaving it and everything beside it untouched — the Claude Code"
+  warning "surface installed normally. Replace the link with a real directory and re-run to"
+  warning "install the Codex surface here too, or pass --no-codex to silence this."
 elif codex_target_is_foreign; then
   warning "$CODEX_SKILL_REL/SKILL.md exists but carries no Repo Skills marker, so it is"
   warning "someone else's skill sharing the name 'repo'. Leaving it and everything beside"

@@ -109,6 +109,63 @@ copy_install() {  # <target> [install.sh args...] — the default, copy mode
     (cd "$tgt" && HOME="$FAKE_HOME" bash "$INSTALL_SH" -y "$@" "$tgt" >/dev/null 2>&1 </dev/null)
 }
 
+# run_bounded <seconds> <command...> — its status, or 124 once the limit passes.
+# macOS ships no timeout(1). The whole process group goes, so that a child left
+# blocked on a read cannot hold the caller's pipe open.
+run_bounded() {
+    python3 -c '
+import os, signal, subprocess, sys
+p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=float(sys.argv[1])))
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, signal.SIGKILL)
+    sys.exit(124)
+' "$@"
+}
+
+# uninstall_during_prompt <target> <function> — uninstall without -y, and run
+# <function> <target> after the preview but before the confirmation is answered.
+# Output in UN_OUT, status in UN_RC. The prompt is read from a pipe, which this
+# side writes only once the preview is complete: its last line is the link root.
+uninstall_during_prompt() {
+    local tgt="$1" change="$2" tick out="$SCRATCH/prompt.out" answer="$SCRATCH/prompt.in"
+    rm -f "$out" "$answer"; mkfifo "$answer"
+    HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$tgt" >"$out" 2>&1 <"$answer" &
+    local pid=$!
+    exec 7>"$answer"
+    for ((tick=0; tick<600; tick++)); do
+        grep -q "Will NOT touch the link root" "$out" && break
+        sleep 0.05
+    done
+    "$change" "$tgt"
+    echo y >&7; exec 7>&-
+    wait "$pid"; UN_RC=$?
+    UN_OUT="$(cat "$out")"
+}
+
+# swap_after <tool> <suffix> <path> <replacement> <command...> — run <command>,
+# and move <replacement> to <path> as soon as <tool> has handled an argument list
+# ending in <suffix>. What was at <path> goes to <path>.aside. A shim on PATH does
+# it, so the change lands at an exact step rather than after a delay.
+swap_after() {
+    local bin="$SCRATCH/swap-bin" tool="$1"
+    rm -rf "$bin"; mkdir "$bin"
+    cat >"$bin/$tool" <<'SHIM'
+#!/usr/bin/env bash
+"$SWAP_REAL" "$@"; rc=$?
+if [[ "${!#}" == *"$SWAP_SUFFIX" && -e "$SWAP_IN" ]]; then
+    mv "$SWAP_PATH" "$SWAP_PATH.aside" && mv "$SWAP_IN" "$SWAP_PATH"
+fi
+exit "$rc"
+SHIM
+    chmod +x "$bin/$tool"
+    SWAP_REAL="$(command -v "$tool")" SWAP_SUFFIX="$2" SWAP_PATH="$3" SWAP_IN="$4" HOME="$FAKE_HOME" PATH="$bin:$PATH" "${@:5}"
+}
+assert_swapped() {  # <path> — the change above did happen, so the case is not vacuous
+    if [[ -e "$1.aside" || -L "$1.aside" ]]; then ok "fixture: ${1##*/} was replaced during the run"; else no "fixture: ${1##*/} was replaced during the run"; fi
+}
+
 guard_decision() {  # <cwd> <command> [hook] -> deny|ask|allow, as the harness would see it
     local cwd="$1" cmd="$2" hook="${3:-$GUARD}" out
     out="$(jq -nc --arg c "$cmd" --arg w "$cwd" '{tool_input:{command:$c}, cwd:$w}' \
@@ -1205,6 +1262,251 @@ SY_DEV="$(cd "$SY_TGT" && bash "$SY_TGT/.claude/skills/repo/scripts/resync-insta
 assert_contains "a --dev per-file symlink is still skipped as a dev link" "$SY_DEV" ".claude/skills/repo/SKILL.md  (symlinked (dev-mode install))"
 assert_not_contains "...and not as a symlinked parent" "$SY_DEV" "symlinked parent (.claude/skills"
 
+# Nor does it read OWNERSHIP through one (repo#1692). Checkout B links its
+# .agents/skills at checkout A's. A's marker is then not B's permission to drop
+# a stale skill, stamp metadata or uninstall anything there. The resync and the
+# uninstaller both ask lib/codex-skill.sh, and so does an updater installed from
+# an older release: it sources that file from the clone.
+PAIR_A="$SCRATCH/pair-a"; PAIR_B="$SCRATCH/pair-b"
+new_target "$PAIR_A"; new_target "$PAIR_B"
+copy_install "$PAIR_A" --skills=tidy
+copy_install "$PAIR_B" --no-codex --skills=help
+printf '\nLocal edit\n' >>"$PAIR_A/.agents/skills/repo-tidy/SKILL.md"
+mkdir -p "$PAIR_B/.agents"
+ln -s "$PAIR_A/.agents/skills" "$PAIR_B/.agents/skills"
+# A third checkout links the router and one command directory, not a parent.
+PAIR_D="$SCRATCH/pair-d"; mkdir -p "$PAIR_D/.agents/skills"
+ln -s "$PAIR_A/.agents/skills/repo" "$PAIR_D/.agents/skills/repo"
+ln -s "$PAIR_A/.agents/skills/repo-tidy" "$PAIR_D/.agents/skills/repo-tidy"
+if [[ -f "$PAIR_A/.agents/hooks.json" && -f "$PAIR_A/.agents/skills/repo/install-metadata.json" ]]; then
+    ok "fixture: the owning checkout has Codex skills, metadata and .agents/hooks.json"
+else
+    no "fixture: the owning checkout has Codex skills, metadata and .agents/hooks.json" "$(ls -A "$PAIR_A/.agents" 2>&1)"
+fi
+PAIR_A_FP="$(tree_fingerprint "$PAIR_A/.agents")"
+pair_predicate() (  # the shared check, asked the ways its callers ask it
+    source "$REPO_ROOT/lib/codex-skill.sh"
+    codex_skill_is_managed "$PAIR_A/.agents/skills/repo/SKILL.md" || { echo "owner: router not managed"; exit 1; }
+    codex_command_skill_is_managed "$PAIR_A/.agents/skills/repo-tidy" || { echo "owner: command not managed"; exit 1; }
+    ! codex_skill_is_managed "$PAIR_B/.agents/skills/repo/SKILL.md" || { echo "linked parent: router managed"; exit 1; }
+    ! codex_skill_is_managed "$PAIR_B/.agents/skills/repo-tidy/SKILL.md" --include-pinned || { echo "linked parent: command managed"; exit 1; }
+    ! codex_command_skill_is_managed "$PAIR_B/.agents/skills/repo-tidy" || { echo "linked parent: command dir managed"; exit 1; }
+    [[ "$(codex_skill_linked_parent "$PAIR_B/.agents/skills/repo/SKILL.md")" == "$PAIR_B/.agents/skills" ]] || { echo "linked parent: link not named"; exit 1; }
+    ! codex_skill_is_managed "$PAIR_D/.agents/skills/repo/SKILL.md" || { echo "linked router: managed"; exit 1; }
+    # Retirement removes a linked command directory as a link, so its marker still reads.
+    codex_skill_is_managed "$PAIR_D/.agents/skills/repo-tidy/SKILL.md" --include-pinned || { echo "linked command: not managed"; exit 1; }
+    # A remover re-reads the marker as ./SKILL.md from inside the directory it verified.
+    cd -P "$PAIR_A/.agents/skills/repo-tidy" && codex_skill_is_managed ./SKILL.md --include-pinned || { echo "relative path: not managed"; exit 1; }
+)
+if PAIR_PRED="$(pair_predicate 2>&1)"; then
+    ok "the shared marker check rejects a linked .agents/skills or router, and nothing else"
+else
+    no "the shared marker check rejects a linked .agents/skills or router, and nothing else" "$PAIR_PRED"
+fi
+PAIR_RESYNC="$PAIR_B/.claude/skills/repo/scripts/resync-installed.sh"
+PAIR_DRY="$(cd "$PAIR_B" && bash "$PAIR_RESYNC" --source "$REPO_ROOT" --dry-run 2>&1)"; PAIR_RC=$?
+assert_eq "a resync preview behind a linked .agents/skills finds no drift (exit 0)" "0" "$PAIR_RC"
+assert_not_contains "...and proposes removing nothing behind the link" "$PAIR_DRY" "would drop"
+assert_contains "...and names the link" "$PAIR_DRY" ".agents/skills/repo/SKILL.md  (symlinked parent (.agents/skills is a link))"
+assert_eq "...once, not per file behind it" "1" "$(grep -c 'symlinked parent' <<<"$PAIR_DRY")"
+printf 'local drift\n' >>"$PAIR_B/.claude/commands/repo/help.md"
+PAIR_OUT="$(cd "$PAIR_B" && bash "$PAIR_RESYNC" --source "$REPO_ROOT" 2>&1)"; PAIR_RC=$?
+assert_eq "applying that resync exits 0" "0" "$PAIR_RC"
+assert_contains "a real Claude edit in the linking checkout is still repaired" "$PAIR_OUT" "synced    .claude/commands/repo/help.md"
+assert_not_contains "...on disk too" "$(cat "$PAIR_B/.claude/commands/repo/help.md")" "local drift"
+assert_eq "the resync leaves the other checkout's skills and Codex metadata as they were" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+# The installer asks the same question, so a reinstall writes nothing there either.
+PAIR_OUT="$(cd "$PAIR_B" && HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --skills=help "$PAIR_B" 2>&1 </dev/null)"; PAIR_RC=$?
+assert_eq "reinstalling the linking checkout with Codex on exits 0" "0" "$PAIR_RC"
+assert_contains "...and names the link instead of a missing marker" "$PAIR_OUT" ".agents/skills/repo is reached through the symlink .agents/skills"
+assert_eq "...and leaves the other checkout as it was" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+link_install "$PAIR_B" --link --root "$ROOT" -y
+assert_eq "install.sh --link refuses to replace a skill behind the link (exit 1)" "1" "$LINK_RC"
+assert_contains "...naming the link" "$LINK_OUT" ".agents/skills/repo is reached through the symlink .agents/skills"
+assert_eq "...with the other checkout as it was" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+PAIR_UN="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$PAIR_B" 2>&1)"; PAIR_RC=$?
+assert_eq "uninstalling the linking checkout exits 0" "0" "$PAIR_RC"
+assert_contains "the uninstall preview names the link it will not follow" "$PAIR_UN" "Will NOT follow .agents/skills (a symlink -> $PAIR_A/.agents/skills)"
+assert_not_contains "...and lists no Codex skill for removal" "$PAIR_UN" "per-command Codex skills"
+assert_eq "the uninstall leaves the other checkout as it was" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+assert_eq "...and the link in place" "$PAIR_A/.agents/skills" "$(readlink "$PAIR_B/.agents/skills")"
+if [[ ! -e "$PAIR_B/.claude/skills/repo" && ! -e "$PAIR_B/.claude/commands/repo" ]]; then
+    ok "...while the linking checkout's own Claude surface is removed"
+else
+    no "...while the linking checkout's own Claude surface is removed"
+fi
+# The file behind the link may not be a regular one. Opening a FIFO blocks until
+# something writes to it, so the resync must decide without reading it.
+PAIR_E="$SCRATCH/pair-e"; PAIR_F="$SCRATCH/pair-f"
+new_target "$PAIR_E"; copy_install "$PAIR_E" --no-codex --skills=help
+mkdir -p "$PAIR_E/.agents" "$PAIR_F/.agents/skills/repo"
+rm -rf "$PAIR_E/.agents/skills"
+ln -s "$PAIR_F/.agents/skills" "$PAIR_E/.agents/skills"
+mkfifo "$PAIR_F/.agents/skills/repo/SKILL.md"
+for mode in --dry-run ""; do
+    PAIR_OUT="$(cd "$PAIR_E" && run_bounded 60 bash "$PAIR_E/.claude/skills/repo/scripts/resync-installed.sh" --source "$REPO_ROOT" $mode 2>&1)"; PAIR_RC=$?
+    assert_eq "resync ${mode:-apply} returns when the skill behind the link is a FIFO (exit 0)" "0" "$PAIR_RC"
+done
+if [[ -p "$PAIR_F/.agents/skills/repo/SKILL.md" ]]; then ok "...and leaves the FIFO in place"; else no "...and leaves the FIFO in place"; fi
+# A router link that is not a channel link is named too, whatever its marker
+# says, and the command skills beside it are still this checkout's to remove.
+PAIR_G="$SCRATCH/pair-g"; new_target "$PAIR_G"
+copy_install "$PAIR_G" --skills=help
+rm -rf "$PAIR_G/.agents/skills/repo"
+ln -s "$PAIR_A/.agents/skills/repo" "$PAIR_G/.agents/skills/repo"
+PAIR_UN="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$PAIR_G" 2>&1)"; PAIR_RC=$?
+assert_eq "uninstalling beside a linked router exits 0" "0" "$PAIR_RC"
+assert_contains "the preview names the router link" "$PAIR_UN" "Will NOT follow .agents/skills/repo (a symlink -> $PAIR_A/.agents/skills/repo)"
+assert_contains "...and so does the removal" "$PAIR_UN" "Left .agents/skills/repo in place: it is a symlink"
+assert_not_contains "...without claiming its marker is missing" "$PAIR_UN" "carries no Repo Skills marker"
+assert_eq "only the router link remains under .agents/skills" "repo" "$(ls -A "$PAIR_G/.agents/skills")"
+assert_eq "...and the skill it points at is as it was" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+# One level higher, .agents itself is the link: hooks.json and the local ignore
+# file behind it are the other checkout's as well.
+PAIR_C="$SCRATCH/pair-c"; new_target "$PAIR_C"
+copy_install "$PAIR_C" --no-codex --skills=help
+rm -rf "$PAIR_C/.agents"
+ln -s "$PAIR_A/.agents" "$PAIR_C/.agents"
+PAIR_OUT="$(cd "$PAIR_C" && bash "$PAIR_C/.claude/skills/repo/scripts/resync-installed.sh" --source "$REPO_ROOT" 2>&1)"; PAIR_RC=$?
+assert_eq "a resync behind a linked .agents exits 0" "0" "$PAIR_RC"
+assert_contains "...and names .agents as the link" "$PAIR_OUT" "symlinked parent (.agents is a link)"
+PAIR_OUT="$(cd "$PAIR_C" && HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --skills=help "$PAIR_C" 2>&1 </dev/null)"; PAIR_RC=$?
+assert_eq "reinstalling behind a linked .agents exits 0" "0" "$PAIR_RC"
+assert_contains "...and skips the hooks file behind it" "$PAIR_OUT" "Skipping .agents/hooks.json: $PAIR_C/.agents is a symlink"
+assert_eq "...leaving the other checkout's skills and hooks.json as they were" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+PAIR_UN="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$PAIR_C" 2>&1)"; PAIR_RC=$?
+assert_eq "uninstalling behind a linked .agents exits 0" "0" "$PAIR_RC"
+assert_contains "that preview names .agents as the link" "$PAIR_UN" "Will NOT follow .agents (a symlink -> $PAIR_A/.agents)"
+assert_not_contains "...and offers nothing behind it for removal" "$PAIR_UN" ".agents/hooks.json"
+assert_eq "the other checkout keeps its skills, hooks.json and ignore file" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+assert_eq "...and .agents stays a link" "$PAIR_A/.agents" "$(readlink "$PAIR_C/.agents")"
+# The link may also appear while the resync runs, after it planned this checkout's
+# own skills. It asks again before it retires, removes or stamps anything.
+if git -C "$REPO_ROOT" cat-file -e 'v0.26.12:commands/repo/remote.md' 2>/dev/null; then
+    git -C "$REPO_ROOT" show v0.26.12:commands/repo/remote.md >"$PAIR_A/.agents/skills/repo/references/remote.md"
+    PAIR_RETIRE="$(source "$REPO_ROOT/lib/codex-skill.sh"; source "$REPO_ROOT/lib/resync-ignore.sh"; source "$REPO_ROOT/lib/retired-files.sh"
+        for root in "$PAIR_A" "$PAIR_C"; do resync_ignore_load "$root"; retire_owned_installed_files "$root" true true "$REPO_ROOT"; echo "--"; done)"
+    assert_eq "retirement asks about the link itself, whatever its caller decided" \
+        "$(printf 'would drop\t.agents/skills/repo/references/remote.md\n--\n--')" "$PAIR_RETIRE"
+else
+    skip "a retired reference behind a link that appears mid-run" "checkout lacks v0.26.12"
+fi
+# The other checkout pinned an edited pre-#676 reference. The linking one has the
+# same legacy names to migrate, and a stale repo-tidy unless it selected that verb.
+echo 'Local edit' >"$PAIR_A/.agents/skills/repo/references/tidy.md"
+mkdir -p "$PAIR_A/.repo"; echo '.agents/skills/repo/references/tidy.md' >"$PAIR_A/.repo/resync-ignore"
+PAIR_A_LATE_FP="$(tree_fingerprint "$PAIR_A/.agents")"
+PAIR_LATE_CHANGES=(  # <tool>:<suffix>:<linked path>:<when>:<verb installed>:<exit status>:<what it says, if not that the link appeared>
+    "mkdir:.claude/skills/repo:.agents/skills:after planning:help:0:"
+    "mkdir:.claude/skills/repo:.agents/skills/repo:after planning:help:0:"
+    "mktemp:repo-tidy/.resync-installed.XXXXXX:.agents/skills:while a skill is staged:tidy:0:"
+    "rm:/help.md:.agents/skills:between two migrated references:help:1:"
+    "rm:/help.md:.agents:between two migrated references:help:1:"
+    "rm:/help.md:.agents/skills/repo:between two migrated references:help:1:"
+    "find:-print:.agents/skills:after a stale skill was inspected:help:1:.agents/skills/repo-tidy/ (stale skill removal failed)"
+    "mv:.claude/skills/repo/install-metadata.json:.agents/skills:before the Codex stamp:help:0:"
+    "mktemp:.agents/skills/repo/.install-metadata.XXXXXX:.agents/skills:while the Codex stamp is staged:help:0:Could not update .agents/skills/repo/install-metadata.json"
+)
+if [[ -f "$PAIR_A/.agents/skills/repo/references/remote.md" ]] && command -v sha256sum >/dev/null 2>&1; then
+    PAIR_LATE_CHANGES+=("sha256sum:sha256sum:.agents/skills:after a retired reference was verified:help:1:.agents/skills/repo/references/remote.md (retirement failed)")
+else
+    skip "a link that appears after a retired reference was verified" "checkout lacks v0.26.12 or the host lacks sha256sum"
+fi
+for change in "${PAIR_LATE_CHANGES[@]}"; do
+    IFS=: read -r tool suffix rel when verb rc says <<<"$change"
+    PAIR_H="$SCRATCH/pair-h"; rm -rf "$PAIR_H" "$SCRATCH/swap-in"; new_target "$PAIR_H"
+    copy_install "$PAIR_H" --skills="$verb"
+    [[ -d "$PAIR_H/.agents/skills/repo-tidy" ]] || cp -R "$PAIR_H/.agents/skills/repo-help" "$PAIR_H/.agents/skills/repo-tidy"
+    for name in help tidy; do echo legacy >"$PAIR_H/.agents/skills/repo/references/$name.md"; done
+    [[ "$tool" != sha256sum ]] || cp "$PAIR_A/.agents/skills/repo/references/remote.md" "$PAIR_H/.agents/skills/repo/references/"
+    ln -s "$PAIR_A/$rel" "$SCRATCH/swap-in"
+    PAIR_OUT="$(cd "$PAIR_H" && swap_after "$tool" "$suffix" "$PAIR_H/$rel" "$SCRATCH/swap-in" \
+        bash "$PAIR_H/.claude/skills/repo/scripts/resync-installed.sh" --source "$REPO_ROOT" 2>&1)"; PAIR_RC=$?
+    assert_swapped "$PAIR_H/$rel"
+    assert_eq "a resync with $rel linked $when exits $rc" "$rc" "$PAIR_RC"
+    assert_contains "...and says what it left alone" "$PAIR_OUT" "${says:-$rel became a symlink during this run}"
+    assert_eq "...and writes, retires, removes and stamps nothing behind it" "$PAIR_A_LATE_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+done
+# The migration's last step removes the emptied directory. A current source always
+# ships references, so the resync never gets there. Ask the library itself.
+PAIR_J="$SCRATCH/pair-j"; PAIR_K="$SCRATCH/pair-k"
+for root in "$PAIR_J" "$PAIR_K"; do
+    mkdir -p "$root/.agents/skills/repo/references"
+    cp "$PAIR_A/.agents/skills/repo/SKILL.md" "$root/.agents/skills/repo/"
+done
+echo legacy >"$PAIR_J/.agents/skills/repo/references/help.md"
+rm -rf "$SCRATCH/swap-in"; ln -s "$PAIR_K/.agents/skills" "$SCRATCH/swap-in"
+PAIR_OUT="$(swap_after rm /help.md "$PAIR_J/.agents/skills" "$SCRATCH/swap-in" \
+    bash -c 'source "$1/lib/codex-skill.sh"; codex_migrate_unpinned_references "$2" false echo' _ "$REPO_ROOT" "$PAIR_J" 2>&1)"; PAIR_RC=$?
+assert_swapped "$PAIR_J/.agents/skills"
+assert_eq "a migration whose directory became a link before the last step fails" "1" "$PAIR_RC"
+assert_eq "...having reported only its own file" "removed .agents/skills/repo/references/help.md" "$PAIR_OUT"
+if [[ -d "$PAIR_K/.agents/skills/repo/references" ]]; then ok "...and keeps the other checkout's empty references/"; else no "...and keeps the other checkout's empty references/"; fi
+# A hand-written skill can appear in the same way. It is not overwritten, so no
+# marker lands in it and a later uninstall leaves it too.
+for name in repo repo-help; do
+    PAIR_H="$SCRATCH/pair-h"; rm -rf "$PAIR_H" "$SCRATCH/swap-in"; new_target "$PAIR_H"
+    copy_install "$PAIR_H" --skills=help
+    mkdir "$SCRATCH/swap-in"; echo 'by hand' >"$SCRATCH/swap-in/SKILL.md"; echo 'notes' >"$SCRATCH/swap-in/notes.txt"
+    HAND_FP="$(tree_fingerprint "$SCRATCH/swap-in")"
+    PAIR_OUT="$(cd "$PAIR_H" && swap_after mkdir .claude/skills/repo "$PAIR_H/.agents/skills/$name" "$SCRATCH/swap-in" \
+        bash "$PAIR_H/.claude/skills/repo/scripts/resync-installed.sh" --source "$REPO_ROOT" 2>&1)"; PAIR_RC=$?
+    # Not assert_swapped: the resync may drop repo-help.aside as a stale skill.
+    if [[ ! -e "$SCRATCH/swap-in" ]]; then ok "fixture: $name was replaced during the run"; else no "fixture: $name was replaced during the run"; fi
+    assert_eq "a resync exits 0 when a hand-written $name skill appears after planning" "0" "$PAIR_RC"
+    assert_contains "...reports it as skipped" "$PAIR_OUT" "skipped   .agents/skills/$name/SKILL.md"
+    assert_eq "...and leaves it as it was" "$HAND_FP" "$(tree_fingerprint "$PAIR_H/.agents/skills/$name")"
+    HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$PAIR_H" >/dev/null 2>&1
+    assert_eq "...as does the uninstall after it" "$HAND_FP" "$(tree_fingerprint "$PAIR_H/.agents/skills/$name")"
+done
+# A source clone older than the link check would install an updater without it.
+# The current updater refuses that, before it writes anything. It has no reason to
+# refuse when nothing behind the link carries the marker.
+if git -C "$REPO_ROOT" cat-file -e 'v0.31.20^{commit}' 2>/dev/null; then
+    OLD_SRC="$SCRATCH/src-v03120"; mkdir -p "$OLD_SRC"
+    git -C "$REPO_ROOT" archive v0.31.20 | tar -x -C "$OLD_SRC"
+    PAIR_I="$SCRATCH/pair-i"; new_target "$PAIR_I"
+    copy_install "$PAIR_I" --no-codex --skills=help
+    mkdir -p "$PAIR_I/.agents"; rm -rf "$PAIR_I/.agents/skills"
+    ln -s "$PAIR_A/.agents/skills" "$PAIR_I/.agents/skills"
+    PAIR_I_FP="$(tree_fingerprint "$PAIR_I")"
+    for mode in --dry-run ""; do
+        PAIR_OUT="$(cd "$PAIR_I" && bash "$PAIR_I/.claude/skills/repo/scripts/resync-installed.sh" --source "$OLD_SRC" $mode 2>&1)"; PAIR_RC=$?
+        assert_eq "resync ${mode:-apply} from a source without the link check refuses (exit 1)" "1" "$PAIR_RC"
+        assert_contains "...says how to go on" "$PAIR_OUT" "Update the source clone"
+        assert_eq "...leaves the linking checkout and its updater as they were" "$PAIR_I_FP" "$(tree_fingerprint "$PAIR_I")"
+        assert_eq "...and the other checkout too" "$PAIR_A_LATE_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+    done
+    mkdir -p "$SCRATCH/unmarked-skills/repo"; echo 'by hand' >"$SCRATCH/unmarked-skills/repo/SKILL.md"
+    rm "$PAIR_I/.agents/skills"; ln -s "$SCRATCH/unmarked-skills" "$PAIR_I/.agents/skills"
+    PAIR_OUT="$(cd "$PAIR_I" && bash "$PAIR_I/.claude/skills/repo/scripts/resync-installed.sh" --source "$OLD_SRC" 2>&1)"; PAIR_RC=$?
+    assert_eq "the same source still refreshes a checkout whose link leads to unmarked skills" "0" "$PAIR_RC"
+    # The link may appear after that refusal was passed. The older updater must not
+    # be installed then either, or the same command would do the damage next time.
+    for flags in "" --no-codex; do
+        PAIR_H="$SCRATCH/pair-h"; rm -rf "$PAIR_H" "$SCRATCH/swap-in"; new_target "$PAIR_H"
+        copy_install "$PAIR_H" --skills=help $flags
+        mkdir -p "$PAIR_H/.agents/skills"
+        ln -s "$PAIR_A/.agents/skills" "$SCRATCH/swap-in"
+        PAIR_RESYNC="$PAIR_H/.claude/skills/repo/scripts/resync-installed.sh"
+        PAIR_OUT="$(cd "$PAIR_H" && swap_after mkdir .claude/skills/repo "$PAIR_H/.agents/skills" "$SCRATCH/swap-in" \
+            bash "$PAIR_RESYNC" --source "$OLD_SRC" 2>&1)"; PAIR_RC=$?
+        assert_swapped "$PAIR_H/.agents/skills"
+        assert_eq "an older source is refused the updater when the link appears after planning (exit 1${flags:+, $flags})" "1" "$PAIR_RC"
+        assert_contains "...says how to go on" "$PAIR_OUT" "update the source clone and retry"
+        if cmp -s "$RESYNC" "$PAIR_RESYNC"; then ok "...and the installed updater stays"; else no "...and the installed updater stays"; fi
+        PAIR_OUT="$(cd "$PAIR_H" && bash "$PAIR_RESYNC" --source "$OLD_SRC" 2>&1)"; PAIR_RC=$?
+        assert_eq "...so the same command again refuses before writing" "1" "$PAIR_RC"
+        assert_contains "...and says so" "$PAIR_OUT" "Nothing was written"
+        assert_eq "...with the other checkout as it was after both" "$PAIR_A_LATE_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+    done
+else
+    skip "resync from a source without the link check" "checkout lacks v0.31.20"
+fi
+# The owner's own uninstall is unchanged: its real directories still go.
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$PAIR_A" >/dev/null 2>&1
+assert_eq "the owning checkout's own uninstall still removes its Codex skills" "" "$(find "$PAIR_A/.agents" -name SKILL.md 2>/dev/null)"
+
 # uninstall.sh removes the links and the tool's entries, never the link root.
 CU="$SCRATCH/consumer-uninstall"; new_target "$CU"
 link_install "$CU" --link --root "$ROOT" -y
@@ -1359,6 +1661,79 @@ done
 for rel in "${preserved[@]}"; do mv "$RD/$rel" "$SCRATCH/saved-${rel//\//-}"; done
 HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$RD" >/dev/null
 assert_eq "cleanup after moving the directories removes the receipt" "" "$(find "$RD/.repo" -type f 2>/dev/null)"
+
+# The same directories may arrive while the prompt is open. The preview did not
+# see them, so the record has to come from the tree as it is once confirmed.
+# Without it the second run takes them for a copy install and deletes the notes.
+real_codex_dir() {  # <target> <slug> — a marked skill directory with local notes
+    rm -f "$1/.agents/skills/$2"; mkdir -p "$1/.agents/skills/$2"
+    cp "$ROOT/repo/stable/codex-skills/$2/SKILL.md" "$1/.agents/skills/$2/SKILL.md"
+    printf 'notes for %s\n' "$2" >"$1/.agents/skills/$2/team-notes.md"
+}
+swap_router() { real_codex_dir "$1" repo; }
+add_command() { real_codex_dir "$1" repo-help; }
+for change in swap_router:repo add_command:repo-help; do
+    slug="${change#*:}"; PW="$SCRATCH/prompt-$slug"; new_target "$PW"
+    link_install "$PW" --link --root "$ROOT" -y
+    uninstall_during_prompt "$PW" "${change%:*}"
+    assert_eq "uninstall with $slug made real during the prompt exits 0" "0" "$UN_RC"
+    assert_contains "...and reports it as left in place" "$UN_OUT" "Left .agents/skills/$slug/ in place"
+    if [[ -f "$PW/.repo/linked-uninstall-preserved" ]]; then ok "...and records that it was preserved"; else no "...and records that it was preserved" "$UN_OUT"; fi
+    assert_eq "...and removes every link" "" "$(find "$PW/.claude" "$PW/.agents" -type l 2>/dev/null)"
+    HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$PW" >/dev/null 2>&1
+    assert_eq "a second uninstall keeps the notes in $slug" "notes for $slug" "$(cat "$PW/.agents/skills/$slug/team-notes.md" 2>/dev/null)"
+done
+# The parent can become a link in that window as well. Nothing behind it is then
+# removed or recorded, although the preview listed this checkout's own link.
+link_parent() { mv "$1/.agents/skills" "$1/skills-aside"; ln -s "$PW_SHARED" "$1/.agents/skills"; }
+PW_SHARED="$SCRATCH/prompt-shared"; mkdir -p "$PW_SHARED"
+ln -s "$ROOT/repo/stable/codex-skills" "$PW_SHARED/repo"
+PW="$SCRATCH/prompt-parent"; new_target "$PW"
+link_install "$PW" --link --root "$ROOT" -y
+uninstall_during_prompt "$PW" link_parent
+assert_eq "uninstall with .agents/skills linked during the prompt exits 0" "0" "$UN_RC"
+assert_contains "...and names the link it left" "$UN_OUT" "Left .agents/skills in place: it is a symlink"
+assert_eq "...and keeps the channel link behind it" "$ROOT/repo/stable/codex-skills" "$(readlink "$PW_SHARED/repo")"
+
+# Nor do the answers hold once removal has begun. Each of these changes the tree
+# after the Claude surface is gone and before the Codex one is looked at.
+late_uninstall() {  # <target> <path-in-target> — swap in $SCRATCH/swap-in, output in UN_OUT
+    UN_OUT="$(swap_after rm .claude/commands/repo "$1/$2" "$SCRATCH/swap-in" bash "$UNINSTALL_SH" -y "$1" 2>&1)"; UN_RC=$?
+    assert_swapped "$1/$2"
+    assert_eq "uninstall with $2 replaced after the Claude cleanup exits 0" "0" "$UN_RC"
+}
+unmarked_skill() { mkdir -p "$1"; echo 'by hand' >"$1/SKILL.md"; echo 'local notes' >"$1/team-notes.md"; }
+LATE_SHARED="$SCRATCH/late-shared"; unmarked_skill "$LATE_SHARED/repo"
+LATE_FP="$(tree_fingerprint "$LATE_SHARED")"
+LATE="$SCRATCH/late-parent"; new_target "$LATE"; copy_install "$LATE" --skills=help
+ln -s "$LATE_SHARED" "$SCRATCH/swap-in"
+late_uninstall "$LATE" .agents/skills
+assert_contains "...names the link" "$UN_OUT" "Left .agents/skills in place: it is a symlink"
+assert_eq "...and deletes nothing behind it" "$LATE_FP" "$(tree_fingerprint "$LATE_SHARED")"
+LATE="$SCRATCH/late-router"; new_target "$LATE"; copy_install "$LATE" --skills=help
+unmarked_skill "$SCRATCH/swap-in"
+late_uninstall "$LATE" .agents/skills/repo
+assert_eq "...and keeps an unmarked skill that took the router's place" "$LATE_FP" \
+    "$(rm -rf "$LATE/.agents/skills/repo.aside"; tree_fingerprint "$LATE/.agents/skills")"
+LATE="$SCRATCH/late-agents"; new_target "$LATE"; copy_install "$LATE" --skills=help
+mkdir -p "$SCRATCH/late-empty/skills"; ln -s "$SCRATCH/late-empty" "$SCRATCH/swap-in"
+late_uninstall "$LATE" .agents
+if [[ -d "$SCRATCH/late-empty/skills" ]]; then ok "...and does not prune an empty directory behind the link"; else no "...and does not prune an empty directory behind the link"; fi
+LATE="$SCRATCH/late-channel"; new_target "$LATE"; link_install "$LATE" --link --root "$ROOT" -y
+ln -s "$PW_SHARED" "$SCRATCH/swap-in"
+late_uninstall "$LATE" .agents/skills
+assert_eq "...and keeps the channel link behind it" "$ROOT/repo/stable/codex-skills" "$(readlink "$PW_SHARED/repo")"
+# In a linked install the directory is kept, so a second run has to know that.
+for slug in repo repo-help; do
+    LATE="$SCRATCH/late-real-$slug"; new_target "$LATE"; link_install "$LATE" --link --root "$ROOT" -y
+    mkdir -p "$SCRATCH/late-build/.agents/skills" "$LATE/.agents/skills/$slug"
+    real_codex_dir "$SCRATCH/late-build" "$slug"
+    mv "$SCRATCH/late-build/.agents/skills/$slug" "$SCRATCH/swap-in"
+    [[ "$slug" == repo ]] || echo 'no marker yet' >"$LATE/.agents/skills/$slug/SKILL.md"
+    late_uninstall "$LATE" ".agents/skills/$slug"
+    HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$LATE" >/dev/null 2>&1
+    assert_eq "...and a second uninstall keeps the notes in $slug" "notes for $slug" "$(cat "$LATE/.agents/skills/$slug/team-notes.md" 2>/dev/null)"
+done
 
 # A remaining link still proves the mode if the metadata disappeared first.
 # Creating a receipt must not replace an unrelated consumer file at its path.
