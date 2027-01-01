@@ -326,6 +326,55 @@ if git -C "$C4_SPARSE" sparse-checkout check-rules </dev/null >/dev/null 2>&1; t
     check_ignore_preview "$C4_SPARSE" --no-codex
 fi
 
+# A non-cone checkout can include the sidecar while nested rules stay in the
+# index. Git can untrack the sidecar, and those rules still decide the probe.
+C4_SIDECAR_REL=.claude/skills/repo/.install-local.json
+check_sparse_untracking_preview() {  # <target> <nested rule> <root rule>
+    local target="$1"
+    new_target "$target"
+    mkdir -p "$target/${C4_SIDECAR_REL%/*}"
+    echo "$2" >"$target/.claude/.gitignore"
+    echo "$3" >"$target/.gitignore"
+    echo '{}' >"$target/$C4_SIDECAR_REL"
+    git -C "$target" add -f .gitignore .claude
+    git -C "$target" sparse-checkout set --no-cone /.gitignore "/$C4_SIDECAR_REL"
+    assert_eq "${target##*/}: only the nested rules are outside the checkout" \
+        "S .claude/.gitignore"$'\n'"H $C4_SIDECAR_REL" "$(git -C "$target" ls-files -t .claude)"
+    check_ignore_preview "$target" --no-codex
+    assert_eq "${target##*/}: apply untracks the sidecar" "" "$(git -C "$target" ls-files "$C4_SIDECAR_REL")"
+}
+check_sparse_untracking_preview "$SCRATCH/sparse-untrack-negation" '!*.json' '*.json'
+check_sparse_untracking_preview "$SCRATCH/sparse-untrack-ignore" '.install-local.json' '# no rules'
+
+# The patterns now select a tracked sidecar that is still missing from disk and
+# flagged as skipped. Apply writes the file, so Git can untrack it after all.
+C4_STALE="$SCRATCH/sparse-stale-flag"; new_target "$C4_STALE"
+mkdir -p "$C4_STALE/${C4_SIDECAR_REL%/*}"
+echo '*.json' >"$C4_STALE/.gitignore"
+echo '{}' >"$C4_STALE/$C4_SIDECAR_REL"
+git -C "$C4_STALE" add -f .gitignore "$C4_SIDECAR_REL"
+git -C "$C4_STALE" sparse-checkout set --no-cone /.gitignore
+echo "/$C4_SIDECAR_REL" >>"$C4_STALE/.git/info/sparse-checkout"
+assert_eq "sparse-stale-flag: the sidecar is only in the index" \
+    "S $C4_SIDECAR_REL" "$(git -C "$C4_STALE" ls-files -t .claude)"
+check_ignore_preview "$C4_STALE" --no-codex
+
+# The first appended rule creates a root file that was only in the index. Git
+# then stops reading the indexed copy, so its rules cannot cover later probes.
+C4_ROOT="$SCRATCH/sparse-root"; new_target "$C4_ROOT"
+mkdir -p "$C4_ROOT/src"
+echo doc >"$C4_ROOT/src/doc.md"
+echo '/.agents/skills/repo/.install-local.json' >"$C4_ROOT/.gitignore"
+git -C "$C4_ROOT" add .gitignore src
+git -C "$C4_ROOT" sparse-checkout set --no-cone /src/
+assert_eq "sparse-root: the root .gitignore is only in the index" \
+    "S .gitignore" "$(git -C "$C4_ROOT" ls-files -t .gitignore)"
+check_ignore_preview "$C4_ROOT"
+
+# The installer accepts any .git directory, including one Git cannot read.
+C4_BAD_GIT="$SCRATCH/unusable-git"; mkdir -p "$C4_BAD_GIT/.git"
+check_ignore_preview "$C4_BAD_GIT"
+
 C4_DISABLED="$SCRATCH/disabled-guard"; new_target "$C4_DISABLED"
 check_ignore_preview "$C4_DISABLED" --no-guard --guard-engine=rust
 [[ "$FAIL" == "$C4_IGNORE_FAIL" ]] || C4=no

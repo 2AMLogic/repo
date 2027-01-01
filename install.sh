@@ -1861,23 +1861,60 @@ fi
 
 SIDECAR_PATH=".claude/skills/repo/.install-local.json"
 GITIGNORE_PREVIEW=""
+PREVIEW_INDEX=""
+ROOT_IGNORE_UNRESOLVED=false
 
-# A tracked sidecar can still match an ignore rule. Check the index directly.
-sidecar_index_entry() {
-  git -C "$TARGET" ls-files -t --full-name --error-unmatch -- "$SIDECAR_PATH" 2>/dev/null
+# Apply changes the index and the root .gitignore between its probes. Dry run
+# makes the same index changes to a private copy, so Git answers each probe as
+# it will during apply. The -c settings keep writes to the copy from running
+# index hooks or adding shared indexes and trees to the target's Git directory.
+target_git() {
+  if [[ -n "$PREVIEW_INDEX" ]]; then
+    GIT_INDEX_FILE="$PREVIEW_INDEX" git -C "$TARGET" -c core.hooksPath=/dev/null \
+      -c core.splitIndex=false -c index.sparse=false "$@"
+  else
+    git -C "$TARGET" "$@"
+  fi
 }
 
-# git rm --cached skips paths outside the sparse selection. Restoring a file
-# on disk can clear its S (skip-worktree) flag without changing that selection.
-sidecar_can_be_untracked() {
-  local entry included
-  entry="$(sidecar_index_entry)" || return 1
-  [[ "$entry" != "S "* ]] || return 1
-  [[ "$(git -C "$TARGET" config --bool core.sparseCheckout)" == true ]] || return 0
-  # check-rules takes a repo-relative path without the status tag. Older Git
-  # versions lack this subcommand, so fall back to the index flag above.
-  included="$(git -C "$TARGET" sparse-checkout check-rules 2>/dev/null <<<"${entry#* }")" || return 0
-  [[ -n "$included" ]]
+# Git refuses this for a path outside the sparse checkout.
+untrack_sidecar() {
+  target_git rm --cached --quiet --force "$SIDECAR_PATH" 2>/dev/null
+}
+
+start_ignore_preview() {
+  local dir index
+  dir="$(mktemp -d)" || error "could not create a directory for the preview index"
+  PREVIEW_INDEX="$(cd "$dir" && pwd)/index"
+  trap 'rm -rf -- "${PREVIEW_INDEX%/*}"' EXIT
+  # The path can be relative to the target. A new repository has no index yet,
+  # and a target with an unusable .git has none to find.
+  index="$(git -C "$TARGET" rev-parse --git-path index 2>/dev/null)" || return 0
+  [[ "$index" == /* ]] || index="$TARGET/$index"
+  if [[ -e "$index" ]]; then
+    cp -- "$index" "$PREVIEW_INDEX" || error "could not copy the Git index for the preview"
+  fi
+  # Apply writes the sidecar before untracking it. In a sparse checkout, Git
+  # clears the skip-worktree flag of a file it finds on disk.
+  if [[ "$(git -C "$TARGET" config --bool core.sparseCheckout)" == true ]]; then
+    target_git update-index --no-skip-worktree -- "$SIDECAR_PATH" 2>/dev/null || true
+  fi
+  untrack_sidecar || true
+}
+
+# The first rule creates a root file that is missing from disk. Git then stops
+# reading the copy a sparse checkout keeps in the index.
+preview_root_ignore_write() {  # <condition, empty if the rule is certain>
+  local file="$TARGET/.gitignore"
+  if [[ -z "$PREVIEW_INDEX" || -e "$file" || -L "$file" ]] \
+    || ! target_git ls-files --error-unmatch -- .gitignore >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ -n "$1" ]]; then
+    ROOT_IGNORE_UNRESOLVED=true
+  else
+    target_git update-index --force-remove -- .gitignore
+  fi
 }
 
 # Each rule is owned only as a pair with its exact comment (lib/gitignore-rules.sh).
@@ -1888,17 +1925,15 @@ install_ignore_rule() {  # <rule> <ownership comment> [path to probe]
   if [[ -f "$file" ]] && grep -qxF "$rule" "$file"; then return 0; fi
 
   if [[ -n "$probe" ]]; then
-    local check=(git -C "$TARGET" check-ignore -q)
-    # Keep the index for all other probes. It may supply nested .gitignore
-    # files that are absent from disk in a sparse checkout.
-    if [[ "$DRY_RUN" == true && "$probe" == "$SIDECAR_PATH" ]] && sidecar_can_be_untracked; then
-      check+=(--no-index)
-    fi
-    if "${check[@]}" "$probe" 2>/dev/null; then
-      return 0
-    elif [[ $? == 128 && "$DRY_RUN" == true && "$TARGET_IS_LINKED" == true ]]; then
-      # Git cannot look through a link. Apply probes again after removing it.
+    local status=0
+    target_git check-ignore -q "$probe" 2>/dev/null || status=$?
+    # Git cannot look through a link. Apply probes again after removing it, and
+    # that answer can also decide whether the indexed root file still counts.
+    if [[ "$ROOT_IGNORE_UNRESOLVED" == true ]] \
+      || [[ "$status" == 128 && "$DRY_RUN" == true && "$TARGET_IS_LINKED" == true ]]; then
       condition="the path is not ignored after unlinking"
+    elif [[ "$status" == 0 ]]; then
+      return 0
     fi
   fi
 
@@ -1907,6 +1942,7 @@ install_ignore_rule() {  # <rule> <ownership comment> [path to probe]
       condition="loom-guard installs${condition:+ and $condition}"
     fi
     GITIGNORE_PREVIEW+="${GITIGNORE_PREVIEW:+ + }$rule entry${condition:+ if $condition}"
+    preview_root_ignore_write "$condition"
     return 0
   fi
 
@@ -1967,6 +2003,8 @@ if [[ "$DRY_RUN" == true ]]; then
   echo "  $TARGET/.claude/skills/repo/SKILL.md"
   echo "  $TARGET/.claude/skills/repo/install-metadata.json"
   echo "  $TARGET/$SIDECAR_PATH (machine-local, gitignored)"
+  # Dev rules are literal and need no probes.
+  [[ "$DEV" == true ]] || start_ignore_preview
   install_sidecar_ignore_rules
   if [[ "$GUARD_POLICY" == disabled ]]; then
     echo "  (guard policy: disabled via $GUARD_POLICY_REASON — guard-destructive.sh NOT copied or wired;"
@@ -2483,12 +2521,15 @@ success "Wrote .install-local.json (machine-local, gitignored)"
 # downstream as an unexplained deletion. Not gated on $DEV: a tracked sidecar is
 # a problem to fix regardless of install mode, and the sidecar write above is
 # itself unconditional. `git rm --cached` only touches the index, so the
-# freshly-written working-tree file here is preserved.
-if sidecar_index_entry >/dev/null; then
+# freshly-written working-tree file here is preserved. Uses `ls-files
+# --error-unmatch` rather than `check-ignore` because tracked-ness and
+# ignored-ness are orthogonal — a tracked file can also match a .gitignore
+# pattern, and check-ignore says nothing about the index.
+if git -C "$TARGET" ls-files --error-unmatch "$SIDECAR_PATH" >/dev/null 2>&1; then
   # --force only overrides git's staged-content safety check; with --cached the
   # working-tree file is never removed either way. Report a failed untracking
   # instead of claiming one that did not happen.
-  if git -C "$TARGET" rm --cached --quiet --force "$SIDECAR_PATH" 2>/dev/null; then
+  if untrack_sidecar; then
     warning "$SIDECAR_PATH was already tracked in git — staged for untracking"
     warning "(git rm --cached). Once you commit and push this, git will DELETE the"
     warning "working-tree copy of this file in every OTHER checkout that pulls the"

@@ -1303,6 +1303,27 @@ copy_install "$FOREIGN_LINK"
 assert_eq "both mode switches preserve a foreign Codex symlink" "$FOREIGN_LINK/hand-authored" "$(readlink "$FOREIGN_LINK/.agents/skills/repo")"
 assert_eq "copy mode writes nothing under the foreign link" "" "$(ls -A "$FOREIGN_LINK/hand-authored")"
 
+# The root .gitignore is only in the index. If Claude's rule is added after
+# unlinking, the new root file replaces it and Codex needs its own rule too.
+LINK_SPARSE="$SCRATCH/linked-sparse-root"; new_target "$LINK_SPARSE"
+link_install "$LINK_SPARSE" --link --root "$ROOT" --no-codex -y
+echo '/.agents/skills/repo/.install-local.json' >"$LINK_SPARSE/.gitignore"
+git -C "$LINK_SPARSE" add .gitignore
+git -C "$LINK_SPARSE" sparse-checkout set --no-cone '/*' '!/.gitignore'
+assert_eq "linked, sparse root: the .gitignore is only in the index" "S .gitignore" "$(git -C "$LINK_SPARSE" ls-files -t .gitignore)"
+LS_BEFORE="$(tree_fingerprint "$LINK_SPARSE")"
+LS_PLAN="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --dry-run "$LINK_SPARSE" 2>&1)"
+assert_eq "linked, sparse root: preview succeeds" "0" "$?"
+assert_eq "linked, sparse root: preview leaves the target and index intact" "$LS_BEFORE" "$(tree_fingerprint "$LINK_SPARSE")"
+LS_CONDITION="if the path is not ignored after unlinking"
+assert_eq "linked, sparse root: the later rule is conditional too" \
+    "  $LINK_SPARSE/.gitignore (.claude/skills/repo/.install-local.json entry $LS_CONDITION + .agents/skills/repo/.install-local.json entry $LS_CONDITION)" \
+    "$(grep -F "  $LINK_SPARSE/.gitignore" <<<"$LS_PLAN")"
+copy_install "$LINK_SPARSE"
+assert_eq "linked, sparse root: apply adds both rules" \
+    $'.claude/skills/repo/.install-local.json\n.agents/skills/repo/.install-local.json' \
+    "$(grep -Ev '^(#|$)' "$LINK_SPARSE/.gitignore")"
+
 # Switching linked -> copy is a plain copy install, and leaves no link behind.
 link_install "$CG" --link --root "$ROOT" -y --no-guard >/dev/null 2>&1
 # Git cannot probe below the links until apply removes them. A broader rule
