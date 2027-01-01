@@ -355,7 +355,7 @@ for mode_label in copy dev; do
         run_install "$SRC3" "$CDX"
     fi
     assert_eq "the $mode_label install over a linked Codex guide exits 0" "0" "$INSTALL_RC"
-    if cmp -s "$NOTES" <<<"LOCAL NOTES"; then
+    if cmp -s "$NOTES" - <<<"LOCAL NOTES"; then
         ok "the notes the Codex guide pointed at are intact ($mode_label)"
     else
         no "the notes the Codex guide pointed at are intact ($mode_label)"
