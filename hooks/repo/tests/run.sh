@@ -474,6 +474,11 @@ add_suite "test-guard-destructive-reason-assert.sh" \
     "bash" 1 "reason-match assertion helpers" \
     "-- test-guard-destructive-reason-assert.sh (delegated suite) --"
 
+add_suite "test-guard-destructive-env.sh" \
+    "$TESTS_DIR/test-guard-destructive-env.sh" \
+    "bash" 1 "guard test environment isolation" \
+    "-- test-guard-destructive-env.sh (delegated suite) --"
+
 add_suite "test-no-pipe-grep-q.sh" \
     "$TESTS_DIR/test-no-pipe-grep-q.sh" \
     "bash" 1 "no quiet-grep pipe in suite code" \

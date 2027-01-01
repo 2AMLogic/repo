@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # guard-destructive-harness.sh -- fixtures and assertions for
-# hooks/repo/tests/test-guard-destructive-force-scope.sh, the one suite that
-# sources this file.
+# hooks/repo/tests/test-guard-destructive-force-scope.sh and its harness test.
 #
 # Sourced, never executed. Provides the hermetic env baseline, the GUARD path
 # (hooks/repo/guard-destructive.sh -- the canonical guard), the pass/fail
@@ -23,34 +22,11 @@
 
 set -euo pipefail
 
-# An agent-step marker leaks the way an override does (#15496): a dispatched
-# session exports LOOM_SWEEP_ID, the primary-checkout mutation guard (#13589)
-# then takes TEST_REPO — a primary checkout — for a workspace clone and denies
-# `git commit`, and every "commit -m <prose> is allowed" assertion fails.
-# LOOM_WORKTREE_PATH is the other marker; LOOM_WORKSPACE is unset for #15483,
-# which scopes that guard to the workspace it names.
-
-# Hermetic baseline: ambient guard-behavior overrides must not leak into tests
-# (#4325). Tests that exercise env-driven behavior deliberately inject their
-# vars explicitly per invocation (run_guard_env / assert_ask_env / assert_allow_env),
-# so they are unaffected by this unset.
-# LOOM_WORKSPACE (#15483): a dispatched agent's session exports it, and the
-# primary-checkout mutation guard scopes itself to the repository it names —
-# left ambient, it would silently narrow that guard for every suite.
-unset LOOM_FORCE_SCOPE LOOM_DEFAULT_BRANCH LOOM_GUARD_SQL LOOM_GUARD_CLOUD \
-      LOOM_GUARD_REVERSIBLE_GH LOOM_RM_SCOPE LOOM_GUARD_READONLY_FASTPATH \
-      LOOM_GUARD_WORKTREE_ISOLATION LOOM_WORKTREE_PATH LOOM_WORKTREE_ROOT \
-      LOOM_WORKSPACE \
-      LOOM_GUARD_DECISION_LOG LOOM_GUARD_DECISION_LOG_FILE LOOM_GUARD_STASH_SCOPE \
-      LOOM_ROLE LOOM_GUARD_CARGO_CLEAN CARGO_TARGET_DIR LOOM_GUARD_SCRATCH_ROOT \
-      LOOM_SWEEP_ID \
-      REPO_GUARD_READONLY_FASTPATH REPO_GUARD_SQL REPO_GUARD_CLOUD \
-      REPO_GUARD_REVERSIBLE_GH REPO_RM_SCOPE REPO_FORCE_SCOPE REPO_DEFAULT_BRANCH \
-      REPO_GUARD_WORKTREE_ISOLATION REPO_GUARD_STASH_SCOPE REPO_GUARD_CARGO_CLEAN \
-      REPO_GUARD_SCRATCH_ROOT REPO_GUARD_TMPFS_SCRATCH REPO_GUARD_INSTALLED_FILE_WRITES \
-      REPO_GUARD_ENGINE REPO_GUARD_BIN
-
 SCRIPT_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=guard-destructive-env.sh
+. "$SCRIPT_DIR/guard-destructive-env.sh"
+unset CARGO_TARGET_DIR REPO_GUARD_INSTALLED_FILE_WRITES REPO_GUARD_ENGINE REPO_GUARD_BIN
+
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"   # hooks/repo/tests/lib -> repo root
 # $LOOM_GUARD_OVERRIDE (#8217) points the whole corpus at a DIFFERENT guard
 # binary for one run. Its only purpose is the differential sweep every

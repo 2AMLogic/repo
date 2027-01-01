@@ -52,53 +52,8 @@ SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 GUARD="$REPO_ROOT/hooks/repo/guard-destructive.sh"
 
-# --- Ambient guard-env neutralization (#134) --------------------------------
-# Loom's sweep dispatcher exports vars like LOOM_FORCE_SCOPE=protected and
-# LOOM_GUARD_DECISION_LOG=1 into every spawned agent's shell. Those are exactly
-# the toggles this file's no-env assertion family (assert_deny/assert_ask/
-# assert_allow — see run_guard above, which invokes "$GUARD" with whatever
-# environment the test *process* inherited) exercises the DEFAULT for. An
-# ambient value therefore silently changes what "default" means for ~10 cases,
-# without a single line of this file changing: the identical suite reports
-# 1421 pass / 0 fail in a clean shell and 10 (unrelated-looking) case failures
-# inside a dispatched-agent environment. This is the *general* form of the
-# #3913 lesson already pinned once below as a narrow, local fix (the #113 /
-# #130 force-push cases that pin LOOM_FORCE_SCOPE=all explicitly so an ambient
-# value can't decide them) — #134 is a second, costlier occurrence of the same
-# hazard: a dispatched agent saw the 10 failures, concluded they were
-# pre-existing flakiness, and closed an unrelated issue (#130) without doing
-# the required work. Do not strip this block as "redundant" with the #113 pin
-# below — that pin covers one case; this covers the other ~580 in this file.
-#
-# Fix: neutralize every guard-related toggle env var — BOTH the REPO_* name
-# and its legacy LOOM_* alias, since guard-destructive.sh's own precedence
-# contract has REPO_* win over LOOM_* (an ambient REPO_FORCE_SCOPE alone can
-# still outrank a case's explicit local LOOM_FORCE_SCOPE=... override) — before
-# any assert_* case runs, so this suite's own results never depend on what the
-# calling shell happened to export. Cases that genuinely need a non-default
-# scope keep setting it explicitly and locally via assert_*_env / an inline
-# `env VAR=val`, unaffected by this: `env VAR=val "$GUARD"` sets VAR in the
-# guard's child process regardless of what this preamble did up here.
-for _guard_env_var in \
-    REPO_GUARD_READONLY_FASTPATH LOOM_GUARD_READONLY_FASTPATH \
-    REPO_GUARD_SQL LOOM_GUARD_SQL \
-    REPO_GUARD_CLOUD LOOM_GUARD_CLOUD \
-    REPO_GUARD_REVERSIBLE_GH LOOM_GUARD_REVERSIBLE_GH \
-    REPO_GUARD_DECISION_LOG LOOM_GUARD_DECISION_LOG \
-    REPO_GUARD_DECISION_LOG_FILE LOOM_GUARD_DECISION_LOG_FILE \
-    REPO_RM_SCOPE LOOM_RM_SCOPE \
-    REPO_FORCE_SCOPE LOOM_FORCE_SCOPE \
-    REPO_DEFAULT_BRANCH LOOM_DEFAULT_BRANCH \
-    REPO_GUARD_TMPFS_SCRATCH LOOM_GUARD_TMPFS_SCRATCH \
-    REPO_GUARD_MOUNTS_FILE LOOM_GUARD_MOUNTS_FILE \
-    REPO_GUARD_SCRATCH_ROOT LOOM_GUARD_SCRATCH_ROOT \
-    REPO_GUARD_WORKTREE_ISOLATION LOOM_GUARD_WORKTREE_ISOLATION \
-    REPO_GUARD_PRIMARY_CHECKOUT_MUTATION LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION \
-    REPO_GUARD_GIT_READ_TREE LOOM_GUARD_GIT_READ_TREE \
-    LOOM_WORKTREE_ROOT LOOM_WORKTREE_PATH LOOM_WORKSPACE LOOM_SWEEP_ID LOOM_ROLE; do
-    unset "$_guard_env_var"
-done
-unset _guard_env_var
+# shellcheck source=lib/guard-destructive-env.sh
+. "$SCRIPT_DIR/lib/guard-destructive-env.sh"
 
 # Same hermeticity argument, different class of variable (repo#462): since the
 # tmpfs-scratch guard resolves the AMBIENT effective cargo target dir, the
@@ -1682,6 +1637,49 @@ assert_deny "rmAllowDirs: default-deny /opt case unchanged" \
     "rm -rf /opt/vendor/thing" "$RMALLOW_REPO"
 assert_deny "rmAllowDirs: catastrophic floor unaffected" \
     "rm -rf /srv" "$RMALLOW_REPO"
+
+# Count just the jq calls for this key (#1652). Compare with one target so
+# the test doesn't depend on how many jq calls a single config lookup takes.
+cat > "$RMALLOW_REPO/count-jq.bash" <<'JQ_SHIM'
+jq() {
+    if [[ " $* " == *" --arg k rmAllowDirs "* ]]; then
+        printf '1\n' >> "$BASH_ENV.calls"
+    fi
+    command jq "$@"
+}
+JQ_SHIM
+local RMALLOW_CALLS
+_rmallow_count() {
+    local shim="$RMALLOW_REPO/count-jq.bash"
+    : > "$shim.calls"
+    REPO_GUARD_ENGINE=bash BASH_ENV="$shim" \
+        assert_allow_silent "rmAllowDirs: $1" "$1" "$RMALLOW_REPO"
+    RMALLOW_CALLS=$(wc -l < "$shim.calls")
+}
+_rmallow_count 'rm -rf /srv/clones/x'
+local one=$RMALLOW_CALLS
+_rmallow_count 'rm -rf /srv/clones/x /srv/clones/y /srv/clones/z'
+local three=$RMALLOW_CALLS
+_rmallow_count "rm -rf /srv/clones/\$name/x /srv/clones/y"
+local mixed=$RMALLOW_CALLS
+_rmallow_count 'rm -rf local-file'
+if (( one > 0 && three == one && mixed == one && RMALLOW_CALLS == 0 )); then
+    gi_assert "rmAllowDirs: one lazy lookup per request" 0
+else
+    gi_assert "rmAllowDirs: one lazy lookup per request" 1 \
+        "jq calls for one=$one three=$three known prefix + literal=$mixed in-repo=$RMALLOW_CALLS"
+fi
+assert_deny_reason_matches "rmAllowDirs: still checks the third target's directory boundary" \
+    'rm -rf /srv/clones/x /srv/clones/y /srv/clones-other/x' '/srv/clones-other/x' "$RMALLOW_REPO"
+
+mkdir -p "$RMALLOW_REPO/.repo"
+printf '%s' '{"guards":{"rmAllowDirs":[]}}' > "$RMALLOW_REPO/.repo/config.json"
+assert_deny "rmAllowDirs: empty .repo list overrides the populated .loom list" \
+    'rm -rf /srv/clones/x' "$RMALLOW_REPO"
+printf '%s' '{"guards":{"rmAllowDirs":["/srv/clones/","/srv/build cache/"]}}' > "$RMALLOW_REPO/.repo/config.json"
+assert_allow_silent "rmAllowDirs: next request sees both edited entries, including a space" \
+    'rm -rf /srv/clones/x "/srv/build cache/y"' "$RMALLOW_REPO"
+
 RMALLOW_BAD=$(make_sql_repo '{"guards":{"rmAllowDirs":["/","/var","relative/dir","$HOME","/srv/../etc/x","/srv/$D/y",5]}}')
 assert_deny "rmAllowDirs: ignored entries admit nothing (/var/lib/x)" \
     "rm -rf /var/lib/x" "$RMALLOW_BAD"
