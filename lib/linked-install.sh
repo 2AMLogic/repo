@@ -153,7 +153,7 @@ remove_hook_entries() {
   shift 4
   [[ -f "$settings" ]] || return 0
   defs="$LINKED_HOOK_JQ def ours: $predicate;"'
-    def affected_group: any(.hooks[]?; ours);
+    def affected_group: any(.hooks?[]?; ours);
     def affected_events:
       ($events | split(" ")[]) as $key
       | select(.hooks[$key] | type == "array" and any(.[]; affected_group))

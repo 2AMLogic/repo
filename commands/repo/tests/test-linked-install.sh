@@ -1314,6 +1314,43 @@ assert_eq "the copy-mode guard policy carries into copy-mode metadata" "disabled
 assert_contains "the copy-mode CLAUDE.md block states the version again" "$(cat "$CG/CLAUDE.md")" "v$VER"
 assert_eq "the switch to copy leaves the link root untouched" "$ROOT_FP" "$(tree_fingerprint "$ROOT")"
 
+# The switch edits the settings before it removes anything, so settings it cannot
+# edit safely stop it while the linked install still works.
+SWITCH="$SCRATCH/switch-settings"; new_target "$SWITCH"
+link_install "$SWITCH" --link --root "$ROOT" -y
+SWITCH_JSON="$SWITCH/.claude/settings.json"
+OUTSIDE="$SCRATCH/outside-settings.json"
+mv "$SWITCH_JSON" "$SCRATCH/linked-settings.json"
+for scenario in external external-invalid dangling invalid; do
+    rm -f "$SWITCH_JSON" "$OUTSIDE"
+    case "$scenario" in
+        external) cp "$SCRATCH/linked-settings.json" "$OUTSIDE" ;;
+        external-invalid) printf '{' >"$OUTSIDE" ;;
+        invalid) printf '{' >"$SWITCH_JSON" ;;
+    esac
+    [[ "$scenario" == invalid ]] || ln -s "$OUTSIDE" "$SWITCH_JSON"
+    BEFORE="$(tree_fingerprint "$SWITCH"; cksum "$OUTSIDE" 2>&1)"
+    link_install "$SWITCH" -y
+    assert_eq "$scenario settings refuse the switch to copy mode" "1" "$LINK_RC"
+    assert_contains "...and the error names the settings file" "$LINK_OUT" "$SWITCH_JSON"
+    assert_eq "...before the consumer or the link target changes" "$BEFORE" "$(tree_fingerprint "$SWITCH"; cksum "$OUTSIDE" 2>&1)"
+done
+
+# A link to a file inside the checkout is followed. A malformed entry from
+# another tool does not hide ours.
+rm -f "$SWITCH_JSON"
+jq '.custom = "keep" | .hooks.SessionStart += ["not a group"]' "$SCRATCH/linked-settings.json" >"$SWITCH/project-settings.json"
+chmod 0640 "$SWITCH/project-settings.json"
+ln -s ../project-settings.json "$SWITCH_JSON"
+assert_eq "the linked fixture starts with three dispatcher entries" "3" "$(grep -c 'hooks/dispatch\.sh' "$SWITCH/project-settings.json")"
+link_install "$SWITCH" -y
+assert_eq "settings linked inside the checkout allow the switch" "0" "$LINK_RC"
+assert_eq "...and keep their relative link" "../project-settings.json" "$(readlink "$SWITCH_JSON")"
+assert_eq "...and mode 0640" "$SWITCH/project-settings.json" "$(find "$SWITCH/project-settings.json" -perm 0640)"
+assert_eq "...and the unrelated key" "keep" "$(jq -r .custom "$SWITCH/project-settings.json")"
+assert_eq "...with no dispatcher entry left" "0" "$(grep -c 'hooks/dispatch\.sh' "$SWITCH/project-settings.json")"
+assert_eq "...and the copy-mode guard wired" "1" "$(grep -c 'skills/repo/hooks/guard-destructive\.sh' "$SWITCH/project-settings.json")"
+
 # L8: what stays in the consumer states no version and is committed.
 assert_not_contains "settings.json states no version" "$(cat "$CS/.claude/settings.json")" "v$VER"
 assert_not_contains "the CLAUDE.md block states no version" "$(cat "$CS/CLAUDE.md")" "v$VER"

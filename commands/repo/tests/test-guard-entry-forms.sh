@@ -241,6 +241,45 @@ for scenario in invalid foreign-only; do
     assert_eq "uninstall leaves $scenario settings byte-identical" "$BEFORE" "$(cksum <"$SETTINGS")"
 done
 
+echo ""; echo "-- uninstall checks the settings again after the prompt --"
+T="$SCRATCH/uninstall-retarget"; mkdir -p "$T"; git_fixture_init "$T"
+HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null || no "retarget install" "exit $?"
+SETTINGS="$T/.claude/settings.json"
+mv "$SETTINGS" "$T/settings-a.json"; cp "$T/settings-a.json" "$T/settings-b.json"
+ln -s ../settings-a.json "$SETTINGS"
+BEFORE="$(cksum <"$T/settings-a.json")"
+PAYLOAD="$(find "$T/.claude/skills/repo" "$T/.claude/commands/repo" -type f | LC_ALL=C sort)"
+LOG="$SCRATCH/retarget.log"; : >"$LOG"
+# Retarget the link only after the preview has listed the hooks in the first file.
+{
+    for ((i = 0; i < 200; i++)); do
+        grep -q 'SessionStart handoff entry' "$LOG" && break
+        sleep 0.05
+    done
+    ln -sfn ../settings-b.json "$SETTINGS"
+    echo y
+} | HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" "$T" >>"$LOG" 2>&1
+RC=$?
+assert_eq "uninstall stops when the settings link changes at the prompt" "1" "$RC"
+assert_contains "...and asks for another run" "$(cat "$LOG")" "Run uninstall.sh again"
+assert_eq "...leaving the previewed settings byte-identical" "$BEFORE" "$(cksum <"$T/settings-a.json")"
+assert_eq "...and the new settings byte-identical" "$BEFORE" "$(cksum <"$T/settings-b.json")"
+assert_eq "...and every installed file in place" "$PAYLOAD" "$(find "$T/.claude/skills/repo" "$T/.claude/commands/repo" -type f | LC_ALL=C sort)"
+
+# The settings are edited before the scripts go, so a failed write can be retried.
+if [[ "$EUID" -eq 0 ]]; then
+    skip "failed settings write" "Run as an unprivileged user to exercise write permissions."
+else
+    mkdir "$T/locked"; mv "$T/settings-b.json" "$T/locked/settings.json"
+    ln -sfn ../locked/settings.json "$SETTINGS"; chmod a-w "$T/locked"
+    OUT="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" -y "$T" 2>&1 </dev/null)"; RC=$?
+    chmod u+w "$T/locked"
+    assert_eq "a failed settings write stops uninstall" "1" "$RC"
+    assert_eq "...before any installed file is removed" "$PAYLOAD" "$(find "$T/.claude/skills/repo" "$T/.claude/commands/repo" -type f | LC_ALL=C sort)"
+    OUT="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" -y "$T" 2>&1 </dev/null)" || no "retried uninstall" "$OUT"
+    assert_eq "a retry removes the hooks" "{}" "$(jq -c . "$T/locked/settings.json")"
+fi
+
 echo ""; echo "-- hook settings with mode 0444 --"
 if [[ "$EUID" -eq 0 ]]; then
     skip "read-only settings" "Run as an unprivileged user to exercise write permissions."

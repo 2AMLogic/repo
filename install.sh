@@ -772,13 +772,15 @@ linked_add_hook() {
 
 # linked_unwire_settings <settings> <dispatch-path> — remove every entry that
 # names the dispatcher (PreToolUse and SessionStart), pruning containers that
-# become empty. Also the linked -> copy switch's cleanup.
+# become empty. Also the linked -> copy switch's cleanup. Both callers go on to
+# replace the payload, so settings that cannot be edited safely are an error.
 linked_unwire_settings() {
   local settings l="$2"
-  [[ -n "$l" ]] || return 0
-  settings="$(hook_settings_path "$1")" || return 0
+  settings="$(hook_settings_path "$1" 2>/dev/null)" ||
+    error "cannot update the linked hooks: $1 must be a regular file, or a link to one inside $TARGET. Fix it and re-run the installer."
   [[ -f "$settings" ]] || return 0
-  jq -se 'length == 1 and (.[0] | type == "object")' "$settings" >/dev/null || error "invalid settings in $settings"
+  jq -se 'length == 1 and (.[0] | type == "object")' "$settings" >/dev/null || error "invalid settings in $1"
+  [[ -n "$l" ]] || return 0
   remove_hook_entries "$settings" "PreToolUse SessionStart" 'linked_dispatch($l)' \
     "the linked Repo Skills dispatcher entries" --arg l "$l"
 }
@@ -1223,11 +1225,12 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
 # linked_to_copy_switch — a plain copy install over a LINKED consumer (L7): the
 # links, the linked metadata and the linked wiring go first, so the copy flow
 # that follows leaves no mix of copied and linked payload. The link root is
-# never touched — the links are removed as links.
+# never touched — the links are removed as links. The settings go first: if they
+# cannot be updated, the run stops with the linked install still complete.
 linked_to_copy_switch() {
   local rel sub
-  linked_agents_manifest "$TARGET" false || true
   linked_unwire_settings "$SETTINGS_JSON" "$LINKED_DISPATCH_PATH"
+  linked_agents_manifest "$TARGET" false || true
   while IFS=$'\t' read -r rel sub; do
     if linked_surface_channel "$TARGET" "$rel" >/dev/null 2>&1; then
       rm -f -- "$TARGET/$rel"
