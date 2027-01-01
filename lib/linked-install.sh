@@ -272,14 +272,13 @@ global_receipt_load() {
   return 0
 }
 
-# global_receipt_recheck <nothing was written|nothing was removed> — stop
-# unless the receipt path still holds what global_receipt_load found there.
-# The plan was listed against that, and a confirmation can be a long wait.
+# Check the plan's receipt after confirmation and again after applying the
+# links and manifest. Only the first check can promise the run wrote nothing.
 global_receipt_recheck() {
-  local now foreign=false
+  local now foreign=false impact="${1:-links or skills.json may already have changed}"
   now="$(global_receipt_read)" || foreign=true
   if [[ "$now" != "$GLOBAL_RECEIPT_OBJECT" || "$foreign" != "$GLOBAL_RECEIPT_FOREIGN" ]]; then
-    error "$GLOBAL_RECEIPT was created, changed or removed after this run read it; $1. Re-run to plan against what is there now"
+    error "$GLOBAL_RECEIPT was created, changed or removed after this run read it; $impact. Re-run to plan against what is there now"
   fi
   return 0
 }
@@ -334,12 +333,12 @@ global_receipt_json() {
 # global_receipt_save — write the receipt from the state on disk; a no-op when
 # it matches the receipt this run loaded. The parent comes first, so the one
 # render records a directory created here.
-global_receipt_save() {
-  local new dir tmp
-  dir="$(dirname "$GLOBAL_RECEIPT")"
+global_receipt_save() (
+  local new dir="${GLOBAL_RECEIPT%/*}" tmp
   global_mkdir_p "$dir"
   new="$(global_receipt_json)"
   if [[ -n "$GLOBAL_RECEIPT_OBJECT" && "$new" == "$GLOBAL_RECEIPT_OBJECT" ]]; then
+    global_receipt_recheck
     info "$GLOBAL_RECEIPT unchanged"
     return 0
   fi
@@ -347,17 +346,13 @@ global_receipt_save() {
   if ! (set -C; : >"$tmp"); then
     error "could not stage the install receipt at $tmp"
   fi
-  if ! jq . <<<"$new" >"$tmp"; then
-    rm -f -- "$tmp"
-    error "could not write the install receipt $GLOBAL_RECEIPT"
-  fi
-  if ! mv -f -- "$tmp" "$GLOBAL_RECEIPT"; then
-    rm -f -- "$tmp"
-    error "could not publish the install receipt $GLOBAL_RECEIPT"
-  fi
+  trap 'rm -f -- "$tmp"' EXIT
+  jq . <<<"$new" >"$tmp" || error "could not write the install receipt $GLOBAL_RECEIPT"
+  global_receipt_recheck
+  mv -f -- "$tmp" "$GLOBAL_RECEIPT" || error "could not publish the install receipt $GLOBAL_RECEIPT"
+  trap - EXIT
   success "Wrote $GLOBAL_RECEIPT (the ownership receipt uninstall.sh --global reads)"
-  return 0
-}
+)
 
 # global_manifest_updated <current-object> <owned-entry-path> <wanted-entry-path>
 # The object the Antigravity skills manifest should hold (compact). The entry
@@ -842,6 +837,7 @@ global_uninstall() {
     global_write_manifest "$manifest" "$updated" true
     success "Removed the Repo Skills entry from $manifest"
   fi
+  global_receipt_recheck
   if [[ -n "$GLOBAL_RECEIPT_OBJECT" ]]; then
     rm -f -- "$GLOBAL_RECEIPT" || error "could not remove $GLOBAL_RECEIPT"
     info "Removed $GLOBAL_RECEIPT"

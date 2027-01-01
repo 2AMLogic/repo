@@ -19,7 +19,7 @@
 #     install and on uninstall, and the home comes back as it was seeded;
 #   - the receipt path is held to the same rule: what is there is rewritten or
 #     removed only while it is a Repo Skills global receipt, and a run stops
-#     when that changed while its confirmation prompt was up;
+#     if it changes at the prompt or while the plan is being applied;
 #   - moving the channel surfaces new commands with no re-run;
 #   - the docs state the two things an operator must know (Claude Code's
 #     precedence, and the commands whose repo-relative paths do not resolve in
@@ -692,6 +692,58 @@ assert_contains "the refusal names the receipt path and says nothing was removed
     "$H_T/$RECEIPT_REL $CHANGED; nothing was removed"
 assert_eq "and the home is as it was at the prompt: links, entry and file" "$(fingerprint "$H_T.at-prompt")" "$(fingerprint "$H_T")"
 assert_eq "the links are still there" "symlink $CHANNEL/commands/repo" "$(state_of "$H_T/.claude/commands/repo")"
+
+echo ""
+echo "-- the receipt path: a change after the first link action stops the run --"
+# Intercept the status line in the real -y run. Doing the edit synchronously
+# after printing it keeps even a fast uninstall from outrunning the test.
+AFTER_LINK="$SCRATCH/after-link.sh"
+cat >"$AFTER_LINK" <<'SH'
+echo() {
+    builtin echo "$@"
+    [[ "$*" == *"$LINK_ACTION $HOME/.claude/commands/repo"* ]] || return 0
+    unset -f echo
+    local receipt="$HOME/.config/repo-skills/global-install.json"
+    if [[ -z "$REPLACEMENT" ]]; then
+        rm "$receipt"
+    else
+        mkdir -p "${receipt%/*}"
+        printf '%s\n' "$REPLACEMENT" >"$receipt.new"
+        mv "$receipt.new" "$receipt"
+    fi
+}
+SH
+check_receipt_change() {  # <first link action> <new contents, empty for deletion> [install flags]
+    local action="$1" replacement="$2" home label runner=ginstall
+    shift 2
+    home="$(mktemp -d "$SCRATCH/h-apply-XXXXXX")" || exit 1
+    label="$action with receipt changed to ${replacement:-absent}"
+    if [[ "$action" != Linked ]]; then
+        ginstall "$home" -y
+        assert_eq "$label: setup succeeds" "0" "$G_RC"
+    fi
+    if [[ "$action" == Removed ]]; then runner=guninstall; fi
+    BASH_ENV="$AFTER_LINK" LINK_ACTION="$action" REPLACEMENT="$replacement" "$runner" "$home" -y "$@"
+    assert_contains "$label: the first link action ran" "$G_OUT" "$action $home/.claude/commands/repo"
+    assert_eq "$label: the command fails" "1" "$G_RC"
+    assert_contains "$label: the error names the receipt and warns of partial changes" "$G_OUT" \
+        "$home/$RECEIPT_REL $CHANGED; links or skills.json may already have changed"
+    if [[ -z "$replacement" ]]; then
+        assert_eq "$label: the receipt stays absent" "absent" "$(state_of "$home/$RECEIPT_REL")"
+        assert_not_contains "$label: no false report of an unchanged receipt" "$G_OUT" "$home/$RECEIPT_REL unchanged"
+    elif cmp -s "$home/$RECEIPT_REL" <(printf '%s\n' "$replacement"); then
+        ok "$label: the replacement survives byte for byte"
+    else
+        no "$label: the replacement survives byte for byte" "$G_OUT"
+    fi
+    assert_eq "$label: no staged receipt remains" "" "$(find "$home" -name '.global-install.json.*')"
+}
+check_receipt_change Linked '{"owner":"personal"}'
+check_receipt_change Relinked '{"owner":"personal"}' --link=canary
+check_receipt_change Unchanged ""
+check_receipt_change Removed '{"owner":"personal"}'
+# Even another valid receipt is not the one that authorized this plan.
+check_receipt_change Removed '{"mode":"global","channel":"other"}'
 
 # ---------------------------------------------------------------------------
 echo ""
