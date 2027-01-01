@@ -128,6 +128,8 @@ decision_json() {
 }
 ASK="$(decision_json ask)"
 DENY="$(decision_json deny)"
+ASK_NO_EVENT="$(jq -c 'del(.hookSpecificOutput.hookEventName)' <<<"$ASK")"
+ASK_OTHER_EVENT="$(jq -c '.hookSpecificOutput.hookEventName = "PostToolUse"' <<<"$ASK")"
 # The line the failed run captured ahead of the decision.
 WARNING="guard-destructive.sh: line 19290: echo: write error: Broken pipe"
 
@@ -192,6 +194,23 @@ for helper in assert_ask assert_ask_env; do
 
     stub_case "$helper" "$WARNING$NL$ASK" ""
     expect_verdict FAIL "$helper: a stray line ahead of the decision on stdout fails"
+
+    # Claude Code reads one object that names its event; the guard's header
+    # calls anything else invalid output. An `ask` in such a stdout is no answer.
+    stub_case "$helper" "$DENY$NL$ASK" "$WARNING"
+    expect_verdict FAIL "$helper: a denial ahead of the ask on stdout fails"
+
+    stub_case "$helper" "{}$NL$ASK" "$WARNING"
+    expect_verdict FAIL "$helper: an empty object ahead of the ask on stdout fails"
+
+    stub_case "$helper" "$ASK$NL$ASK" "$WARNING"
+    expect_verdict FAIL "$helper: the ask printed twice on stdout fails"
+
+    stub_case "$helper" "$ASK_NO_EVENT" "$WARNING"
+    expect_verdict FAIL "$helper: an ask without hookEventName fails"
+
+    stub_case "$helper" "$ASK_OTHER_EVENT" "$WARNING"
+    expect_verdict FAIL "$helper: an ask for another hook event fails"
 done
 
 print_summary

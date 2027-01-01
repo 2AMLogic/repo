@@ -239,6 +239,16 @@ run_guard_streams() {
     GUARD_STDERR=$(cat "$GUARD_STDERR_FILE" 2>/dev/null) || true
 }
 
+# Whether the stdout of the last run_guard_streams call is an `ask` Claude Code
+# would act on: exactly one JSON object, naming the PreToolUse event (the
+# STABLE INTERFACE in guard-destructive.sh). -s reads the whole stdout; without
+# it jq's status is that of the last value, so a deny followed by an ask passed.
+guard_stdout_asks() {
+    jq -es 'length == 1 and (.[0].hookSpecificOutput |
+        .hookEventName == "PreToolUse" and .permissionDecision == "ask")' \
+        >/dev/null 2>&1 <<<"$GUARD_STDOUT"
+}
+
 # The stderr of the last run_guard_streams call, as the closing lines of a
 # FAIL block. Prints nothing when the guard wrote none.
 print_guard_stderr() {
@@ -288,7 +298,7 @@ assert_ask_env() {
     TOTAL=$((TOTAL + 1))
     # The decision is the guard's stdout alone (repo#1700).
     run_guard_streams "$env_kv" "$cmd" "$cwd"
-    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$GUARD_STDOUT"; then
+    if guard_stdout_asks; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
@@ -332,7 +342,7 @@ assert_ask() {
     # shown with a failure and never parsed as part of the decision (repo#1700).
     run_guard_streams "" "$cmd" "$cwd"
 
-    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$GUARD_STDOUT"; then
+    if guard_stdout_asks; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else

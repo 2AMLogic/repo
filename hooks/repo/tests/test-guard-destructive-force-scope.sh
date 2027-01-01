@@ -542,13 +542,13 @@ GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 '' '' a
 # pipe in the force precheck once put one. The decision is what the guard
 # writes on stdout; a warning beside it is not part of the answer.
 warning_guard="$TEST_REPO/warning-guard"
-cat > "$warning_guard" <<EOF
+cat > "$warning_guard" <<'EOF'
 #!/bin/sh
 echo 'fixture warning' >&2
-exec "$GUARD"
+exec "$ORIGINAL_GUARD"
 EOF
 chmod +x "$warning_guard"
-GUARD="$warning_guard" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 '' '' assert_ask \
+ORIGINAL_GUARD="$GUARD" GUARD="$warning_guard" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 '' '' assert_ask \
     "a warning on the guard's stderr leaves the ask for an empty GIT_CONFIG key standing" \
     "$recovery_command" "$FORCE_DETACHED_WT"
 PATH="$system_git_path" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null with_config_override 1 credential.helper fixture assert_allow \
