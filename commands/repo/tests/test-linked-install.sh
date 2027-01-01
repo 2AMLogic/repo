@@ -1303,9 +1303,61 @@ copy_install "$FOREIGN_LINK"
 assert_eq "both mode switches preserve a foreign Codex symlink" "$FOREIGN_LINK/hand-authored" "$(readlink "$FOREIGN_LINK/.agents/skills/repo")"
 assert_eq "copy mode writes nothing under the foreign link" "" "$(ls -A "$FOREIGN_LINK/hand-authored")"
 
+# The root .gitignore is only in the index. If Claude's rule is added after
+# unlinking, the new root file replaces it and Codex needs its own rule too.
+LINK_SPARSE="$SCRATCH/linked-sparse-root"; new_target "$LINK_SPARSE"
+link_install "$LINK_SPARSE" --link --root "$ROOT" --no-codex -y
+echo '/.agents/skills/repo/.install-local.json' >"$LINK_SPARSE/.gitignore"
+git -C "$LINK_SPARSE" add .gitignore
+git -C "$LINK_SPARSE" sparse-checkout set --no-cone '/*' '!/.gitignore'
+assert_eq "linked, sparse root: the .gitignore is only in the index" "S .gitignore" "$(git -C "$LINK_SPARSE" ls-files -t .gitignore)"
+LS_BEFORE="$(tree_fingerprint "$LINK_SPARSE")"
+LS_PLAN="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --dry-run "$LINK_SPARSE" 2>&1)"
+assert_eq "linked, sparse root: preview succeeds" "0" "$?"
+assert_eq "linked, sparse root: preview leaves the target and index intact" "$LS_BEFORE" "$(tree_fingerprint "$LINK_SPARSE")"
+LS_CONDITION="if the path is not ignored after unlinking"
+assert_eq "linked, sparse root: the later rule is conditional too" \
+    "  $LINK_SPARSE/.gitignore (.claude/skills/repo/.install-local.json entry $LS_CONDITION + .agents/skills/repo/.install-local.json entry $LS_CONDITION)" \
+    "$(grep -F "  $LINK_SPARSE/.gitignore" <<<"$LS_PLAN")"
+copy_install "$LINK_SPARSE"
+assert_eq "linked, sparse root: apply adds both rules" \
+    $'.claude/skills/repo/.install-local.json\n.agents/skills/repo/.install-local.json' \
+    "$(grep -Ev '^(#|$)' "$LINK_SPARSE/.gitignore")"
+
+# The link preview probes the same ignore rules. In a partial clone it must not
+# fetch the ones it lacks, and says which lines that leaves open.
+LINK_PARTIAL="$SCRATCH/linked-partial"; new_target "$LINK_PARTIAL-origin"
+mkdir -p "$LINK_PARTIAL-origin/src" "$LINK_PARTIAL-origin/.claude"
+echo doc >"$LINK_PARTIAL-origin/src/doc.md"
+echo 'commands/' >"$LINK_PARTIAL-origin/.claude/.gitignore"
+git -C "$LINK_PARTIAL-origin" add -f src .claude
+git -C "$LINK_PARTIAL-origin" commit -qm fixture
+git -C "$LINK_PARTIAL-origin" config uploadpack.allowFilter true
+git clone -q --no-checkout --filter=blob:none "file://$LINK_PARTIAL-origin" "$LINK_PARTIAL" 2>/dev/null
+git -C "$LINK_PARTIAL" sparse-checkout set --no-cone /src/
+git -C "$LINK_PARTIAL" checkout -q 2>/dev/null
+assert_eq "linked, partial clone: the ignore file is only in the index" "S .claude/.gitignore" "$(git -C "$LINK_PARTIAL" ls-files -t .claude)"
+LP_BEFORE="$(tree_fingerprint "$LINK_PARTIAL")"
+link_install "$LINK_PARTIAL" --link --root "$ROOT" -y --dry-run
+assert_eq "linked, partial clone: preview succeeds" "0" "$LINK_RC"
+assert_eq "linked, partial clone: preview fetches nothing into the target" "$LP_BEFORE" "$(tree_fingerprint "$LINK_PARTIAL")"
+assert_contains "linked, partial clone: preview says the CLAUDE.md line may change" "$LINK_OUT" "this partial clone lacks some .gitignore data"
+
 # Switching linked -> copy is a plain copy install, and leaves no link behind.
 link_install "$CG" --link --root "$ROOT" -y --no-guard >/dev/null 2>&1
+# Git cannot probe below the links until apply removes them. A broader rule
+# may then cover both sidecars, so neither addition is certain at preview time.
+echo '*.json' >"$CG/.gitignore"
+CG_BEFORE="$(tree_fingerprint "$CG")"
+CG_PLAN="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --dry-run "$CG" 2>&1)"
+assert_eq "linked to copy: preview succeeds" "0" "$?"
+assert_eq "linked to copy: preview preserves the links and consumer files" "$CG_BEFORE" "$(tree_fingerprint "$CG")"
+CG_CONDITION="if the path is not ignored after unlinking"
+assert_eq "linked to copy: both unresolved rules are conditional" \
+    "  $CG/.gitignore (.claude/skills/repo/.install-local.json entry $CG_CONDITION + .agents/skills/repo/.install-local.json entry $CG_CONDITION)" \
+    "$(grep -F "  $CG/.gitignore" <<<"$CG_PLAN")"
 copy_install "$CG" -y
+assert_eq "linked to copy: the broader rule covers both sidecars after unlinking" '*.json' "$(cat "$CG/.gitignore")"
 assert_eq "switching linked -> copy removes the links" "" "$(find "$CG/.claude" "$CG/.agents" -type l 2>/dev/null)"
 if [[ -f "$CG/.claude/skills/repo/SKILL.md" && ! -L "$CG/.claude/skills/repo" ]]; then ok "switching linked -> copy restores a real copied skill directory"; else no "switching linked -> copy restores a real copied skill directory"; fi
 if [[ ! -e "$CG/.repo/install-metadata.json" ]]; then ok "the linked metadata is removed by the switch"; else no "the linked metadata is removed by the switch"; fi
@@ -1323,6 +1375,15 @@ else
     no "consumer config and metadata live in .repo/, outside every linked directory"
 fi
 assert_eq "nothing under the consumer's .repo is a link into the root" "" "$(find "$CS/.repo" -type l 2>/dev/null)"
+
+# Both literal rules survived the switch to linked mode. They settle the
+# decision even though Git cannot probe through the symlinks.
+CS_PLAN="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --dry-run "$CS" 2>&1)"
+assert_eq "copy to linked to copy: preview succeeds" "0" "$?"
+assert_not_contains "copy to linked to copy: preview omits existing rules" "$CS_PLAN" "  $CS/.gitignore"
+copy_install "$CS"
+assert_eq "copy to linked to copy: apply succeeds" "0" "$?"
+assert_eq "copy to linked to copy: the ignore file stays byte-identical" "$GITIGNORE_BEFORE" "$(cksum <"$CS/.gitignore")"
 [[ "$FAIL" -eq "$L7_FAIL" ]] && { L7=yes; L8=yes; }
 
 # ---------------------------------------------------------------------------

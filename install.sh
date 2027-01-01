@@ -167,12 +167,51 @@ source "$SOURCE_ROOT/lib/shell-wrapper.sh"
 
 claude_md_has_block() { [[ -f "$TARGET/CLAUDE.md" ]] && grep -qF "$MARKER_BEGIN" "$TARGET/CLAUDE.md"; }
 
+# Apply changes the index and the root .gitignore between its probes. Dry run
+# makes the same index changes to a private copy, so Git answers each probe as
+# it will during apply. Ignore probes still need the target's working files.
+# Converting the copy to a sparse index can need objects that no probe does.
+PREVIEW_DIR=""
+target_git() {
+  if [[ -n "$PREVIEW_DIR" ]]; then
+    GIT_INDEX_FILE="$PREVIEW_DIR/index" git -C "$TARGET" -c index.sparse=false "$@"
+  else
+    git -C "$TARGET" "$@"
+  fi
+}
+
+# A partial clone can lack the blob of an ignore file that a sparse checkout
+# keeps out of the worktree. Git normally fetches it into the consumer's object
+# store. Dry run blocks that, so record when Git needed an object it lacks.
+# Older Git only reports this on stderr and still exits 0 or 1.
+MISSING_OBJECTS=false
+quiet_git() {  # <command or function that runs Git> [args...]
+  if [[ "$DRY_RUN" != true ]]; then
+    "$@" >/dev/null 2>&1 || return
+    return 0
+  fi
+  local errors status=0
+  errors="$(export LC_ALL=C; "$@" 2>&1 >/dev/null)" || status=$?
+  case "$errors" in
+    *"lazy fetching disabled"* | *"from promisor remote"* | *"transport '"*"' not allowed"*) MISSING_OBJECTS=true ;;
+  esac
+  return "$status"
+}
+
+# True when Git ignores at least one of the paths.
+target_ignores() { quiet_git target_git check-ignore -- "$@"; }
+
+# Rules report missing objects themselves. This covers the other probes.
+report_missing_objects() {
+  [[ "$MISSING_OBJECTS" == true ]] || return 0
+  echo "  (this partial clone lacks some .gitignore data, which a dry run does not fetch —"
+  echo "   the CLAUDE.md, AGENTS.md and .agents/ lines above may differ on install)"
+}
+
 # The CLAUDE.md pointer advertises commands, even when skills/ is ignored.
 # Probe a command file so Git resolves directory negations and file-only rules
 # the same way during copy preview and apply.
-dest_is_gitignored() {
-  git -C "$TARGET" check-ignore -q .claude/commands/repo/help.md 2>/dev/null
-}
+dest_is_gitignored() { target_ignores .claude/commands/repo/help.md; }
 
 # A pointer block committed by an earlier install goes permanently stale once
 # the destination becomes gitignored (or dev-symlinked): every later install
@@ -1000,7 +1039,7 @@ linked_write_claude_md_block() {
 
 agents_pointer_visible() {
   [[ -f "$TARGET/AGENTS.md" && ! -L "$TARGET/AGENTS.md" && ! "$TARGET/CLAUDE.md" -ef "$TARGET/AGENTS.md" ]] &&
-    ! git -C "$TARGET" check-ignore -q "$1" 2>/dev/null
+    ! target_ignores "$1"
 }
 
 linked_write_agents_md_block() {
@@ -1234,7 +1273,7 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
       echo "  (switching copy → linked: removes the copied .claude/commands/repo/, .claude/skills/repo/, $CODEX_SKILL_REL/ and the managed $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ directories and their copy-mode settings.json entries; moves config.json and logs/ to .repo/)"
     fi
-    if git -C "$TARGET" check-ignore -q .claude/commands/repo 2>/dev/null; then
+    if target_ignores .claude/commands/repo; then
       echo "  $TARGET/CLAUDE.md (pointer skipped — install destination is gitignored)"
     else
       echo "  $TARGET/CLAUDE.md (marker-bounded REPO-SKILLS block; states no version)"
@@ -1256,6 +1295,7 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
       fi
       clear_agents_wiring
     fi
+    report_missing_objects
     exit 0
   fi
 
@@ -1415,6 +1455,21 @@ if [[ "$TARGET" == "$SOURCE_ROOT" && "$DEV" != true ]]; then
   error "Refusing to install into the repo-skills source repo itself (use --dev to dogfood via symlinks)"
 fi
 
+# Even read-only Git commands can write to the consumer: check-ignore launches
+# its filesystem monitor and fetches objects a partial clone lacks. Turn both
+# off for the whole dry run. Git before 2.45 may not know GIT_NO_LAZY_FETCH, so
+# allow no transport either. Append to any Git config the caller supplied (for
+# example, core.excludesFile).
+if [[ "$DRY_RUN" == true ]]; then
+  export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=""
+  _git_config_count="${GIT_CONFIG_COUNT:-0}"
+  if [[ "$_git_config_count" =~ ^[0-9]+$ ]]; then
+    _slot=$((10#$_git_config_count))
+    export "GIT_CONFIG_KEY_$_slot=core.fsmonitor" "GIT_CONFIG_VALUE_$_slot=false"
+    export GIT_CONFIG_COUNT=$((_slot + 1))
+  fi
+fi
+
 if [[ ! -d "$TARGET/.git" ]] && ! git -C "$TARGET" rev-parse --git-dir >/dev/null 2>&1; then
   warning "$TARGET is not a git repository"
   confirm "Install anyway? [y/N] " N || { info "Installation cancelled"; exit 0; }
@@ -1555,7 +1610,7 @@ clear_agents_hooks() {
 # to an ignored file, or protect a new file before writing any commands to it.
 prepare_local_agents_hooks() {
   local hooks="$TARGET/.agents/hooks.json" ignore="$TARGET/.agents/.gitignore"
-  git -C "$TARGET" check-ignore -q .agents/hooks.json 2>/dev/null && return 0
+  target_ignores .agents/hooks.json && return 0
 
   # Preserve a shared config (including untracked consumer entries) and any
   # existing .agents/.gitignore. Only create our private pair on unused paths.
@@ -1582,7 +1637,7 @@ configure_copy_agents_hooks() {
   if agents_hooks_skip_symlink "$hooks"; then return 0; fi
   local -a scripts=("$AGY_HANDOFF_INSTALL_REL" "$AGY_BRIDGE_INSTALL_REL" "$SESSIONSTART_HOOK_INSTALL_REL")
   if [[ "$guard" == true ]]; then scripts+=("$HOOK_INSTALL_REL"); fi
-  if [[ "$DEV" == true ]] || git -C "$TARGET" check-ignore -- "${scripts[@]}" >/dev/null 2>&1; then
+  if [[ "$DEV" == true ]] || target_ignores "${scripts[@]}"; then
     sharing=local
     if ! prepare_local_agents_hooks; then
       warning "Skipping local Antigravity hooks in shareable .agents/hooks.json. To share the hooks, use a copy install with trackable hook scripts. For private hooks, Git must ignore .agents/hooks.json."
@@ -1859,6 +1914,158 @@ if [[ "$CODEX" == true ]] && ! codex_target_is_foreign; then
   CODEX_MANAGED=true
 fi
 
+SIDECAR_PATH=".claude/skills/repo/.install-local.json"
+GITIGNORE_PREVIEW=""
+PREVIEW_GIT_DIR=""
+PREVIEW_PREFIX=""
+FETCH_CONDITION="the path is not ignored after fetching missing Git objects"
+# Set when dry run cannot tell which index or root .gitignore later probes see.
+LATER_RULES_CONDITION=""
+
+# Rewriting even a private index can run clean filters on working files.
+# Run writes from an empty worktree (git rm --cached also looks in its cwd),
+# with hooks, monitoring and shared index/tree writes disabled. Paths now
+# start at the repository root, so include the target's subdirectory prefix.
+edit_target_index() {  # <target-relative path> <git command and options...>
+  local path="$1"
+  shift
+  if [[ "$DRY_RUN" == true ]]; then
+    [[ -n "$PREVIEW_DIR" ]] || return 1
+    GIT_INDEX_FILE="$PREVIEW_DIR/index" git -C "$PREVIEW_DIR/empty" \
+      --git-dir="$PREVIEW_GIT_DIR" --work-tree=. --literal-pathspecs \
+      -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.splitIndex=false \
+      -c index.sparse=false "$@" -- "$PREVIEW_PREFIX$path"
+  else
+    git -C "$TARGET" "$@" -- "$path"
+  fi
+}
+
+# Git refuses this for a path outside the sparse checkout.
+untrack_sidecar() {
+  quiet_git edit_target_index "$SIDECAR_PATH" rm --cached --quiet --force
+}
+
+start_ignore_preview() {
+  local dir index
+  # Git locks the resolved index, including in linked worktrees and when
+  # .git/index is a symlink. Older Git reports a target-relative path.
+  if ! index="$(git -C "$TARGET" rev-parse --path-format=absolute --git-path index 2>/dev/null)" \
+    || [[ "$index" != /* ]]; then
+    index="$(git -C "$TARGET" rev-parse --git-path index 2>/dev/null)" || return 0
+    [[ "$index" == /* ]] || index="$TARGET/$index"
+  fi
+  # Without a readable index, apply cannot untrack anything either.
+  [[ -f "$index" && -r "$index" ]] || return 0
+  PREVIEW_GIT_DIR="$(git -C "$TARGET" rev-parse --absolute-git-dir)"
+  PREVIEW_PREFIX="$(git -C "$TARGET" rev-parse --show-prefix)"
+  dir="$(mktemp -d)" || error "could not create a directory for the preview index"
+  PREVIEW_DIR="$(cd "$dir" && pwd -P)"
+  trap 'rm -rf -- "$PREVIEW_DIR"' EXIT
+  mkdir "$PREVIEW_DIR/empty"
+  cp -- "$index" "$PREVIEW_DIR/index" || error "could not copy the Git index for the preview"
+
+  # If apply cannot lock the index, keep the sidecar tracked. We may still
+  # need the private index to model a later root .gitignore write.
+  if [[ -e "$index.lock" || -L "$index.lock" || ! -w "${index%/*}" || ! -x "${index%/*}" ]] \
+    || ! quiet_git target_git ls-files --error-unmatch -- "$SIDECAR_PATH"; then
+    return 0
+  fi
+  # Apply writes the sidecar before untracking it. In a sparse checkout, Git
+  # normally clears the skip-worktree flag of a file it finds on disk.
+  if [[ "$(git -C "$TARGET" config --bool core.sparseCheckout)" == true \
+    && "$(git -C "$TARGET" config --bool sparse.expectFilesOutsideOfPatterns)" != true ]]; then
+    quiet_git edit_target_index "$SIDECAR_PATH" update-index --no-skip-worktree || true
+  fi
+  untrack_sidecar || true
+}
+
+# The first rule creates a root file that is missing from disk. Git then stops
+# reading the copy a sparse checkout keeps in the index.
+preview_root_ignore_write() {  # <condition, empty if the rule is certain>
+  local file="$TARGET/.gitignore"
+  if [[ -z "$PREVIEW_DIR" || -e "$file" || -L "$file" ]]; then return 0; fi
+  if quiet_git target_git ls-files --error-unmatch -- .gitignore; then
+    if [[ -n "$1" ]]; then
+      LATER_RULES_CONDITION="$1"
+    else
+      edit_target_index .gitignore update-index --force-remove
+    fi
+  elif [[ "$MISSING_OBJECTS" == true ]]; then
+    LATER_RULES_CONDITION="$FETCH_CONDITION"
+  fi
+}
+
+# Each rule is owned only as a pair with its exact comment (lib/gitignore-rules.sh).
+# Copy installs also probe Git for broader coverage. Dev rules are literal only.
+install_ignore_rule() {  # <rule> <ownership comment> [path to probe]
+  local rule="$1" comment="$2" probe="${3:-}" file="$TARGET/.gitignore"
+  local condition="" separator=""
+  if [[ -f "$file" ]] && grep -qxF "$rule" "$file"; then return 0; fi
+
+  if [[ -n "$probe" ]]; then
+    local status=0
+    target_ignores "$probe" || status=$?
+    # Git cannot look through a link, or read a rule whose object is missing.
+    # Apply probes again once it can, and that answer can also decide whether
+    # the indexed root file still counts for later rules.
+    if [[ -n "$LATER_RULES_CONDITION" ]]; then
+      condition="$LATER_RULES_CONDITION"
+    elif [[ "$status" == 128 && "$DRY_RUN" == true && "$TARGET_IS_LINKED" == true ]]; then
+      condition="the path is not ignored after unlinking"
+    elif [[ "$MISSING_OBJECTS" == true ]]; then
+      condition="$FETCH_CONDITION"
+    elif [[ "$status" == 0 ]]; then
+      return 0
+    fi
+    MISSING_OBJECTS=false
+  fi
+
+  if [[ "$DRY_RUN" == true ]]; then
+    if [[ "$probe" == "$GUARD_ENGINE_BIN_REL" ]]; then
+      condition="loom-guard installs${condition:+ and $condition}"
+    fi
+    GITIGNORE_PREVIEW+="${GITIGNORE_PREVIEW:+ + }$rule entry${condition:+ if $condition}"
+    preview_root_ignore_write "$condition"
+    return 0
+  fi
+
+  if [[ -f "$file" && -s "$file" ]]; then separator=$'\n'; fi
+  printf '%s%s\n%s\n' "$separator" "$comment" "$rule" >>"$file"
+  success "Added $rule to .gitignore"
+}
+
+# Recheck Codex ownership at each write. A foreign skill can appear while
+# the installer waits for confirmation. Dev ignores the enclosing trees.
+install_sidecar_ignore_rules() {
+  [[ "$DEV" != true ]] || return 0
+  install_ignore_rule "$SIDECAR_PATH" \
+    "# Repo Skills machine-local install metadata (absolute source path + timestamp)" "$SIDECAR_PATH"
+  # We never write a Codex sidecar, but an older mirror may have left one.
+  if [[ "$CODEX" == true ]] && ! codex_target_is_foreign; then
+    local codex_sidecar="$CODEX_SKILL_REL/.install-local.json"
+    install_ignore_rule "$codex_sidecar" \
+      "# Repo Skills Codex-side machine-local install metadata (never committed)" "$codex_sidecar"
+  fi
+}
+
+install_binary_ignore_rule() {
+  [[ "$DEV" != true ]] || return 0
+  install_ignore_rule "${GUARD_ENGINE_BIN_REL%/*}/" \
+    "# Repo Skills loom-guard binary (--guard-engine=rust; downloaded, never committed)" "$GUARD_ENGINE_BIN_REL"
+}
+
+install_dev_ignore_rules() {
+  install_ignore_rule ".claude/" \
+    "# Repo Skills dev-mode symlinks (machine-local, do not commit)"
+  # Only our Codex directories are machine-local. Other skills share this root.
+  if [[ "$CODEX" == true ]] && ! codex_target_is_foreign; then
+    install_ignore_rule "$CODEX_SKILL_REL/" \
+      "# Repo Skills dev-mode Codex surface (machine-local, do not commit)"
+    install_ignore_rule "$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/" \
+      "# Repo Skills dev-mode per-command Codex skills (machine-local, do not commit)"
+  fi
+}
+
 echo ""
 info "Repo Skills v$VERSION ($COMMIT) → $TARGET"
 [[ "$DEV" == true ]] && info "Dev mode: symlinking source files (edits are live)"
@@ -1878,7 +2085,11 @@ if [[ "$DRY_RUN" == true ]]; then
   fi
   echo "  $TARGET/.claude/skills/repo/SKILL.md"
   echo "  $TARGET/.claude/skills/repo/install-metadata.json"
-  echo "  $TARGET/.claude/skills/repo/.install-local.json (machine-local, gitignored)"
+  echo "  $TARGET/$SIDECAR_PATH (machine-local, gitignored)"
+  # Dev rules are literal and need no probes.
+  [[ "$DEV" == true ]] || start_ignore_preview
+  if [[ "$MISSING_OBJECTS" == true ]]; then LATER_RULES_CONDITION="$FETCH_CONDITION"; fi
+  install_sidecar_ignore_rules
   if [[ "$GUARD_POLICY" == disabled ]]; then
     echo "  (guard policy: disabled via $GUARD_POLICY_REASON — guard-destructive.sh NOT copied or wired;"
     echo "   install-metadata.json would record \"guardHook\": \"disabled\")"
@@ -1886,8 +2097,10 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "  (guard policy: auto — another destructive-command guard is already wired; guard-destructive.sh skipped)"
   else
     echo "  $TARGET/.claude/skills/repo/hooks/guard-destructive.sh"
-    [[ "$GUARD_ENGINE_BIN" == true ]] \
-      && echo "  $TARGET/$GUARD_ENGINE_BIN_REL (loom-guard $LOOM_GUARD_VERSION, verified against SHA256SUMS; gitignored)"
+    if [[ "$GUARD_ENGINE_BIN" == true ]]; then
+      echo "  $TARGET/$GUARD_ENGINE_BIN_REL (loom-guard $LOOM_GUARD_VERSION, verified against SHA256SUMS; gitignored)"
+      install_binary_ignore_rule
+    fi
   fi
   echo "  $TARGET/.claude/skills/repo/hooks/session-start-handoff.sh"
   echo "  $TARGET/.claude/skills/repo/hooks/guard-agy-bridge.sh"
@@ -1943,10 +2156,15 @@ if [[ "$DRY_RUN" == true ]]; then
   if [[ "$CODEX_MANAGED" != true ]]; then
     clear_agents_wiring
   fi
+  if [[ "$DEV" == true ]]; then install_dev_ignore_rules; fi
+  if [[ -n "$GITIGNORE_PREVIEW" ]]; then
+    echo "  $TARGET/.gitignore ($GITIGNORE_PREVIEW)"
+  fi
   if [[ "$DEV" == true ]]; then
-    echo "  $TARGET/.gitignore (.claude/ entry$([[ "$CODEX" == true ]] && ! codex_target_is_foreign && echo " + $CODEX_SKILL_REL/ entry"); CLAUDE.md skipped in dev mode)"
     if claude_md_has_block; then
       echo "  $TARGET/CLAUDE.md (existing REPO-SKILLS block is orphaned/stale — would offer removal)"
+    else
+      echo "  (CLAUDE.md skipped in dev mode)"
     fi
   elif dest_is_gitignored; then
     if claude_md_has_block; then
@@ -1955,7 +2173,6 @@ if [[ "$DRY_RUN" == true ]]; then
       echo "  $TARGET/CLAUDE.md (skipped — install destination is gitignored)"
     fi
   else
-    echo "  $TARGET/.gitignore (.claude/skills/repo/.install-local.json entry$([[ "$CODEX" == true ]] && ! codex_target_is_foreign && echo " + $CODEX_SKILL_REL/.install-local.json entry"))"
     echo "  $TARGET/CLAUDE.md (marker-bounded REPO-SKILLS block)"
   fi
   if [[ "$CODEX_MANAGED" == true ]]; then
@@ -1965,6 +2182,7 @@ if [[ "$DRY_RUN" == true ]]; then
       clear_agents_md_block
     fi
   fi
+  report_missing_objects
   _dry_run_retired="$(retire_installed_files "$TARGET" true "$CODEX_MANAGED" "$SOURCE_ROOT")"
   if [[ -n "$_dry_run_retired" ]]; then
     echo "Would remove (retired by this tool):"
@@ -2376,7 +2594,7 @@ success "Wrote install-metadata.json"
 # the local source clone; this mirrors the existing .loom/loom-source-path
 # precedent for the identical Loom-self-install problem.
 metadata_sidecar_json "$SOURCE_ROOT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  >"$TARGET/.claude/skills/repo/.install-local.json"
+  >"$TARGET/$SIDECAR_PATH"
 success "Wrote .install-local.json (machine-local, gitignored)"
 
 # A previously-tracked sidecar (pre-split installs, or a repo that accidentally
@@ -2392,12 +2610,11 @@ success "Wrote .install-local.json (machine-local, gitignored)"
 # --error-unmatch` rather than `check-ignore` because tracked-ness and
 # ignored-ness are orthogonal — a tracked file can also match a .gitignore
 # pattern, and check-ignore says nothing about the index.
-SIDECAR_PATH=".claude/skills/repo/.install-local.json"
 if git -C "$TARGET" ls-files --error-unmatch "$SIDECAR_PATH" >/dev/null 2>&1; then
   # --force only overrides git's staged-content safety check; with --cached the
   # working-tree file is never removed either way. Report a failed untracking
   # instead of claiming one that did not happen.
-  if git -C "$TARGET" rm --cached --quiet --force "$SIDECAR_PATH" 2>/dev/null; then
+  if untrack_sidecar; then
     warning "$SIDECAR_PATH was already tracked in git — staged for untracking"
     warning "(git rm --cached). Once you commit and push this, git will DELETE the"
     warning "working-tree copy of this file in every OTHER checkout that pulls the"
@@ -2412,38 +2629,7 @@ if git -C "$TARGET" ls-files --error-unmatch "$SIDECAR_PATH" >/dev/null 2>&1; th
   fi
 fi
 
-# Ensure the sidecar is gitignored on every install. Dev mode ignores the whole
-# .claude/ tree in step 4 below (which already covers the sidecar), so only the
-# copy install needs an explicit entry here. Guard with check-ignore so we skip
-# when the path is already ignored (e.g. destination-gitignored installs), and
-# grep so a re-install never appends a duplicate line.
-if [[ "$DEV" != true ]] \
-  && ! git -C "$TARGET" check-ignore -q .claude/skills/repo/.install-local.json 2>/dev/null; then
-  GITIGNORE="$TARGET/.gitignore"
-  SIDECAR_IGNORE=".claude/skills/repo/.install-local.json"
-  if [[ ! -f "$GITIGNORE" ]] || ! grep -qxF "$SIDECAR_IGNORE" "$GITIGNORE"; then
-    { [[ -f "$GITIGNORE" && -s "$GITIGNORE" ]] && echo ""
-      echo "# Repo Skills machine-local install metadata (absolute source path + timestamp)"
-      echo "$SIDECAR_IGNORE"; } >>"$GITIGNORE"
-    success "Added $SIDECAR_IGNORE to .gitignore"
-  fi
-fi
-
-# The Codex surface never gets a sidecar from this installer (INSTALLER-CONTRACT
-# C6), but a legacy `.agents/` mirror from an older/other writer may hold one. Keep
-# a leftover from being committable. Dev mode ignores .agents/skills/repo/
-# wholesale in step 4, and a foreign skill is not ours to add ignore lines for.
-CODEX_SIDECAR_IGNORE="$CODEX_SKILL_REL/.install-local.json"
-if [[ "$DEV" != true && "$CODEX" == true ]] && ! codex_target_is_foreign \
-  && ! git -C "$TARGET" check-ignore -q "$CODEX_SIDECAR_IGNORE" 2>/dev/null; then
-  GITIGNORE="$TARGET/.gitignore"
-  if [[ ! -f "$GITIGNORE" ]] || ! grep -qxF "$CODEX_SIDECAR_IGNORE" "$GITIGNORE"; then
-    { [[ -f "$GITIGNORE" && -s "$GITIGNORE" ]] && echo ""
-      echo "# Repo Skills Codex-side machine-local install metadata (never committed)"
-      echo "$CODEX_SIDECAR_IGNORE"; } >>"$GITIGNORE"
-    success "Added $CODEX_SIDECAR_IGNORE to .gitignore"
-  fi
-fi
+install_sidecar_ignore_rules
 
 # 3b. Destructive-command guard hook + settings.json wiring.
 # Colocated under the skill's own directory so uninstall's `rm -rf
@@ -2465,20 +2651,11 @@ if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
   success_installed ".claude/skills/repo/hooks/guard-destructive.sh"
   merge_settings_hook
   if [[ "$GUARD_ENGINE_BIN" == true ]]; then
-    if ! guard_engine_install "$TARGET"; then
+    if guard_engine_install "$TARGET"; then
+      install_binary_ignore_rule
+    else
       GUARD_ENGINE_STATUS=1
       warning "Could not install the requested Rust engine. The Bash guard is installed."
-    fi
-    # A machine-local binary, never committed. Dev mode already ignores .claude/.
-    if [[ "$GUARD_ENGINE_STATUS" == 0 && "$DEV" != true ]] && ! git -C "$TARGET" check-ignore -q "$GUARD_ENGINE_BIN_REL" 2>/dev/null; then
-      GITIGNORE="$TARGET/.gitignore"
-      BIN_IGNORE="${GUARD_ENGINE_BIN_REL%/*}/"
-      if [[ ! -f "$GITIGNORE" ]] || ! grep -qxF "$BIN_IGNORE" "$GITIGNORE"; then
-        { [[ -f "$GITIGNORE" && -s "$GITIGNORE" ]] && echo ""
-          echo "# Repo Skills loom-guard binary (--guard-engine=rust; downloaded, never committed)"
-          echo "$BIN_IGNORE"; } >>"$GITIGNORE"
-        success "Added $BIN_IGNORE to .gitignore"
-      fi
     fi
   fi
 elif [[ "$GUARD_POLICY" == disabled ]]; then
@@ -2755,34 +2932,7 @@ fi
 # must not be committed), so instead of advertising it in a committed CLAUDE.md
 # we ensure .claude/ is gitignored and leave CLAUDE.md untouched.
 if [[ "$DEV" == true ]]; then
-  GITIGNORE="$TARGET/.gitignore"
-  if [[ ! -f "$GITIGNORE" ]] || ! grep -qxF '.claude/' "$GITIGNORE"; then
-    { [[ -f "$GITIGNORE" && -s "$GITIGNORE" ]] && echo ""; echo "# Repo Skills dev-mode symlinks (machine-local, do not commit)"; echo ".claude/"; } >>"$GITIGNORE"
-    success "Added .claude/ to .gitignore"
-  fi
-  # The Codex surface is machine-local in dev mode too (it records the source
-  # clone), so it gets the same treatment. Scoped to this
-  # package's own directory rather than all of .agents/skills/, which other tools
-  # and the consumer share.
-  #
-  # Gated on the same ownership check every other Codex write site uses: when
-  # .agents/skills/repo/ is someone else's hand-authored skill we installed
-  # nothing there, so ignoring it would hide THEIR files from git under a
-  # comment claiming a surface we do not own.
-  if [[ "$CODEX" == true ]] && ! codex_target_is_foreign \
-    && { [[ ! -f "$GITIGNORE" ]] || ! grep -qxF "$CODEX_SKILL_REL/" "$GITIGNORE"; }; then
-    { [[ -f "$GITIGNORE" && -s "$GITIGNORE" ]] && echo ""
-      echo "# Repo Skills dev-mode Codex surface (machine-local, do not commit)"
-      echo "$CODEX_SKILL_REL/"; } >>"$GITIGNORE"
-    success "Added $CODEX_SKILL_REL/ to .gitignore"
-  fi
-  if [[ "$CODEX" == true ]] && ! codex_target_is_foreign \
-    && { [[ ! -f "$GITIGNORE" ]] || ! grep -qxF "$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/" "$GITIGNORE"; }; then
-    { [[ -f "$GITIGNORE" && -s "$GITIGNORE" ]] && echo ""
-      echo "# Repo Skills dev-mode per-command Codex skills (machine-local, do not commit)"
-      echo "$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/"; } >>"$GITIGNORE"
-    success "Added $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ to .gitignore"
-  fi
+  install_dev_ignore_rules
   reconcile_orphaned_block
   if [[ "$CODEX_INSTALLED" == true ]]; then clear_agents_md_block; fi
   echo ""

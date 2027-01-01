@@ -308,9 +308,9 @@ table_has_comment() {  # <comment>
     return 1
 }
 
-# Every `# Repo Skills …` line install.sh echoes is a .gitignore comment; a new
-# write whose comment the table lacks would be left behind by the uninstaller.
-INSTALLER_COMMENTS="$(grep -o 'echo "# Repo Skills [^"]*"' "$INSTALL_SH" | sed -e 's/^echo "//' -e 's/"$//')"
+# Each quoted "# Repo Skills …" argument is an ownership comment. A new
+# comment missing from the table would leave its rule behind on uninstall.
+INSTALLER_COMMENTS="$(grep -o '"# Repo Skills [^"]*"' "$INSTALL_SH" | sed -e 's/^"//' -e 's/"$//')"
 N_COMMENTS="$(grep -c . <<< "$INSTALLER_COMMENTS")"
 if [[ "$N_COMMENTS" -ge 6 ]]; then
     ok "install.sh's .gitignore comments were found ($N_COMMENTS)"

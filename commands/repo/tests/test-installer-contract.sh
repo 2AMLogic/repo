@@ -245,6 +245,276 @@ else
 fi
 [[ "$C4_RC" -eq 0 && "$C4_BEFORE" == "$C4_AFTER" && -z "$C4_MISSING" && -z "$C4_EXTRA" && -z "$C4_REPEATED" ]] && C4=yes
 
+# A path comparison cannot see which rules will be appended to an existing
+# .gitignore. Compare the single root listing to the actual additions in order.
+# test-guard-engine.sh covers the successful download with its pinned fixture.
+check_ignore_preview() {  # <target> [install flags...]
+    local target="$1" before lines=0 preview entries="" rule expected=""
+    shift
+    local label="${target##*/}" ignore="$target/.gitignore"
+    local install=(bash "$REPO_ROOT/install.sh" -y --skills=help "$@")
+    [[ ! -f "$ignore" ]] || lines="$(awk 'END { print NR }' "$ignore")"
+    before="$(tree_fingerprint "$target")"
+    preview="$(HOME="$FAKE_HOME" "${install[@]}" --dry-run "$target" 2>&1)"
+    assert_eq "$label: preview succeeds" "0" "$?"
+    assert_eq "$label: preview leaves the target and index intact" "$before" "$(tree_fingerprint "$target")"
+    HOME="$FAKE_HOME" "${install[@]}" "$target" >/dev/null 2>&1 </dev/null
+    assert_eq "$label: apply succeeds" "0" "$?"
+    if [[ -f "$ignore" ]]; then
+        while IFS= read -r rule; do
+            entries+="${entries:+ + }$rule entry"
+        done < <(awk -v n="$lines" 'NR > n && NF && !/^#/' "$ignore")
+    fi
+    [[ -z "$entries" ]] || expected="  $ignore ($entries)"
+    assert_eq "$label: preview lists only the appended rules on one line" \
+        "$expected" "$(grep -F "  $ignore" <<<"$preview")"
+    preview="$(HOME="$FAKE_HOME" "${install[@]}" --dry-run "$target" 2>&1)"
+    assert_eq "$label: repeat preview succeeds" "0" "$?"
+    assert_not_contains "$label: repeat preview omits the root .gitignore" "$preview" "  $ignore"
+}
+
+C4_IGNORE_FAIL="$FAIL"
+C4_COMMAND="$SCRATCH/ignored-command"; new_target "$C4_COMMAND"
+echo '.claude/commands/repo/help.md' >"$C4_COMMAND/.gitignore"
+check_ignore_preview "$C4_COMMAND" --no-codex
+C4_SIDECAR="$SCRATCH/ignored-sidecar"; new_target "$C4_SIDECAR"
+echo '.claude/skills/repo/.install-local.json' >"$C4_SIDECAR/.gitignore"
+check_ignore_preview "$C4_SIDECAR" --no-codex
+C4_DEV="$SCRATCH/partial-dev"; new_target "$C4_DEV"
+printf '%s\n' '.claude/' '.agents/skills/repo/' >"$C4_DEV/.gitignore"
+check_ignore_preview "$C4_DEV" --dev
+# Only Claude's sidecar will be untracked. Git still sees the tracked legacy
+# Codex file even under a broad ignore rule.
+C4_TRACKED="$SCRATCH/tracked-sidecar"; new_target "$C4_TRACKED"
+mkdir -p "$C4_TRACKED/.claude/skills/repo" "$C4_TRACKED/.agents/skills/repo"
+echo '{}' >"$C4_TRACKED/.claude/skills/repo/.install-local.json"
+echo '{}' >"$C4_TRACKED/.agents/skills/repo/.install-local.json"
+git -C "$C4_TRACKED" add .claude/skills/repo/.install-local.json .agents/skills/repo/.install-local.json
+assert_eq "fixture tracks both sidecars" "0" "$?"
+echo '*.json' >"$C4_TRACKED/.gitignore"
+check_ignore_preview "$C4_TRACKED"
+
+C4_SIDECAR_REL=.claude/skills/repo/.install-local.json
+track_ignored_sidecar() {
+    mkdir -p "$1/${C4_SIDECAR_REL%/*}"
+    echo '*.json' >"$1/.gitignore"
+    echo '{}' >"$1/$C4_SIDECAR_REL"
+    git -C "$1" add -f .gitignore "$C4_SIDECAR_REL"
+}
+
+# Refreshing an index can run a clean filter on a file with changed stat
+# data. The log is part of the fingerprint checked before apply.
+C4_FILTER="$SCRATCH/clean-filter"; new_target "$C4_FILTER"
+git -C "$C4_FILTER" config filter.record.clean 'echo %f >>.git/clean.log; cat'
+echo '*.json filter=record' >"$C4_FILTER/.gitattributes"
+track_ignored_sidecar "$C4_FILTER"
+assert_contains "clean-filter: staging runs the filter" "$(cat "$C4_FILTER/.git/clean.log")" "$C4_SIDECAR_REL"
+touch -t 202401010000 "$C4_FILTER/$C4_SIDECAR_REL"
+check_ignore_preview "$C4_FILTER" --no-codex
+
+# Even check-ignore in a fresh repo can launch an external file monitor.
+# Keep the caller's Git config so the preview sees its global ignore rule.
+C4_MONITOR="$SCRATCH/file-monitor"; new_target "$C4_MONITOR"
+echo 'echo called >>.git/monitor.log' >"$C4_MONITOR/.git/monitor.sh"
+git -C "$C4_MONITOR" config core.fsmonitor 'sh .git/monitor.sh'
+echo '*.json' >"$SCRATCH/excludes"
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.excludesFile GIT_CONFIG_VALUE_0="$SCRATCH/excludes" \
+    check_ignore_preview "$C4_MONITOR"
+git -C "$C4_MONITOR" status --short >/dev/null 2>&1
+assert_contains "file-monitor: Git can run the monitor" "$(cat "$C4_MONITOR/.git/monitor.log")" "called"
+
+# The glob covers the sidecar only if Git can lock the real index and
+# untrack it. The installer still appends the literal rule on failure.
+for restriction in locked symlink-locked read-only; do
+    C4_BLOCKED="$SCRATCH/$restriction-index"; new_target "$C4_BLOCKED"
+    track_ignored_sidecar "$C4_BLOCKED"
+    if [[ "$restriction" == locked ]]; then
+        touch "$C4_BLOCKED/.git/index.lock"
+    elif [[ "$restriction" == symlink-locked ]]; then
+        mv "$C4_BLOCKED/.git/index" "$C4_BLOCKED/.git/actual"
+        ln -s actual "$C4_BLOCKED/.git/index"
+        touch "$C4_BLOCKED/.git/actual.lock"
+    else
+        chmod a-w "$C4_BLOCKED/.git"
+        if [[ -w "$C4_BLOCKED/.git" ]]; then
+            chmod u+w "$C4_BLOCKED/.git"
+            skip "read-only-index" "this user can still write to the directory"
+            continue
+        fi
+    fi
+    check_ignore_preview "$C4_BLOCKED" --no-codex
+    if [[ "$restriction" == read-only ]]; then chmod u+w "$C4_BLOCKED/.git"; fi
+    assert_eq "$restriction-index: apply leaves the sidecar tracked" "$C4_SIDECAR_REL" \
+        "$(git -C "$C4_BLOCKED" ls-files -- "$C4_SIDECAR_REL")"
+done
+
+# A target can sit below the worktree root. Untracking must use its prefix.
+C4_PARENT="$SCRATCH/subdir"; new_target "$C4_PARENT"
+track_ignored_sidecar "$C4_PARENT/nested target"
+check_ignore_preview "$C4_PARENT/nested target" --no-codex
+
+# A sparse checkout can leave .claude/.gitignore only in the index. Its rule
+# can negate a root glob or cover the untracked sidecar on its own.
+check_sparse_ignore_preview() {  # <target> <nested rule> [root rule] [tracked]
+    local target="$1" sidecar=.claude/skills/repo/.install-local.json expected="S .claude/.gitignore"
+    new_target "$target"
+    mkdir -p "$target/.claude"
+    echo "$2" >"$target/.claude/.gitignore"
+    if [[ -n "${3:-}" ]]; then echo "$3" >"$target/.gitignore"; fi
+    git -C "$target" add .claude/.gitignore
+    if [[ "${4:-}" == tracked ]]; then
+        mkdir -p "$target/${sidecar%/*}"
+        echo '{}' >"$target/$sidecar"
+        git -C "$target" add -f "$sidecar"
+        expected+=$'\n'"S $sidecar"
+    fi
+    git -C "$target" sparse-checkout set --cone src
+    assert_eq "${target##*/}: .claude files are outside the sparse cone" \
+        "$expected" "$(git -C "$target" ls-files -t .claude)"
+    check_ignore_preview "$target" --no-codex
+}
+check_sparse_ignore_preview "$SCRATCH/sparse-negation" '!*.json' '*.json'
+check_sparse_ignore_preview "$SCRATCH/sparse-ignore" '.install-local.json'
+# Git refuses to untrack a sidecar outside the sparse cone.
+C4_SPARSE="$SCRATCH/sparse-tracked"
+check_sparse_ignore_preview "$C4_SPARSE" '!*.json' '*.json' tracked
+# Apply restored the file on disk. Git can now clear its skip-worktree flag
+# while still refusing to untrack it. Restore just the original root rule.
+if git -C "$C4_SPARSE" sparse-checkout check-rules </dev/null >/dev/null 2>&1; then
+    echo '*.json' >"$C4_SPARSE/.gitignore"
+    check_ignore_preview "$C4_SPARSE" --no-codex
+fi
+
+# A non-cone checkout can include the sidecar while nested rules stay in the
+# index. Git can untrack the sidecar, and those rules still decide the probe.
+check_sparse_untracking_preview() {  # <target> <nested rule> <root rule>
+    local target="$1"
+    new_target "$target"
+    mkdir -p "$target/${C4_SIDECAR_REL%/*}"
+    echo "$2" >"$target/.claude/.gitignore"
+    echo "$3" >"$target/.gitignore"
+    echo '{}' >"$target/$C4_SIDECAR_REL"
+    git -C "$target" add -f .gitignore .claude
+    git -C "$target" sparse-checkout set --no-cone /.gitignore "/$C4_SIDECAR_REL"
+    assert_eq "${target##*/}: only the nested rules are outside the checkout" \
+        "S .claude/.gitignore"$'\n'"H $C4_SIDECAR_REL" "$(git -C "$target" ls-files -t .claude)"
+    check_ignore_preview "$target" --no-codex
+    assert_eq "${target##*/}: apply untracks the sidecar" "" "$(git -C "$target" ls-files "$C4_SIDECAR_REL")"
+}
+check_sparse_untracking_preview "$SCRATCH/sparse-untrack-negation" '!*.json' '*.json'
+check_sparse_untracking_preview "$SCRATCH/sparse-untrack-ignore" '.install-local.json' '# no rules'
+
+# The patterns now select a tracked sidecar that is still missing from disk and
+# flagged as skipped. Git normally clears the flag when apply writes the file,
+# unless configured to expect files outside the sparse patterns.
+for expect_files in false true; do
+    C4_STALE="$SCRATCH/sparse-stale-flag-$expect_files"; new_target "$C4_STALE"
+    track_ignored_sidecar "$C4_STALE"
+    git -C "$C4_STALE" sparse-checkout set --no-cone /.gitignore
+    git -C "$C4_STALE" config sparse.expectFilesOutsideOfPatterns "$expect_files"
+    echo "/$C4_SIDECAR_REL" >>"$C4_STALE/.git/info/sparse-checkout"
+    assert_eq "sparse-stale-flag-$expect_files: the sidecar is only in the index" \
+        "S $C4_SIDECAR_REL" "$(git -C "$C4_STALE" ls-files -t .claude)"
+    check_ignore_preview "$C4_STALE" --no-codex
+done
+
+# The first appended rule creates a root file that was only in the index. Git
+# then stops reading the indexed copy, so its rules cannot cover later probes.
+C4_ROOT="$SCRATCH/sparse-root"; new_target "$C4_ROOT"
+mkdir -p "$C4_ROOT/src"
+echo doc >"$C4_ROOT/src/doc.md"
+echo '/.agents/skills/repo/.install-local.json' >"$C4_ROOT/.gitignore"
+git -C "$C4_ROOT" add .gitignore src
+git -C "$C4_ROOT" sparse-checkout set --no-cone /src/
+assert_eq "sparse-root: the root .gitignore is only in the index" \
+    "S .gitignore" "$(git -C "$C4_ROOT" ls-files -t .gitignore)"
+# An unrelated file newer than the index can be filtered on every rewrite,
+# including the one that drops the indexed root rule.
+git -C "$C4_ROOT" config filter.record.clean 'echo %f >>.git/clean.log; cat'
+echo '*.md filter=record' >"$C4_ROOT/src/.gitattributes"
+touch -t 203701010000 "$C4_ROOT/src/doc.md"
+git -C "$C4_ROOT" add src
+assert_contains "sparse-root: staging runs the filter" "$(cat "$C4_ROOT/.git/clean.log")" "src/doc.md"
+check_ignore_preview "$C4_ROOT"
+
+# The installer accepts any .git directory, including one Git cannot read.
+C4_BAD_GIT="$SCRATCH/unusable-git"; mkdir -p "$C4_BAD_GIT/.git"
+check_ignore_preview "$C4_BAD_GIT"
+
+# Without a readable index apply cannot untrack the sidecar, but still adds its
+# rule. The preview must list that rule instead of failing to copy the index.
+C4_UNREADABLE="$SCRATCH/unreadable-index"; new_target "$C4_UNREADABLE"
+track_ignored_sidecar "$C4_UNREADABLE"
+chmod 000 "$C4_UNREADABLE/.git/index"
+if [[ -r "$C4_UNREADABLE/.git/index" ]]; then
+    skip "unreadable-index" "this user can still read the file"
+else
+    C4_PLAN="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --skills=help --no-codex --dry-run "$C4_UNREADABLE" 2>&1)"
+    assert_eq "unreadable-index: preview succeeds" "0" "$?"
+    assert_contains "unreadable-index: preview lists the sidecar rule" "$C4_PLAN" \
+        "  $C4_UNREADABLE/.gitignore ($C4_SIDECAR_REL entry)"
+fi
+chmod 644 "$C4_UNREADABLE/.git/index"
+
+# In a sparse partial clone, an ignore file can be missing from both the
+# worktree and the object store. Git would fetch it to answer a probe, which
+# writes a pack into the consumer. The preview must leave the rule open instead.
+FETCH_CONDITION="if the path is not ignored after fetching missing Git objects"
+partial_clone() {  # <target> <ignore file> <its rule>
+    local origin="$1-origin"
+    new_target "$origin"
+    mkdir -p "$origin/src" "$(dirname "$origin/$2")"
+    echo doc >"$origin/src/doc.md"
+    echo "$3" >"$origin/$2"
+    git -C "$origin" add -f src "$2"
+    git -C "$origin" -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
+    git -C "$origin" config uploadpack.allowFilter true
+    git clone -q --no-checkout --filter=blob:none "file://$origin" "$1" 2>/dev/null
+    git -C "$1" sparse-checkout set --no-cone /src/
+    git -C "$1" checkout -q 2>/dev/null
+    assert_eq "${1##*/}: $2 is only in the index" "S $2" "$(git -C "$1" ls-files -t -- "$2")"
+    assert_contains "${1##*/}: its object is missing" \
+        "$(git -C "$1" rev-list --objects --missing=print HEAD)" "?$(git -C "$origin" rev-parse "HEAD:$2")"
+}
+check_partial_preview() {  # <target> <expected root entries> [install flags...]
+    local target="$1" expected="$2" before
+    shift 2
+    before="$(tree_fingerprint "$target")"
+    C4_PLAN="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --skills=help "$@" --dry-run "$target" 2>&1)"
+    assert_eq "${target##*/}: preview succeeds" "0" "$?"
+    assert_eq "${target##*/}: preview fetches nothing into the target" "$before" "$(tree_fingerprint "$target")"
+    assert_eq "${target##*/}: only the unanswered rules are conditional" \
+        "  $target/.gitignore ($expected)" "$(grep -F "  $target/.gitignore" <<<"$C4_PLAN")"
+}
+C4_CODEX_SIDECAR=.agents/skills/repo/.install-local.json
+C4_PARTIAL="$SCRATCH/partial-claude"
+partial_clone "$C4_PARTIAL" .claude/skills/.gitignore '*.json'
+check_partial_preview "$C4_PARTIAL" "$C4_SIDECAR_REL entry $FETCH_CONDITION" --no-codex
+# Apply may fetch. Here the fetched rule covers the sidecar.
+HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --skills=help --no-codex "$C4_PARTIAL" >/dev/null 2>&1 </dev/null
+assert_eq "partial-claude: apply succeeds" "0" "$?"
+if [[ ! -e "$C4_PARTIAL/.gitignore" ]]; then ok "partial-claude: apply adds no root rule"; else no "partial-claude: apply adds no root rule" "$(cat "$C4_PARTIAL/.gitignore")"; fi
+
+partial_clone "$SCRATCH/partial-codex" .agents/skills/.gitignore '*.json'
+check_partial_preview "$SCRATCH/partial-codex" \
+    "$C4_SIDECAR_REL entry + $C4_CODEX_SIDECAR entry $FETCH_CONDITION"
+partial_clone "$SCRATCH/partial-binary" .claude/skills/repo/bin/.gitignore loom-guard
+check_partial_preview "$SCRATCH/partial-binary" \
+    "$C4_SIDECAR_REL entry + .claude/skills/repo/bin/ entry if loom-guard installs and ${FETCH_CONDITION#if }" \
+    --no-codex --guard-engine=rust
+# Whether Claude's rule replaces the indexed root file also decides Codex's.
+partial_clone "$SCRATCH/partial-root" .gitignore "/$C4_CODEX_SIDECAR"
+check_partial_preview "$SCRATCH/partial-root" \
+    "$C4_SIDECAR_REL entry $FETCH_CONDITION + $C4_CODEX_SIDECAR entry $FETCH_CONDITION"
+# The CLAUDE.md line depends on the same kind of probe, so the preview says so.
+partial_clone "$SCRATCH/partial-pointer" .claude/commands/.gitignore '*.md'
+check_partial_preview "$SCRATCH/partial-pointer" "$C4_SIDECAR_REL entry" --no-codex
+assert_contains "partial-pointer: preview says the CLAUDE.md line may change" "$C4_PLAN" "this partial clone lacks some .gitignore data"
+
+C4_DISABLED="$SCRATCH/disabled-guard"; new_target "$C4_DISABLED"
+check_ignore_preview "$C4_DISABLED" --no-guard --guard-engine=rust
+[[ "$FAIL" == "$C4_IGNORE_FAIL" ]] || C4=no
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- C3: -y completes with no TTY --"

@@ -441,9 +441,17 @@ else
     STUB_INSTALL_SH="$STUB_SRC/install.sh"
 
     T1="$(new_repo install-ok)"
+    git_fixture_harden "$T1"
+    PLAN1="$(REPO_LOOM_GUARD_RELEASE_BASE="file://$REL" bash "$STUB_INSTALL_SH" -y --no-codex --guard-engine=rust --dry-run "$T1" 2>&1)"
+    assert_eq "install: Rust preview succeeds" "0" "$?"
     OUT1="$(REPO_LOOM_GUARD_RELEASE_BASE="file://$REL" bash "$STUB_INSTALL_SH" -y --no-codex --guard-engine=rust "$T1" 2>&1)"
     RC1=$?
     assert_eq "install: exits 0" "0" "$RC1"
+    assert_eq "install: preview lists both additions once, in write order" \
+        "  $T1/.gitignore (.claude/skills/repo/.install-local.json entry + .claude/skills/repo/bin/ entry if loom-guard installs)" \
+        "$(grep -F "  $T1/.gitignore" <<<"$PLAN1")"
+    assert_eq "install: verified download adds the two previewed rules" \
+        $'.claude/skills/repo/.install-local.json\n.claude/skills/repo/bin/' "$(grep -Ev '^(#|$)' "$T1/.gitignore")"
     BIN1="$T1/.claude/skills/repo/bin/loom-guard"
     if [[ -x "$BIN1" ]] && cmp -s "$BIN1" "$REL/stage/loom-guard"; then
         ok "install: verified binary at .claude/skills/repo/bin/loom-guard"
@@ -478,6 +486,27 @@ else
     assert_eq "fresh install, download unavailable: Rust request fails" "1" "$?"
     assert_contains "fresh install, download unavailable: explains the fallback" "$OUT9" "The Bash guard is installed"
     assert_bash_install "fresh install, download unavailable" "$T9"
+    assert_not_contains "failed download: no binary directory rule" "$(cat "$T9/.gitignore")" '.claude/skills/repo/bin/'
+
+    # A sparse checkout keeps the root .gitignore only in the index. The
+    # sidecar rule creates the file on disk, so Git drops the indexed rule.
+    T_SPARSE="$(new_repo install-sparse-root)"
+    git_fixture_harden "$T_SPARSE"
+    mkdir -p "$T_SPARSE/src"
+    echo doc >"$T_SPARSE/src/doc.md"
+    echo '/.claude/skills/repo/bin/' >"$T_SPARSE/.gitignore"
+    git -C "$T_SPARSE" add .gitignore src
+    git -C "$T_SPARSE" sparse-checkout set --no-cone /src/
+    assert_eq "sparse root: the .gitignore is only in the index" "S .gitignore" "$(git -C "$T_SPARSE" ls-files -t .gitignore)"
+    PLAN_SPARSE="$(REPO_LOOM_GUARD_RELEASE_BASE="file://$REL" bash "$STUB_INSTALL_SH" -y --no-codex --guard-engine=rust --dry-run "$T_SPARSE" 2>&1)"
+    assert_eq "sparse root: preview succeeds" "0" "$?"
+    REPO_LOOM_GUARD_RELEASE_BASE="file://$REL" bash "$STUB_INSTALL_SH" -y --no-codex --guard-engine=rust "$T_SPARSE" >/dev/null 2>&1
+    assert_eq "sparse root: install exits 0" "0" "$?"
+    assert_eq "sparse root: preview lists the binary rule" \
+        "  $T_SPARSE/.gitignore (.claude/skills/repo/.install-local.json entry + .claude/skills/repo/bin/ entry if loom-guard installs)" \
+        "$(grep -F "  $T_SPARSE/.gitignore" <<<"$PLAN_SPARSE")"
+    assert_eq "sparse root: install adds both rules" \
+        $'.claude/skills/repo/.install-local.json\n.claude/skills/repo/bin/' "$(grep -Ev '^(#|$)' "$T_SPARSE/.gitignore")"
 
     T2="$(new_repo install-mismatch)"
     cp "$REL/SHA256SUMS" "$SCRATCH/SHA256SUMS.good"
