@@ -2063,6 +2063,10 @@ replace_payload_link() (  # <source-abs> <dest-abs> <label> [mode]
 # Call it in the current shell, never in `$(...)` or a pipeline:
 # resync_ignore_is_pinned() records the match for the dead-pin report, and a
 # subshell would drop it.
+#
+# The closing `return 0` is load-bearing. Callers use this as a condition, where
+# errexit is off, so without it a message that fails to print (closed pipe, full
+# disk) would answer "not pinned" and the caller would overwrite the file.
 honor_pin() {
   resync_ignore_is_pinned "$1" || return 1
   if [[ -e "$TARGET/$1" || -L "$TARGET/$1" ]]; then
@@ -2071,6 +2075,7 @@ honor_pin() {
     warning "Pinned (repo-owned) but absent: $1 — nothing provides this file now;"
     warning "remove the entry from $(resync_ignore_pin_lists_txt "$TARGET") if you want the shipped copy back."
   fi
+  return 0
 }
 
 install_file() {  # <source-abs> <dest-abs> <label> [mode for a staged replacement]

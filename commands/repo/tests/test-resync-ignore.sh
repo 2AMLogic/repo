@@ -102,6 +102,29 @@ do_install() {  # <source> <target> [extra install.sh args...]
     IN_RC=$?
 }
 
+# do_install, with every pin report failing to print: an exported `echo` fails on
+# the lines honor_pin() prints and passes everything else through. That is what a
+# full disk or a closed pipe does to the real one, made deterministic and without
+# /dev/full, which macOS lacks. Each refused line goes to <log>, so a case can
+# show that the failure it depends on did happen.
+do_install_pin_report_fails() {  # <source> <target> <log> [extra install.sh args...]
+    local src="$1" tgt="$2" log="$3"; shift 3
+    : >"$log"
+    IN_OUT="$(
+        # shellcheck disable=SC2317  # called by install.sh, through export -f
+        echo() {
+            if [[ "$*" == *"Pinned (repo-owned"* || "$*" == *"if you want the shipped copy back."* ]]; then
+                printf '%s\n' "$*" >>"$PIN_REPORT_LOG"
+                return 1
+            fi
+            builtin echo "$@"
+        }
+        export -f echo
+        cd "$tgt" && PIN_REPORT_LOG="$log" HOME="$FAKE_HOME" bash "$src/install.sh" -y "$@" "$tgt" 2>&1
+    )"
+    IN_RC=$?
+}
+
 RS_OUT=""; RS_RC=0
 run_resync() {  # <target> [args...] — cwd = target, as a consumer would run it
     local tgt="$1"; shift
@@ -577,6 +600,61 @@ if [[ -f "$T10M/$CODEX_HELP" ]]; then
     ok "the skill nobody claimed is written"
 else
     no "the skill nobody claimed is written"
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "10b. A pin report that cannot be printed never costs the pinned file (repo#1662)"
+# ---------------------------------------------------------------------------
+# honor_pin() is called as a condition, so its exit status IS the write decision,
+# and bash ignores errexit inside it. If it ended on the status of its last
+# message, one failed write to stdout would read as "not pinned", and the
+# installer would render over the consumer's edit. All three callers are covered:
+# install_file(), the Codex router and a per-command skill. Each is tried with an
+# edited file, which must keep its bytes, and with an absent one, which must stay
+# absent.
+T10F="$SCRATCH/t10f"; new_target "$T10F"
+T10F_LOG="$SCRATCH/t10f-pin-report.log"
+do_install "$SRC" "$T10F" --skills=scrub
+assert_eq "the baseline install exits 0" "0" "$IN_RC"
+mkdir -p "$T10F/.repo"
+printf '%s\n' "$SCRUB_DST" "$CODEX_ROUTER" "$CODEX_SCRUB" >"$T10F/$REPO_IGNORE_REL"
+for rel in "$SCRUB_DST" "$CODEX_ROUTER" "$CODEX_SCRUB"; do
+    customize "$T10F/$rel"
+done
+T10F_BEFORE="$(cd "$T10F" && cksum "$SCRUB_DST" "$CODEX_ROUTER" "$CODEX_SCRUB")"
+do_install_pin_report_fails "$SRC" "$T10F" "$T10F_LOG" --skills=scrub
+assert_eq "the reinstall runs to the end" "0" "$IN_RC"
+for rel in "$SCRUB_DST" "$CODEX_ROUTER" "$CODEX_SCRUB"; do
+    assert_eq "the report for the edited $rel did fail (precondition)" "1" \
+        "$(grep -cF "Pinned (repo-owned, left alone): $rel" "$T10F_LOG")"
+    if has_local_mark "$T10F/$rel"; then
+        ok "the edited $rel survives its failed report"
+    else
+        no "the edited $rel survives its failed report"
+    fi
+done
+assert_eq "all three edited files are byte-identical" "$T10F_BEFORE" \
+    "$(cd "$T10F" && cksum "$SCRUB_DST" "$CODEX_ROUTER" "$CODEX_SCRUB")"
+
+T10G="$SCRATCH/t10g"; new_target "$T10G"
+mkdir -p "$T10G/.repo"
+cp "$T10F/$REPO_IGNORE_REL" "$T10G/$REPO_IGNORE_REL"
+do_install_pin_report_fails "$SRC" "$T10G" "$T10F_LOG" --skills=scrub
+assert_eq "a first install runs to the end" "0" "$IN_RC"
+assert_eq "the closing line of all three absent reports did fail (precondition)" "3" \
+    "$(grep -cF "if you want the shipped copy back." "$T10F_LOG")"
+for rel in "$SCRUB_DST" "$CODEX_ROUTER" "$CODEX_SCRUB"; do
+    if [[ ! -e "$T10G/$rel" && ! -L "$T10G/$rel" ]]; then
+        ok "the absent $rel stays absent after its failed report"
+    else
+        no "the absent $rel stays absent after its failed report"
+    fi
+done
+if [[ -f "$T10G/$CODEX_HELP" ]]; then
+    ok "an unpinned command skill is still installed (positive control)"
+else
+    no "an unpinned command skill is still installed (positive control)"
 fi
 
 # ---------------------------------------------------------------------------
