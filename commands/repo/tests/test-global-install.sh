@@ -17,6 +17,9 @@
 #   - a second run changes nothing;
 #   - skills and manifest entries the user already had are left alone, on
 #     install and on uninstall, and the home comes back as it was seeded;
+#   - a skills.json edited while a confirmation prompt is up is never written
+#     from the plan listed before the edit: the run stops before its first
+#     write, on install and on uninstall;
 #   - moving the channel surfaces new commands with no re-run;
 #   - the docs state the two things an operator must know (Claude Code's
 #     precedence, and the commands whose repo-relative paths do not resolve in
@@ -152,6 +155,68 @@ n_repo_skills() {  # <codex-skills-dir> — how many of its entries are the umbr
 }
 manifest_entries() {  # <home> — the skills.json "entries", compact, one per line
     jq -c '.entries // [] | .[]' "$1/.gemini/config/skills.json" 2>/dev/null
+}
+# A prompt answered by hand (repo#1702). install.sh --global refuses to ask on
+# a stdin that is no terminal, and the `read -p` of uninstall.sh --global shows
+# its prompt only on one, so prompt_open runs the script on a pseudo-terminal
+# and returns once "Proceed?" is on it. The plan is listed by then and nothing
+# is written yet: the one point where a user can change the home under a plan.
+# prompt_answer types the reply and collects the run.
+PROMPT_N=0; PROMPT_DIR=""; PROMPT_PID=""
+prompt_open() {  # <home> <script> [args...] — runs from $WORKSPACE; 0 once the script asks to proceed
+    local home="$1"; shift
+    PROMPT_N=$((PROMPT_N + 1))
+    PROMPT_DIR="$SCRATCH/prompt-$PROMPT_N"
+    mkdir -p "$PROMPT_DIR"
+    (cd "$WORKSPACE" && HOME="$home" exec python3 - "$PROMPT_DIR" bash "$@" <<'PY'
+import os, pty, select, signal, sys, time
+
+state, argv = sys.argv[1], sys.argv[2:]
+pid, tty = pty.fork()
+if pid == 0:
+    os.execvp(argv[0], argv)
+out, deadline = b"", time.time() + 120
+
+def more():  # take what the terminal holds; False once the script has closed it, or at the deadline
+    global out
+    if not select.select([tty], [], [], max(0.0, deadline - time.time()))[0]:
+        return False
+    try:
+        chunk = os.read(tty, 65536)
+    except OSError:  # how Linux reports a terminal the script has closed
+        return False
+    out += chunk
+    return bool(chunk)
+
+while b"Proceed?" not in out and more():
+    pass
+if b"Proceed?" in out:
+    open(os.path.join(state, "asked"), "w").close()
+    reply = os.path.join(state, "reply")
+    while not os.path.exists(reply) and time.time() < deadline:
+        time.sleep(0.05)
+    if os.path.exists(reply):
+        with open(reply, "rb") as f:
+            os.write(tty, f.read())
+    while more():
+        pass
+if time.time() >= deadline:
+    os.kill(pid, signal.SIGKILL)
+status = os.waitpid(pid, 0)[1]
+with open(os.path.join(state, "out"), "wb") as f:
+    f.write(out.replace(b"\r\n", b"\n"))
+sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)
+PY
+    ) &
+    PROMPT_PID=$!
+    while [[ ! -e "$PROMPT_DIR/asked" ]] && kill -0 "$PROMPT_PID" 2>/dev/null; do sleep 0.1; done
+    [[ -e "$PROMPT_DIR/asked" ]]
+}
+prompt_answer() {  # <reply> — type it at the prompt prompt_open left up; output in G_OUT, status in G_RC
+    printf '%s\n' "$1" >"$PROMPT_DIR/reply.new" && mv "$PROMPT_DIR/reply.new" "$PROMPT_DIR/reply"
+    wait "$PROMPT_PID"
+    G_RC=$?
+    G_OUT="$(cat "$PROMPT_DIR/out" 2>/dev/null)"
 }
 receipt_field() {  # <home> <jq filter> — a field of the home's ownership receipt
     jq -r "$2" "$1/.config/repo-skills/global-install.json" 2>/dev/null
@@ -534,6 +599,119 @@ assert_contains "the directory's path is listed under it" "$G_OUT" "
 assert_contains "the symlink's path is listed under it" "$G_OUT" "
   $H_R/.claude/commands/repo"
 assert_eq "the installer's own link beside them is still removed" "absent" "$(state_of "$H_R/.gemini/config/skills/repo")"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- skills.json edited while a prompt is up: the plan listed before the edit is not applied --"
+# Both scripts read skills.json, list a plan from it and ask. What the user adds
+# to the file while the prompt is up is not in that plan: a "y" that applied it
+# would write the older file back, or delete the newer one (repo#1702). The run
+# has to stop before its first write and leave the home as the edit left it.
+late_edit() {  # <home> — the user's edit at a prompt: an entry of their own at the channel's path, and a field
+    local f="$1/.gemini/config/skills.json" edited
+    edited="$(jq --arg path "$CHANNEL/codex-skills" \
+        '.entries += [{path: $path, exclude: ["mine"]}] | .added_during_prompt = true' "$f")" || return 1
+    printf '%s\n' "$edited" >"$f"
+}
+EDITED=""   # fingerprint of the home right after late_edit, taken while the prompt is still up
+kept_as_edited() {  # <label> <home> — the run stopped, and the home is $EDITED; its parts are named as well
+    local label="$1" home="$2"
+    assert_eq "$label: the run stops (exit 1)" "1" "$G_RC"
+    assert_contains "$label: it names the skills.json that changed" "$G_OUT" \
+        "$home/.gemini/config/skills.json changed after the plan above was made from it"
+    assert_contains "$label: it says to re-run" "$G_OUT" "Re-run to get a plan for the file as it is now"
+    assert_eq "$label: the home is exactly as the edit left it" "$EDITED" "$(fingerprint "$home")"
+    assert_eq "$label: the entry added at the prompt is there, beside the installer's" \
+        "{\"path\":\"$CHANNEL/codex-skills\",\"exclude\":[\"references\"]}
+{\"path\":\"$CHANNEL/codex-skills\",\"exclude\":[\"mine\"]}" "$(manifest_entries "$home")"
+    assert_eq "$label: the field added at the prompt is there" "true" \
+        "$(jq -r '.added_during_prompt' "$home/.gemini/config/skills.json" 2>/dev/null)"
+    assert_eq "$label: the links still point at stable" "symlink $CHANNEL/commands/repo" "$(state_of "$home/.claude/commands/repo")"
+    assert_eq "$label: the receipt still records stable" "stable $CHANNEL/codex-skills" \
+        "$(receipt_field "$home" '"\(.channel) \(.manifest_entry_path)"')"
+}
+
+# uninstall.sh --global, where the plan is to remove a skills.json the installer created
+H_L="$SCRATCH/h-late-uninstall"; mkdir -p "$H_L"
+ginstall "$H_L" -y
+BEFORE="$(fingerprint "$H_L")"
+prompt_open "$H_L" "$UNINSTALL_SH" --global
+prompt_answer n
+assert_contains "uninstall.sh --global on a terminal lists its plan and asks" "$G_OUT" "Proceed? [y/N]"
+assert_eq "answering n exits 0" "0" "$G_RC"
+assert_contains "and cancels" "$G_OUT" "Uninstall cancelled"
+assert_eq "and leaves the home as it was" "$BEFORE" "$(fingerprint "$H_L")"
+prompt_open "$H_L" "$UNINSTALL_SH" --global
+late_edit "$H_L"
+EDITED="$(fingerprint "$H_L")"
+prompt_answer y
+assert_contains "the plan listed before the edit is to remove skills.json" "$G_OUT" \
+    "$H_L/.gemini/config/skills.json (created by install.sh --global and empty without the Repo Skills entry)"
+kept_as_edited "y on an uninstall plan that removes skills.json" "$H_L"
+prompt_open "$H_L" "$UNINSTALL_SH" --global
+prompt_answer y
+assert_eq "the re-run, with nothing changed at its prompt, uninstalls on y (exit 0)" "0" "$G_RC"
+assert_contains "its plan keeps skills.json, for what was added to it" "$G_OUT" \
+    "$H_L/.gemini/config/skills.json: the entry for $CHANNEL/codex-skills (other entries and fields stay)"
+assert_eq "the field added at the earlier prompt outlives the uninstall" "true" \
+    "$(jq -r '.added_during_prompt' "$H_L/.gemini/config/skills.json" 2>/dev/null)"
+assert_eq "the links are gone" "absent" "$(state_of "$H_L/.claude/commands/repo")"
+assert_eq "and so is the receipt" "absent" "$(state_of "$H_L/.config/repo-skills/global-install.json")"
+
+# uninstall.sh --global, where the plan is to rewrite a skills.json the user already had
+H_L="$SCRATCH/h-late-uninstall-rewrite"; mkdir -p "$H_L/.gemini/config"
+printf '%s\n' '{"initial": "kept"}' >"$H_L/.gemini/config/skills.json"
+ginstall "$H_L" -y
+prompt_open "$H_L" "$UNINSTALL_SH" --global
+late_edit "$H_L"
+EDITED="$(fingerprint "$H_L")"
+prompt_answer y
+assert_contains "the plan listed before the edit is to rewrite skills.json without the entry" "$G_OUT" \
+    "$H_L/.gemini/config/skills.json: the entry for $CHANNEL/codex-skills (other entries and fields stay)"
+kept_as_edited "y on an uninstall plan that rewrites skills.json" "$H_L"
+guninstall "$H_L" -y
+assert_eq "the re-run with -y uninstalls (exit 0)" "0" "$G_RC"
+assert_eq "and keeps the field from before the install and the one added at the prompt" "kept true" \
+    "$(jq -r '"\(.initial) \(.added_during_prompt)"' "$H_L/.gemini/config/skills.json" 2>/dev/null)"
+
+# install.sh --global --link=canary over a stable install
+H_L="$SCRATCH/h-late-switch"; mkdir -p "$H_L"
+ginstall "$H_L" -y
+BEFORE="$(fingerprint "$H_L")"
+prompt_open "$H_L" "$INSTALL_SH" --global --root "$ROOT" --link=canary
+prompt_answer n
+assert_contains "install.sh --global --link=canary on a terminal lists its plan and asks" "$G_OUT" "Proceed? [Y/n]"
+assert_eq "answering n exits 0" "0" "$G_RC"
+assert_contains "and cancels" "$G_OUT" "Installation cancelled"
+assert_eq "and leaves the home as it was" "$BEFORE" "$(fingerprint "$H_L")"
+prompt_open "$H_L" "$INSTALL_SH" --global --root "$ROOT" --link=canary
+late_edit "$H_L"
+EDITED="$(fingerprint "$H_L")"
+prompt_answer y
+assert_contains "the plan listed before the edit is to replace the stable entry with canary's" "$G_OUT" \
+    "(replace the entry for $CHANNEL/codex-skills with $ROOT/repo/canary/codex-skills)"
+kept_as_edited "y on a stale switch to canary" "$H_L"
+prompt_open "$H_L" "$INSTALL_SH" --global --root "$ROOT" --link=canary
+prompt_answer y
+assert_eq "the re-run, with nothing changed at its prompt, switches on y (exit 0)" "0" "$G_RC"
+assert_eq "the links now point at canary" "symlink $ROOT/repo/canary/commands/repo" "$(state_of "$H_L/.claude/commands/repo")"
+assert_eq "the receipt records canary" "canary $ROOT/repo/canary/codex-skills" \
+    "$(receipt_field "$H_L" '"\(.channel) \(.manifest_entry_path)"')"
+assert_contains "canary is registered in skills.json" "$(manifest_entries "$H_L")" \
+    "{\"path\":\"$ROOT/repo/canary/codex-skills\",\"exclude\":[\"references\"]}"
+assert_eq "the field added at the earlier prompt outlives the switch" "true" \
+    "$(jq -r '.added_during_prompt' "$H_L/.gemini/config/skills.json" 2>/dev/null)"
+
+# A first install: the plan is to create skills.json, and the user creates one first.
+H_L="$SCRATCH/h-late-first"; mkdir -p "$H_L"
+prompt_open "$H_L" "$INSTALL_SH" --global --root "$ROOT"
+mkdir -p "$H_L/.gemini/config"
+printf '%s\n' '{"mine": true}' >"$H_L/.gemini/config/skills.json"
+EDITED="$(fingerprint "$H_L")"
+prompt_answer y
+assert_eq "a skills.json created while a first install asks: the run stops (exit 1)" "1" "$G_RC"
+assert_contains "it names the file" "$G_OUT" "$H_L/.gemini/config/skills.json changed after the plan above was made from it"
+assert_eq "and leaves the home holding only what the user created" "$EDITED" "$(fingerprint "$H_L")"
 
 # ---------------------------------------------------------------------------
 echo ""

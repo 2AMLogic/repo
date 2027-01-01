@@ -191,6 +191,33 @@ global_json_read_object() {
   jq -e -cs 'select(length == 1 and (.[0] | type == "object")) | .[0]' "$1" 2>/dev/null
 }
 
+# global_manifest_state <file> — everything a plan reads of the Antigravity
+# skills manifest, as one string: "absent", "symlink", "not-a-file",
+# "not-an-object" (a regular file that does not hold one JSON object) or
+# "object <that object, compact>". A run plans from this string alone, so
+# reading it again tells whether the plan still describes the file.
+global_manifest_state() {
+  local object
+  if [[ -L "$1" ]]; then echo "symlink"
+  elif [[ ! -e "$1" ]]; then echo "absent"
+  elif [[ ! -f "$1" ]]; then echo "not-a-file"
+  elif object="$(global_json_read_object "$1")"; then printf 'object %s\n' "$object"
+  else echo "not-an-object"
+  fi
+  return 0
+}
+
+# global_manifest_recheck <file> <state-the-plan-read> <written|removed> — the
+# step between the confirmation and a run's first write (repo#1702). The plan
+# was made from the manifest as it read before the prompt; a file edited,
+# created or removed while the prompt was up is not in it, and applying the
+# plan would put the older file back, or delete the newer one. So a manifest
+# that reads differently now stops the run with the home as it is.
+global_manifest_recheck() {
+  if [[ "$(global_manifest_state "$1")" == "$2" ]]; then return 0; fi
+  error "$1 changed after the plan above was made from it, so that plan was not applied. Nothing was $3: the file, the links and the receipt are as they were left. Re-run to get a plan for the file as it is now"
+}
+
 # global_home_rel_ok <home-relative-path> — names something inside the home
 # directory: not absolute, and no ".." to walk out of it.
 global_home_rel_ok() {
@@ -411,6 +438,7 @@ GLOBAL_CHANNEL_HOME=""         # <link-root>/repo/<channel>
 GLOBAL_PLAN=""                 # "<action>TAB<absolute-path>TAB<target>TAB<note>" per line
 GLOBAL_FOREIGN=""              # "<absolute-path>TAB<description>" per line
 GLOBAL_NOTES=""                # one line per skipped surface
+GLOBAL_MANIFEST_STATE=""       # global_manifest_state, as the plan read it
 GLOBAL_MANIFEST_CURRENT=""     # the manifest as it is (compact), "" when absent
 GLOBAL_MANIFEST_EXISTS=false   # the manifest file is there
 GLOBAL_MANIFEST_UPDATED=""     # what it should be (compact)
@@ -423,17 +451,19 @@ global_manifest_current() {
   local f="$1"
   GLOBAL_MANIFEST_CURRENT=""
   GLOBAL_MANIFEST_EXISTS=false
-  if [[ ! -e "$f" && ! -L "$f" ]]; then return 0; fi
+  GLOBAL_MANIFEST_STATE="$(global_manifest_state "$f")"
+  if [[ "$GLOBAL_MANIFEST_STATE" == absent ]]; then return 0; fi
   GLOBAL_MANIFEST_EXISTS=true
-  if [[ -L "$f" ]]; then
+  if [[ "$GLOBAL_MANIFEST_STATE" == symlink ]]; then
     error "$f is a symlink (to '$(readlink "$f")'); edit it by hand to register the channel, or replace it with a regular file. Nothing was written"
   fi
-  if [[ ! -f "$f" ]]; then
+  if [[ "$GLOBAL_MANIFEST_STATE" == not-a-file ]]; then
     error "$f is not a regular file. Nothing was written"
   fi
-  if ! GLOBAL_MANIFEST_CURRENT="$(global_json_read_object "$f")"; then
+  if [[ "$GLOBAL_MANIFEST_STATE" == not-an-object ]]; then
     error "$f does not hold one JSON object. Fix it or move it aside, then re-run; nothing was written"
   fi
+  GLOBAL_MANIFEST_CURRENT="${GLOBAL_MANIFEST_STATE#object }"
   if ! jq -e 'select((has("entries") | not) or (.entries | type == "array"))' >/dev/null 2>&1 <<<"$GLOBAL_MANIFEST_CURRENT"; then
     error "$f: \"entries\" must be an array. Fix it or move it aside, then re-run; nothing was written"
   fi
@@ -680,6 +710,7 @@ global_mode() {
   GLOBAL_DRY_RUN=false
   echo ""
   confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
+  global_manifest_recheck "$manifest" "$GLOBAL_MANIFEST_STATE" written
   global_apply
   echo ""
   success "Repo Skills global: $GLOBAL_HOME -> $GLOBAL_LINK_ROOT/repo/$GLOBAL_CHANNEL (v$ch_version). Remove with: uninstall.sh --global"
@@ -734,12 +765,15 @@ global_uninstall() {
 
   # The skills.json entry: removed only when the receipt says the installer
   # added it. An entry that merely looks like ours is named and left alone.
+  local manifest_state
+  manifest_state="$(global_manifest_state "$manifest")"
+  current="${manifest_state#object }"
   if [[ -n "$GLOBAL_RECEIPT_ENTRY_PATH" ]]; then
-    if [[ ! -e "$manifest" && ! -L "$manifest" ]]; then
+    if [[ "$manifest_state" == absent ]]; then
       :
-    elif [[ -L "$manifest" || ! -f "$manifest" ]]; then
+    elif [[ "$manifest_state" == symlink || "$manifest_state" == not-a-file ]]; then
       leave+="  $manifest (a symlink or not a regular file; remove the entry for $GLOBAL_RECEIPT_ENTRY_PATH by hand)"$'\n'
-    elif ! current="$(global_json_read_object "$manifest")" \
+    elif [[ "$manifest_state" == not-an-object ]] \
          || ! jq -e 'select((has("entries") | not) or (.entries | type == "array"))' >/dev/null 2>&1 <<<"$current"; then
       leave+="  $manifest (not one JSON object with an \"entries\" array; remove the entry for $GLOBAL_RECEIPT_ENTRY_PATH by hand)"$'\n'
     else
@@ -752,7 +786,7 @@ global_uninstall() {
         fi
       fi
     fi
-  elif [[ -f "$manifest" && ! -L "$manifest" ]] && current="$(global_json_read_object "$manifest")"; then
+  elif [[ "$manifest_state" == object\ * ]]; then
     while IFS= read -r path; do
       [[ -n "$path" ]] || continue
       leave+="  $manifest entry {\"path\": \"$path\"} (not recorded as added by install.sh --global)"$'\n'
@@ -802,6 +836,7 @@ global_uninstall() {
     read -r -p "Proceed? [y/N] " reply || reply=""
     if [[ ! "$reply" =~ ^[Yy] ]]; then info "Uninstall cancelled"; exit 0; fi
   fi
+  global_manifest_recheck "$manifest" "$manifest_state" removed
 
   while IFS=$'\t' read -r p target; do
     [[ -n "$p" ]] || continue
