@@ -1723,6 +1723,19 @@ saved_guard_policy() {
 # exactly the historical predicate.
 GUARD_IS_OURS_JQ="$LINKED_HOOK_JQ"
 
+# jq helper (repo#1687): the ONE rule for adding a missing hook command, shared
+# by merge_settings_hook and merge_settings_sessionstart_hook so the two writers
+# cannot drift apart. Its input is the group list of one hook event. A matcher
+# may own several groups: the command goes into the first of them, or into a
+# new group when the matcher has none. Whether the command is missing is the
+# caller's question, and it is asked across ALL of the matcher's groups.
+HOOK_INSERT_JQ='def groups($m): .[] | select(.matcher == $m);
+  def add_hook($m; $command):
+    {type: "command", command: $command} as $hook |
+    if any(groups($m); true) then (first(groups($m)) | .hooks) |= ((. // []) + [$hook])
+    else . + [{matcher: $m, hooks: [$hook]}]
+    end; '
+
 # Copy-mode hooks share one consumer settings file. When it is a symlink,
 # update its backing file only if we can resolve it inside this checkout.
 copy_hook_settings_path() {
@@ -2102,6 +2115,11 @@ success_installed() {  # <dest-rel>
 # must assume the consumer may already have their own hooks/permissions — so we
 # JSON-merge with jq via a temp-file-and-mv write (never redirect jq straight
 # onto the file: a mid-read jq failure would truncate it).
+#
+# The consumer may have split its Bash hooks across several groups. The checks
+# below look in all of them, so a guard in a later group still stops the
+# insertion; a missing guard is then written once, by $HOOK_INSERT_JQ, rather
+# than once per group (repo#1687).
 merge_settings_hook() {
   local settings cmd="$HOOK_CMD"
   settings="$(copy_hook_settings_path)" || return 0
@@ -2135,16 +2153,18 @@ merge_settings_hook() {
     return
   fi
 
-  if write_hook_settings "$settings" --arg c "$cmd" '
+  # Refuse, as before, when PreToolUse is not a list or the hooks of ANY Bash
+  # group are not one, whichever group would be written to. uninstall.sh strips
+  # our entry by mapping over every group: beside a group it cannot map, it
+  # leaves the entry behind, pointing at a deleted script.
+  if write_hook_settings "$settings" --arg c "$cmd" "$HOOK_INSERT_JQ"'
         .hooks //= {} |
         .hooks.PreToolUse //= [] |
-        if (.hooks.PreToolUse | any(.[]?; .matcher == "Bash"))
-        then .hooks.PreToolUse |= map(
-          if .matcher == "Bash"
-          then .hooks = ((.hooks // []) + [{type: "command", command: ("\"" + $c + "\"")}])
-          else . end)
-        else .hooks.PreToolUse += [{matcher: "Bash", hooks: [{type: "command", command: ("\"" + $c + "\"")}]}]
-        end
+        .hooks.PreToolUse |= (
+          if type == "array" and all(groups("Bash"); (.hooks // []) | type == "array")
+          then add_hook("Bash"; "\"" + $c + "\"")
+          else error("PreToolUse, or the hooks of one of its Bash groups, is not a list")
+          end)
       '; then
     success "Wired PreToolUse guard into .claude/settings.json"
   else
@@ -2259,17 +2279,13 @@ merge_settings_sessionstart_hook() {
       ' "$settings" 2>/dev/null || printf 'false\tfalse')"
   IFS=$'\t' read -r rewrote complete <<<"$flags"
 
-  if write_hook_settings "$settings" --arg c "$cmd" --arg abs "$abs" --arg canon "$canon" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ"'
-        def groups($m): .[] | select(.matcher == $m);
-        {type: "command", command: $canon} as $hook |
+  if write_hook_settings "$settings" --arg c "$cmd" --arg abs "$abs" --arg canon "$canon" --argjson sources "$sources_json" "$GUARD_IS_OURS_JQ$HOOK_INSERT_JQ"'
         .hooks //= {} |
         .hooks.SessionStart //= [] |
         .hooks.SessionStart |= reduce $sources[] as $m (.;
           (groups($m) | .hooks[]? | select(is_ours($abs)) | .command) = $canon |
           if any(groups($m) | .hooks[]?; is_ours($c)) then .
-          elif any(groups($m); true) then
-            (first(groups($m)) | .hooks) |= ((. // []) + [$hook])
-          else . + [{matcher: $m, hooks: [$hook]}]
+          else add_hook($m; $canon)
           end)
       '; then
     if [[ "$complete" != true ]]; then
