@@ -844,7 +844,13 @@ settings_strip_copy_hook() {
 # bookkeeping and runtime output; a consumer-local command, a hook, or any
 # other file is foreign: a link would hide it, so it must be moved out first.
 linked_foreign_files() {
-  local dir="$1" rel="$2" f
+  local dir="$1" rel="$2" f tree_rel
+  local -a payload_paths=()
+  if [[ "$rel" == .claude/skills/repo ]]; then
+    while IFS=$'\t' read -r _ tree_rel _; do
+      payload_paths+=("$tree_rel")
+    done < <(linked_payload_specs)
+  fi
   (cd "$dir" && find . -mindepth 1 -print0) | while IFS= read -r -d '' f; do
     f="${f#./}"
     if [[ -d "$dir/$f" && ! -L "$dir/$f" ]]; then
@@ -861,8 +867,12 @@ linked_foreign_files() {
         .claude/commands/repo)
           [[ "$f" != */* && "$f" == *.md && -f "$SOURCE_ROOT/commands/repo/$f" ]] && continue ;;
         .claude/skills/repo)
+          # Match the full destination. The host's hooks/dispatch.sh is outside the skill.
+          for tree_rel in "${payload_paths[@]}"; do
+            [[ "$tree_rel" == "skills/repo/$f" ]] && continue 2
+          done
           case "$f" in
-            SKILL.md|hooks/guard-destructive.sh|hooks/session-start-handoff.sh|hooks/guard-agy-bridge.sh|hooks/agy-handoff.sh|scripts/repo-scrub-forks.sh|scripts/repo-org-policy.py|scripts/repo-optimize-ci.py|scripts/resync-installed.sh|install-metadata.json|.install-local.json|config.json|resync-ignore|logs/*) continue ;;
+            install-metadata.json|.install-local.json|config.json|resync-ignore|logs/*) continue ;;
             references/*.md)
               [[ "${f#references/}" != */* && -f "$SOURCE_ROOT/skills/repo/references/${f#references/}" ]] && continue ;;
           esac ;;

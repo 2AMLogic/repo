@@ -525,24 +525,28 @@ assert_contains "the refusal names the distinct .repo pin" "$LINK_OUT" "    .cla
 if [[ -L "$C_PIN3/.claude/skills/repo" ]]; then no "a refused link leaves the both-lists consumer unlinked"; else ok "a refused link leaves the both-lists consumer unlinked"; fi
 
 # Foreign files: the link must not replace a directory holding anything the
-# tool did not ship, and the refusal names the files.
+# tool did not ship, and the refusal names the files. The host ships
+# hooks/dispatch.sh outside skills/repo, so a dispatcher inside it is local.
 for case in "commands-foreign|.claude/commands/repo/foreign.txt" \
             "skills-foreign|.claude/skills/repo/hooks/my-own-hook.sh" \
+            "skills-foreign-dispatch|.claude/skills/repo/hooks/dispatch.sh" \
             "skills-foreign-config|.claude/skills/repo/scripts/notes.md" \
             "codex-foreign|.agents/skills/repo/FOREIGN.md"; do
     name="${case%%|*}"; foreign="${case#*|}"
     fx="$SCRATCH/consumer-$name"; new_target "$fx"
     mkdir -p "$fx/$(dirname "$foreign")"
     printf 'not ours\n' >"$fx/$foreign"
-    link_install "$fx" --link --root "$ROOT" -y
-    assert_eq "--link refuses a consumer holding a foreign file ($name)" "1" "$LINK_RC"
-    assert_contains "the refusal names the foreign file ($name)" "$LINK_OUT" "${foreign##*/}"
-    if [[ -f "$fx/$foreign" ]]; then ok "a refused link leaves the foreign file in place ($name)"; else no "a refused link leaves the foreign file in place ($name)"; fi
-    if [[ -L "$fx/.claude/commands/repo" || -L "$fx/.claude/skills/repo" || -L "$fx/.agents/skills/repo" ]]; then
-        no "a refused link links nothing ($name)"
-    else
-        ok "a refused link links nothing ($name)"
-    fi
+    for flag in --dry-run -y; do
+        link_install "$fx" --link --root "$ROOT" "$flag"
+        assert_eq "--link $flag refuses a foreign file ($name)" "1" "$LINK_RC"
+        assert_contains "--link $flag names the foreign file ($name)" "$LINK_OUT" "$foreign"
+        assert_eq "--link $flag preserves the foreign file ($name)" "not ours" "$(cat "$fx/$foreign" 2>/dev/null)"
+        if [[ -L "$fx/.claude/commands/repo" || -L "$fx/.claude/skills/repo" || -L "$fx/.agents/skills/repo" ]]; then
+            no "a refused --link $flag links nothing ($name)"
+        else
+            ok "a refused --link $flag links nothing ($name)"
+        fi
+    done
 done
 # A hand-authored 'repo' skill (no marker) under .agents/skills is someone else's.
 fx="$SCRATCH/consumer-codex-unmarked"; new_target "$fx"
