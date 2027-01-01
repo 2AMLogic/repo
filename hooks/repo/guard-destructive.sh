@@ -19286,8 +19286,16 @@ force_op_possible() {
     if [[ "$scan" == *[\"\'\\]* ]]; then
         scan=$(printf '%s' "$scan" | LC_ALL=C tr -d '\042\047\134') || return 0
     fi
-    [[ "$scan" == *git* || "$scan" == *push* || "$scan" == *reset* ]] &&
-        echo "$scan" | grep -qE '(--force|--force-with-lease|(^|[[:space:]])-f([[:space:]]|$)|--hard|push[^;&|]*[[:space:]]\+[^[:space:]])'
+    [[ "$scan" == *git* || "$scan" == *push* || "$scan" == *reset* ]] || return 1
+    # grep reads a here-string, not `echo "$scan" |` (repo#1700). grep -q exits
+    # at its first match; an echo with lines still to write then met a closed
+    # pipe and, where SIGPIPE is ignored, printed `write error: Broken pipe`
+    # on the hook's stderr. A here-string has no writer to interrupt. If it
+    # cannot be set up, grep never runs and the status stays 0: let the full
+    # parser decide.
+    local status=0
+    { grep -qE '(--force|--force-with-lease|(^|[[:space:]])-f([[:space:]]|$)|--hard|push[^;&|]*[[:space:]]\+[^[:space:]])' || status=$?; } <<<"$scan"
+    return "$status"
 }
 
 if force_op_possible "$COMMAND_ASK_SCAN"; then
