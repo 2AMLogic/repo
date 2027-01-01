@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.31.26 (2027-01-01)
+
+- `/repo:scrub --forks` now finds detached copies with backslashes in their
+  descriptions or non-ASCII text in a description or README fingerprint.
+  JSON reports preserve control characters in paths, and failed fork listings
+  show the error from `gh`. `warn-before-private` exits 2 if it cannot save the
+  fork list before a visibility change (#1711).
+
 ## 0.31.25 (2027-01-01)
 
 - `install.sh --link --dry-run` now lists what the run will do to the settings
