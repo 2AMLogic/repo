@@ -383,18 +383,24 @@ remove_installed_path() {  # <target-relative-dir>
 # can be repeated. The prompt may have waited: edit only the file it listed.
 [[ "$(hook_settings_path "$TARGET/.claude/settings.json" 2>/dev/null)" == "$SETTINGS_JSON" ]] ||
   error "$TARGET/.claude/settings.json changed after the list above was printed. Nothing was removed. Run uninstall.sh again to review the new list."
-# Parse the file inside jq so malformed input returns false (status 1).
-# A read error must stop uninstall while the scripts are still available.
+# edit_hook_settings checks the file once more before it publishes the result.
+unwire_hooks() {  # <staged-settings>
+  local guard_label="PreToolUse guard entry"
+  if [[ "$LINKED" == true ]]; then guard_label="PreToolUse dispatcher entry (linked mode)"; fi
+  # Parse the file inside jq so malformed input returns false (status 1), which
+  # skips the edit. Any other failure stops uninstall.
+  jq -Rse 'try (fromjson | type == "object") catch false' "$1" >/dev/null || {
+    [[ $? == 1 ]] && return 0
+    return 1
+  }
+  remove_hook_entries "$1" PreToolUse 'is_ours($c; $l)' "$guard_label" \
+    --arg c "$HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH" || return 1
+  remove_hook_entries "$1" SessionStart 'is_ours($c; $l)' "SessionStart handoff entry" \
+    --arg c "$SESSIONSTART_HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH"
+}
 if [[ -f "$SETTINGS_JSON" ]] && command -v jq >/dev/null 2>&1; then
-  if jq -Rse 'try (fromjson | type == "object") catch false' "$SETTINGS_JSON" >/dev/null; then
-    if [[ "$LINKED" == true ]]; then _pt_label="PreToolUse dispatcher entry (linked mode)"; else _pt_label="PreToolUse guard entry"; fi
-    remove_hook_entries "$SETTINGS_JSON" PreToolUse 'is_ours($c; $l)' "$_pt_label" \
-      --arg c "$HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH"
-    remove_hook_entries "$SETTINGS_JSON" SessionStart 'is_ours($c; $l)' "SessionStart handoff entry" \
-      --arg c "$SESSIONSTART_HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH"
-  elif [[ $? != 1 ]]; then
-    error "Could not read $SETTINGS_JSON. Check permissions and run uninstall.sh again."
-  fi
+  edit_hook_settings "$SETTINGS_JSON" unwire_hooks ||
+    error "Could not remove the hooks from $SETTINGS_JSON, so the scripts they run were kept. Fix the problem reported above and run uninstall.sh again."
 fi
 
 remove_installed_path ".claude/skills/repo"

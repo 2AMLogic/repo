@@ -139,8 +139,65 @@ hook_settings_mode() {
   stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
 }
 
-# Stage jq output beside the resolved destination so publication is one rename.
-# Keep the copy writable during staging, even if the original is read-only.
+# An identical file at a different destination is still a different choice.
+# A missing file is distinct from an existing file containing just {}.
+hook_settings_unchanged() {  # <resolved-settings> <snapshot, empty if the file was absent>
+  local settings="$1" snapshot="$2" current mode
+  current="$(hook_settings_path "$TARGET/.claude/settings.json")" || return 1
+  [[ "$current" == "$settings" ]] || return 1
+  if [[ -z "$snapshot" ]]; then
+    [[ ! -e "$settings" && ! -L "$settings" ]]
+  else
+    mode="$(hook_settings_mode "$snapshot")" || return 1
+    [[ -f "$settings" && "$(hook_settings_mode "$settings")" == "$mode" ]] &&
+      cmp -s "$snapshot" "$settings"
+  fi
+}
+
+# edit_hook_settings <resolved-settings> <editor>
+# Run <editor> on a private copy, then publish every change at once. Fail without
+# publishing if the live settings no longer match the copy the editor started
+# from. Hold the editor's output until then, so it reports only what happened.
+edit_hook_settings() (
+  local settings="$1" editor="$2" work staged snapshot="" publish="" report
+  work="$(mktemp -d)" || return 1
+  trap 'rm -rf -- "$work" ${publish:+"$publish"}' EXIT
+  staged="$work/settings.json"
+  if [[ -e "$settings" || -L "$settings" ]]; then
+    snapshot="$work/snapshot.json"
+    cp -p -- "$settings" "$snapshot" || return 1
+    cp -p -- "$snapshot" "$staged" || return 1
+  else
+    (umask 077; echo '{}' >"$staged") || return 1
+  fi
+  if ! report="$("$editor" "$staged")"; then
+    [[ -z "$report" ]] || printf '%s\n' "$report" >&2
+    return 1
+  fi
+  # Stage beside the destination so publication is one rename. An edit that
+  # changes nothing needs no write access there.
+  if [[ -z "$snapshot" ]] || ! cmp -s "$snapshot" "$staged"; then
+    mkdir -p "${settings%/*}" || return 1
+    publish="$(mktemp "${settings%/*}/.settings.XXXXXX")" || return 1
+    cp -p -- "$staged" "$publish" || return 1
+  fi
+  if ! hook_settings_unchanged "$settings" "$snapshot"; then
+    warning "$TARGET/.claude/settings.json changed while preparing its hooks, so it was not edited. Run the command again." >&2
+    return 1
+  fi
+  if [[ -n "$publish" && -n "$snapshot" ]]; then
+    mv -f -- "$publish" "$settings" || return 1
+  elif [[ -n "$publish" ]]; then
+    # Publish a new file only if the name is still free. Some filesystems have
+    # no hard links; an exclusive create is the next best thing there.
+    ln "$publish" "$settings" 2>/dev/null ||
+      (umask 077; set -C; cat "$publish" >"$settings") || return 1
+  fi
+  [[ -z "$report" ]] || printf '%s\n' "$report"
+)
+
+# Apply one jq edit to the private copy that edit_hook_settings publishes. Keep
+# the temporary file writable, even if the original settings are read-only.
 write_hook_settings() (
   local settings="$1" tmp mode
   shift
@@ -154,7 +211,7 @@ write_hook_settings() (
   mv -f "$tmp" "$settings"
 )
 
-# remove_hook_entries <resolved-settings> <space-separated events> <jq predicate> <label> [jq args...]
+# remove_hook_entries <staged-settings> <space-separated events> <jq predicate> <label> [jq args...]
 # Only the caller's fixed predicate is jq source. Pass commands and paths via
 # --arg. Keep untouched groups (even empty ones) and skip the write on a no-op.
 remove_hook_entries() {
@@ -165,13 +222,14 @@ remove_hook_entries() {
     def affected_group: type == "object" and (.hooks | type == "array" and any(.[]; ours));
     def affected_events:
       ($events | split(" ")[]) as $key
-      | select(.hooks[$key] | type == "array" and any(.[]; affected_group))
+      | select(.hooks | type == "object" and
+          (.[$key] | type == "array" and any(.[]; affected_group)))
       | $key;'
   # With -e only status 1 means the predicate was false. A failed read or
   # evaluation must stop the caller before it removes the corresponding files.
   jq -e --arg events "$events" "$@" "$defs"'any(affected_events; true)' "$settings" >/dev/null || {
     [[ $? == 1 ]] && return 0
-    warning "Failed to inspect $settings — left unchanged"
+    warning "Failed to inspect .claude/settings.json — left unchanged"
     return 1
   }
 
@@ -186,7 +244,7 @@ remove_hook_entries() {
   '; then
     success "Removed $label from .claude/settings.json"
   else
-    warning "Failed to update $settings — left unchanged"
+    warning "Failed to update .claude/settings.json — left unchanged"
     return 1
   fi
 }
