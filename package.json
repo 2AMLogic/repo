@@ -1,6 +1,6 @@
 {
   "name": "repo-skills",
-  "version": "0.31.26",
+  "version": "0.31.27",
   "description": "General-purpose repository skills for Claude Code",
   "private": true,
   "scripts": {
