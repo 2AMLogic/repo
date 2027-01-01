@@ -113,8 +113,8 @@ hd_bash_answers() {
     REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny \
         REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT_OPAQUE_HEREDOC=deny \
         pin_read_fallback "$@" || return
-    reason="$(pin_hook_reason "$hook_out" deny)"
-    if [[ -z "$reason" || "$reason" == "BLOCKED by loom-guard"* ]]; then
+    if ! reason="$(pin_hook_reason "$hook_out" deny)" \
+        || [[ -z "$reason" || "$reason" == "BLOCKED by loom-guard"* ]]; then
         no "$label" "expected the bash guard's denial, got hook output [${hook_out:-<silent>}]"
         return
     fi
@@ -173,6 +173,26 @@ assert_contains "pinned assertion rejects a denial worded like the bash guard's"
     "$HD_CONTROL_OUT" "expected a loom-guard worktree-write-confinement denial"
 assert_contains "pinned assertion rejects a matching verdict whose hook answer it has no check for" \
     "$HD_CONTROL_OUT" "no hook expectation is defined for the verdict [ask|null|null|understood|]"
+
+# Isolate the two callers of pin_hook_reason. The stub readers supply the
+# reason as plain text so only the decoder's exit status varies between runs.
+hd_reason_control() (
+    local decoder_rc="$1" PASS=0 FAIL=0
+    pin_hook_reason() { printf '%s\n' "$1"; return "$decoder_rc"; }
+    pin_read_pair() {
+        hook_out='BLOCKED by loom-guard rule worktree-write-confinement (deny): write'
+        verdict_json="$HD_DENY_JSON"
+    }
+    pin_read_fallback() { hook_out='BLOCKED: Bash-tool write'; }
+
+    pin_expect "control: Rust denial" "pwd" "$REPO_ROOT" "$T_SHELL_DENY" >/dev/null
+    hd_bash_answers "control: Bash denial" "pwd" "$REPO_ROOT" 'allow|null|null|failed|parse-error' >/dev/null
+    printf '%s passed, %s failed\n' "$PASS" "$FAIL"
+)
+assert_eq "Rust and Bash denials reject matching reasons when the decoder exits 7" \
+    "0 passed, 2 failed" "$(hd_reason_control 7)"
+assert_eq "Rust and Bash denials accept the same reasons when the decoder exits 0" \
+    "2 passed, 0 failed" "$(hd_reason_control 0)"
 
 # --- the pinned release, through the installed hook ------------------------
 

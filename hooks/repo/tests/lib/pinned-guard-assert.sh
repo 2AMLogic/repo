@@ -31,7 +31,8 @@ pin_tuple() {  # <verdict json>
     ' <<<"$1" 2>/dev/null
 }
 
-pin_hook_reason() {  # <hook output> <decision> -> that decision's reason, or nothing
+# A failed decoder can still print a matching prefix. Use the reason only on success.
+pin_hook_reason() {  # <hook output> <decision> -> that decision's reason
     jq -ers --arg d "$2" '
         select(length == 1) | .[0].hookSpecificOutput |
         select(.hookEventName == "PreToolUse" and .permissionDecision == $d) |
@@ -84,8 +85,8 @@ pin_expect() {
         deny\|*)
             rule="${expected#*|}"
             rule="${rule%%|*}"
-            hook_reason="$(pin_hook_reason "$hook_out" deny)"
-            if [[ "$hook_reason" != "BLOCKED by loom-guard rule $rule (deny):"* ]]; then
+            if ! hook_reason="$(pin_hook_reason "$hook_out" deny)" \
+                || [[ "$hook_reason" != "BLOCKED by loom-guard rule $rule (deny):"* ]]; then
                 no "$label" "expected a loom-guard $rule denial, got hook output [${hook_out:-<silent>}]"
                 return
             fi
