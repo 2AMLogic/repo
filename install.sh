@@ -1805,6 +1805,16 @@ existing_guard_wired() {
       ' "$settings" >/dev/null 2>&1
 }
 
+# Resolve once per copy-mode preview or install. GUARD_POLICY distinguishes
+# a persistent opt-out (repo#557) from deferral to another tool's guard.
+resolve_copy_guard() {
+  if [[ "$GUARD_POLICY" == disabled ]] || existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then
+    GUARD_HOOK_INSTALLED=false
+  else
+    GUARD_HOOK_INSTALLED=true
+  fi
+}
+
 GUARD_POLICY=auto
 GUARD_POLICY_REASON=""
 if [[ "$NO_GUARD" == true ]]; then
@@ -1869,6 +1879,7 @@ fi
 echo ""
 
 if [[ "$DRY_RUN" == true ]]; then
+  resolve_copy_guard
   [[ "$DEV" == true ]] && echo "Dev mode: files below are symlinks into $SOURCE_ROOT"
   echo "Template identity: {{REPO_OWNER}}=$REPO_OWNER {{REPO_NAME}}=$REPO_NAME"
   echo "Would write:"
@@ -1879,15 +1890,15 @@ if [[ "$DRY_RUN" == true ]]; then
   echo "  $TARGET/.claude/skills/repo/SKILL.md"
   echo "  $TARGET/.claude/skills/repo/install-metadata.json"
   echo "  $TARGET/.claude/skills/repo/.install-local.json (machine-local, gitignored)"
-  if [[ "$GUARD_POLICY" == disabled ]]; then
-    echo "  (guard policy: disabled via $GUARD_POLICY_REASON — guard-destructive.sh NOT copied or wired;"
-    echo "   install-metadata.json would record \"guardHook\": \"disabled\")"
-  elif existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then
-    echo "  (guard policy: auto — another destructive-command guard is already wired; guard-destructive.sh skipped)"
-  else
+  if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
     echo "  $TARGET/.claude/skills/repo/hooks/guard-destructive.sh"
     [[ "$GUARD_ENGINE_BIN" == true ]] \
       && echo "  $TARGET/$GUARD_ENGINE_BIN_REL (loom-guard $LOOM_GUARD_VERSION, verified against SHA256SUMS; gitignored)"
+  elif [[ "$GUARD_POLICY" == disabled ]]; then
+    echo "  (guard policy: disabled via $GUARD_POLICY_REASON — guard-destructive.sh NOT copied or wired;"
+    echo "   install-metadata.json would record \"guardHook\": \"disabled\")"
+  else
+    echo "  (guard policy: auto — another destructive-command guard is already wired; guard-destructive.sh skipped)"
   fi
   echo "  $TARGET/.claude/skills/repo/hooks/session-start-handoff.sh"
   echo "  $TARGET/.claude/skills/repo/hooks/guard-agy-bridge.sh"
@@ -1902,8 +1913,8 @@ if [[ "$DRY_RUN" == true ]]; then
   echo "  $TARGET/.claude/skills/repo/scripts/repo-org-policy.py"
   echo "  $TARGET/.claude/skills/repo/scripts/repo-optimize-ci.py"
   echo "  $TARGET/.claude/skills/repo/scripts/resync-installed.sh"
-  [[ "$GUARD_POLICY" == disabled ]] \
-    || echo "  $TARGET/.claude/settings.json (merge PreToolUse→Bash guard hook; idempotent, coexistence-aware)"
+  [[ "$GUARD_HOOK_INSTALLED" == true ]] \
+    && echo "  $TARGET/.claude/settings.json (merge PreToolUse→Bash guard hook; idempotent, coexistence-aware)"
   echo "  $TARGET/.claude/settings.json (merge SessionStart→${SESSIONSTART_SOURCES[*]} handoff-note hook; idempotent, coexistence-aware)"
   while IFS= read -r cmd; do
     echo "  $TARGET/.claude/commands/repo/$cmd.md"
@@ -1933,11 +1944,7 @@ if [[ "$DRY_RUN" == true ]]; then
         echo "  $TARGET/$_cmd_rel/SKILL.md"
       fi
     done <<<"$COMMANDS"
-    # GUARD_HOOK_INSTALLED is assigned only after this dry-run block exits, so
-    # re-derive it here with the same predicate (policy, then coexistence).
-    _dry_guard=true
-    if [[ "$GUARD_POLICY" == disabled ]] || existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then _dry_guard=false; fi
-    configure_copy_agents_hooks "$_dry_guard"
+    configure_copy_agents_hooks "$GUARD_HOOK_INSTALLED"
     codex_migrate_unpinned_references "$TARGET" true report_legacy_reference
   fi
   if [[ "$CODEX_MANAGED" != true ]]; then
@@ -2283,22 +2290,9 @@ merge_settings_sessionstart_hook() {
   fi
 }
 
-# Decide, up front, whether hooks/repo/guard-destructive.sh is even going to be
-# copied. Computed here — ahead of both the metadata write (step 3) and the
-# actual copy (step 3b) — so the SAME boolean lands in install-metadata.json
-# for resync-installed.sh to respect on every later refresh (repo#490): a
-# target where another guard is already wired must never receive a copy of a
-# script nothing will ever run.
-#
-# An explicit opt-out (GUARD_POLICY=disabled, repo#557) short-circuits this to
-# false before the coexistence check is even consulted.
-if [[ "$GUARD_POLICY" == disabled ]]; then
-  GUARD_HOOK_INSTALLED=false
-elif existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then
-  GUARD_HOOK_INSTALLED=false
-else
-  GUARD_HOOK_INSTALLED=true
-fi
+# Decide after any linked-to-copy switch and before recording the copy
+# decision in install-metadata.json for resync-installed.sh (repo#490).
+resolve_copy_guard
 
 # Report an unsatisfied explicit binary request after completing the Bash install.
 GUARD_ENGINE_STATUS=0
