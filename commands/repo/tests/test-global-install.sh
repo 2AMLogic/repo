@@ -17,6 +17,9 @@
 #   - a second run changes nothing;
 #   - skills and manifest entries the user already had are left alone, on
 #     install and on uninstall, and the home comes back as it was seeded;
+#   - the receipt path is held to the same rule: what is there is rewritten or
+#     removed only while it is a Repo Skills global receipt, and a run stops
+#     when that changed while its confirmation prompt was up;
 #   - moving the channel surfaces new commands with no re-run;
 #   - the docs state the two things an operator must know (Claude Code's
 #     precedence, and the commands whose repo-relative paths do not resolve in
@@ -115,6 +118,26 @@ seed_home() {  # <home> — a user's home before any Repo Skills global install
         >"$1/.gemini/config/skills.json"
     chmod 0640 "$1/.gemini/config/skills.json"
 }
+RECEIPT_REL=".config/repo-skills/global-install.json"
+# What a user may keep at the receipt path that is not a Repo Skills global
+# receipt. "two-objects" and the target of "symlink" each hold what a receipt
+# must hold, so only the one-object and regular-file rules turn them away.
+RECEIPT_SHAPES="personal-json plain-text two-objects symlink dangling-link directory empty-file copy-mode-json"
+seed_receipt() {  # <home> <shape> — put one of $RECEIPT_SHAPES at the receipt path
+    local f="$1/$RECEIPT_REL"
+    mkdir -p "${f%/*}" "$1/dotfiles"
+    case "$2" in
+        personal-json)  printf '%s\n' '{"owner":"personal"}' >"$f"; chmod 0600 "$f" ;;
+        plain-text)     printf '%s\n' 'notes to self' >"$f" ;;
+        two-objects)    printf '%s\n' '{"mode":"global"}' '{"mode":"global"}' >"$f" ;;
+        symlink)        printf '%s\n' '{"mode":"global"}' >"$1/dotfiles/global-install.json"
+                        ln -s "$1/dotfiles/global-install.json" "$f" ;;
+        dangling-link)  ln -s "$1/dotfiles/missing.json" "$f" ;;
+        directory)      mkdir "$f"; printf 'mine\n' >"$f/notes" ;;
+        empty-file)     : >"$f" ;;
+        copy-mode-json) printf '%s\n' '{"mode":"copy","version":"1.2.3"}' >"$f" ;;
+    esac
+}
 
 new_source_copy() {  # <dir> <version> — this repo's installer payload at another VERSION
     local dir="$1" ver="$2"
@@ -149,6 +172,42 @@ n_repo_skills() {  # <codex-skills-dir> — how many of its entries are the umbr
         if [[ -d "$d" ]]; then n=$((n + 1)); fi
     done
     echo "$n"
+}
+# Kept in a file, not in a here-document inside $(...): bash 3.2 reads a
+# command substitution by matching quotes and parentheses through its body.
+AT_PROMPT_PY="$SCRATCH/at-prompt.py"
+cat >"$AT_PROMPT_PY" <<'PY'
+import os, pty, select, subprocess, sys
+hook, home, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
+master, slave = pty.openpty()
+proc = subprocess.Popen(cmd, stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+os.close(slave)
+fd, out, answered = proc.stdout.fileno(), b"", False
+while True:
+    if not select.select([fd], [], [], 120)[0]:
+        out += b"\nat_prompt: no output for 120s\n"
+        proc.kill()
+        break
+    chunk = os.read(fd, 65536)
+    if not chunk:
+        break
+    out += chunk
+    if b"Proceed? [" in out and not answered:
+        answered = True
+        subprocess.check_call(["bash", "-c", hook, "at-prompt", home])
+        os.write(master, b"y\n")
+sys.stdout.buffer.write(out)
+sys.exit(proc.wait())
+PY
+at_prompt() {  # <home> <hook> <script> [args...] — <script> --global without -y, its
+    # stdin a pseudo-terminal (install.sh's prompt refuses anything else). When
+    # it asks to proceed, <hook> runs (bash; $1 is <home>) and only then is the
+    # prompt answered "y": the one point where a user can change the home
+    # between the plan and the writes. Output in G_OUT, status in G_RC.
+    local home="$1" hook="$2" script="$3"; shift 3
+    G_OUT="$(cd "$WORKSPACE" && python3 "$AT_PROMPT_PY" "$hook" "$home" env "HOME=$home" \
+        bash "$script" --global "$@" 2>&1 </dev/null)"
+    G_RC=$?
 }
 manifest_entries() {  # <home> — the skills.json "entries", compact, one per line
     jq -c '.entries // [] | .[]' "$1/.gemini/config/skills.json" 2>/dev/null
@@ -518,6 +577,32 @@ assert_eq "links are still removed when the receipt is gone" "absent" "$(state_o
 assert_eq "the skills.json entry the missing receipt cannot vouch for is left" "1" \
     "$(manifest_entries "$H_R" | grep -c 'codex-skills')"
 assert_contains "and is named as left in place" "$G_OUT" "not recorded as added by install.sh --global"
+assert_eq "and no receipt is written back" "absent" "$(state_of "$H_R/$RECEIPT_REL")"
+
+# The same home with something else where the receipt was (repo#1712): it
+# vouches for nothing, and it is not the installer's to remove either.
+for shape in personal-json symlink directory; do
+    H_R="$SCRATCH/h-restore-receipt-$shape"; mkdir -p "$H_R"
+    ginstall "$H_R" -y
+    rm "$H_R/$RECEIPT_REL"
+    seed_receipt "$H_R" "$shape"
+    BEFORE="$(fingerprint "$H_R")"
+    label="a receipt replaced by $shape"
+    assert_eq "$label: the install left three links of the installer's shape" "3" \
+        "$(grep -cF " SYMLINK $CHANNEL/" <<<"$BEFORE")"
+    guninstall "$H_R" -y
+    assert_eq "$label: uninstall.sh --global -y exits 0" "0" "$G_RC"
+    assert_contains "$label: the uninstall warns, naming it" "$G_OUT" "Ignoring $H_R/$RECEIPT_REL"
+    assert_contains "$label: it is listed as left in place" "$G_OUT" \
+        "  $H_R/$RECEIPT_REL (not a regular file holding one Repo Skills global receipt)"
+    assert_not_contains "$label: it is not listed for removal as the receipt" "$G_OUT" "(the ownership receipt)"
+    assert_not_contains "$label: and is not reported as removed" "$G_OUT" "Removed $H_R/$RECEIPT_REL"
+    assert_eq "$label: the links are removed and nothing else in the home changes" \
+        "$(grep -vF " SYMLINK $CHANNEL/" <<<"$BEFORE")" "$(fingerprint "$H_R")"
+    assert_eq "$label: the skills.json entry it cannot vouch for is left" "1" \
+        "$(manifest_entries "$H_R" | grep -c 'codex-skills')"
+    assert_contains "$label: and that entry is named as left in place" "$G_OUT" "not recorded as added by install.sh --global"
+done
 
 H_R="$SCRATCH/h-restore-foreign"; mkdir -p "$H_R"
 ginstall "$H_R" -y
@@ -534,6 +619,79 @@ assert_contains "the directory's path is listed under it" "$G_OUT" "
 assert_contains "the symlink's path is listed under it" "$G_OUT" "
   $H_R/.claude/commands/repo"
 assert_eq "the installer's own link beside them is still removed" "absent" "$(state_of "$H_R/.gemini/config/skills/repo")"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- the receipt path: what is not a Repo Skills receipt is never replaced or removed --"
+# The receipt is the one file --global replaces whole and uninstall removes
+# outright. Whatever else sits at its path is the user's (repo#1712): the
+# install and its dry run name it and stop before any write, and the uninstall
+# leaves it where it is.
+for shape in $RECEIPT_SHAPES; do
+    H_X="$SCRATCH/h-receipt-$shape"; mkdir -p "$H_X"
+    seed_receipt "$H_X" "$shape"
+    BEFORE="$(fingerprint "$H_X")"
+    label="a receipt path holding $shape"
+    for flag in --dry-run -y; do
+        ginstall "$H_X" "$flag"
+        assert_eq "$label: install.sh --global $flag is refused (exit 1)" "1" "$G_RC"
+        assert_contains "$label: install.sh --global $flag names it" "$G_OUT" \
+            "$H_X/$RECEIPT_REL is not a regular file holding one Repo Skills global receipt"
+        assert_eq "$label: install.sh --global $flag writes nothing" "$BEFORE" "$(fingerprint "$H_X")"
+    done
+    guninstall "$H_X" -y
+    assert_eq "$label: uninstall.sh --global -y exits 0" "0" "$G_RC"
+    assert_contains "$label: the uninstall warns, naming it" "$G_OUT" "Ignoring $H_X/$RECEIPT_REL"
+    assert_contains "$label: the uninstall finds no install to remove" "$G_OUT" "No global Repo Skills install found"
+    assert_eq "$label: the uninstall removes nothing" "$BEFORE" "$(fingerprint "$H_X")"
+done
+
+echo ""
+echo "-- the receipt path: a change while the prompt is up stops the run before any write --"
+# The plan is listed against the receipt the run read. The hook below puts a
+# personal file at the receipt path once the prompt is up and copies the home
+# as it then is, so "nothing was written" is checked against that copy.
+# shellcheck disable=SC2016 # $1 is the hook's own argument, expanded when it runs.
+PERSONAL_AT_PROMPT='mkdir -p "$1/.config/repo-skills" && rm -f "$1/.config/repo-skills/global-install.json" \
+    && printf "%s\n" "{\"owner\":\"personal\"}" >"$1/.config/repo-skills/global-install.json" && cp -Rp "$1" "$1.at-prompt"'
+CHANGED="was created, changed or removed after this run read it"
+H_T="$SCRATCH/h-prompt-control"; mkdir -p "$H_T"
+at_prompt "$H_T" true "$INSTALL_SH" --root "$ROOT"
+assert_eq "install.sh --global answered at the prompt exits 0 when nothing changed" "0" "$G_RC"
+assert_contains "and the prompt was put" "$G_OUT" "Proceed? [Y/n]"
+assert_eq "and the links went in" "symlink $CHANNEL/commands/repo" "$(state_of "$H_T/.claude/commands/repo")"
+assert_eq "and the receipt was written" "global" "$(receipt_field "$H_T" '.mode')"
+
+H_T="$SCRATCH/h-prompt-first"; mkdir -p "$H_T"
+at_prompt "$H_T" "$PERSONAL_AT_PROMPT" "$INSTALL_SH" --root "$ROOT"
+assert_eq "a file put at the receipt path during a first install's prompt stops the run (exit 1)" "1" "$G_RC"
+assert_contains "the plan had been listed and the prompt put" "$G_OUT" "Proceed? [Y/n]"
+assert_contains "the refusal names the receipt path and says nothing was written" "$G_OUT" \
+    "$H_T/$RECEIPT_REL $CHANGED; nothing was written"
+assert_eq "and the home is as it was at the prompt: the file, and no link" "$(fingerprint "$H_T.at-prompt")" "$(fingerprint "$H_T")"
+assert_eq "the file is the user's, byte for byte" '{"owner":"personal"}' "$(cat "$H_T/$RECEIPT_REL")"
+
+H_T="$SCRATCH/h-prompt-switch"; mkdir -p "$H_T"
+ginstall "$H_T" -y
+at_prompt "$H_T" "$PERSONAL_AT_PROMPT" "$INSTALL_SH" --root "$ROOT" --link=canary
+assert_eq "a receipt replaced during a channel switch's prompt stops the run (exit 1)" "1" "$G_RC"
+assert_contains "the switch had been listed and the prompt put" "$G_OUT" "now points at $CHANNEL/commands/repo"
+assert_contains "the refusal names the receipt path and says nothing was written" "$G_OUT" \
+    "$H_T/$RECEIPT_REL $CHANGED; nothing was written"
+assert_eq "and the home is as it was at the prompt" "$(fingerprint "$H_T.at-prompt")" "$(fingerprint "$H_T")"
+assert_eq "the links still point at the channel they were on" "symlink $CHANNEL/commands/repo" "$(state_of "$H_T/.claude/commands/repo")"
+assert_eq "and skills.json still registers that channel" "{\"path\":\"$CHANNEL/codex-skills\",\"exclude\":[\"references\"]}" \
+    "$(manifest_entries "$H_T")"
+
+H_T="$SCRATCH/h-prompt-uninstall"; mkdir -p "$H_T"
+ginstall "$H_T" -y
+at_prompt "$H_T" "$PERSONAL_AT_PROMPT" "$UNINSTALL_SH"
+assert_eq "a receipt replaced during the uninstall's prompt stops the run (exit 1)" "1" "$G_RC"
+assert_contains "the receipt had been listed for removal" "$G_OUT" "$H_T/$RECEIPT_REL (the ownership receipt)"
+assert_contains "the refusal names the receipt path and says nothing was removed" "$G_OUT" \
+    "$H_T/$RECEIPT_REL $CHANGED; nothing was removed"
+assert_eq "and the home is as it was at the prompt: links, entry and file" "$(fingerprint "$H_T.at-prompt")" "$(fingerprint "$H_T")"
+assert_eq "the links are still there" "symlink $CHANNEL/commands/repo" "$(state_of "$H_T/.claude/commands/repo")"
 
 # ---------------------------------------------------------------------------
 echo ""

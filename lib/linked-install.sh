@@ -131,7 +131,9 @@ LINKED_HOOK_JQ='def linked_dispatch($l):
 # this installer writes — a symlink to <root>/repo/<channel>/<subdir> — removes
 # the skills.json entry only when the receipt says the installer added it,
 # prunes only directories the receipt says the installer created and only
-# where they are empty, and never touches the link root.
+# where they are empty, and never touches the link root. The receipt path is
+# held to the same rule: what is there is the installer's to rewrite or remove
+# only while global_receipt_read accepts it.
 # ============================================================================
 
 GLOBAL_RECEIPT_REL=".config/repo-skills/global-install.json"
@@ -139,6 +141,8 @@ GLOBAL_MANIFEST_REL=".gemini/config/skills.json"
 GLOBAL_RECEIPT_LAYOUT=1
 GLOBAL_HOME=""                         # $HOME, physical
 GLOBAL_RECEIPT=""                      # $GLOBAL_HOME/$GLOBAL_RECEIPT_REL
+GLOBAL_RECEIPT_OBJECT=""               # receipt: the object as accepted (compact), "" when absent or foreign
+GLOBAL_RECEIPT_FOREIGN=false           # the receipt path holds something that is not a receipt
 GLOBAL_RECEIPT_ROOT=""                 # receipt: the link root the links name
 GLOBAL_RECEIPT_LINKS=""                # receipt: "<home-relative-link>TAB<target>" per line
 GLOBAL_RECEIPT_CREATED=""              # receipt: home-relative directories the installer created
@@ -184,13 +188,6 @@ global_link_channel_home() {
   printf '%s\n' "$dir"
 }
 
-# global_json_read_object <file> — the one JSON object a config file holds.
-# Fails for anything else, an empty file included.
-global_json_read_object() {
-  [[ -f "$1" && ! -L "$1" ]] || return 1
-  jq -e -cs 'select(length == 1 and (.[0] | type == "object")) | .[0]' "$1" 2>/dev/null
-}
-
 # global_home_rel_ok <home-relative-path> — names something inside the home
 # directory: not absolute, and no ".." to walk out of it.
 global_home_rel_ok() {
@@ -229,23 +226,36 @@ global_mkdir_p() {
   return 0
 }
 
-# global_receipt_load — read the receipt into the GLOBAL_RECEIPT_* variables. A
-# missing receipt is the normal first-run state; one that is present but is
-# not a regular file holding a Repo Skills receipt is reported and then read
-# as absent.
+# global_receipt_read — the receipt as this installer accepts it (compact): a
+# regular file holding one JSON object with "mode": "global". Prints nothing
+# for a missing receipt, the normal first-run state. Fails for a path that
+# holds anything else: that is not the installer's to rewrite or remove.
+global_receipt_read() {
+  local raw
+  if [[ ! -e "$GLOBAL_RECEIPT" && ! -L "$GLOBAL_RECEIPT" ]]; then return 0; fi
+  raw="$(agents_json_read_object "$GLOBAL_RECEIPT")" || return 1
+  jq -ce 'select(.mode == "global")' 2>/dev/null <<<"$raw"
+}
+
+# global_receipt_load — read the receipt into the GLOBAL_RECEIPT_* variables.
+# Fails, with GLOBAL_RECEIPT_FOREIGN set and everything else read as absent,
+# when global_receipt_read does not accept what is at the path: the install
+# stops there, and the uninstall leaves it alone.
 global_receipt_load() {
   local raw line path target
+  GLOBAL_RECEIPT_OBJECT=""
+  GLOBAL_RECEIPT_FOREIGN=false
   GLOBAL_RECEIPT_ROOT=""
   GLOBAL_RECEIPT_LINKS=""
   GLOBAL_RECEIPT_CREATED=""
   GLOBAL_RECEIPT_MANIFEST_CREATED=false
   GLOBAL_RECEIPT_ENTRY_PATH=""
-  if [[ ! -e "$GLOBAL_RECEIPT" && ! -L "$GLOBAL_RECEIPT" ]]; then return 0; fi
-  if ! raw="$(global_json_read_object "$GLOBAL_RECEIPT")" \
-     || ! jq -e '.mode == "global"' >/dev/null 2>&1 <<<"$raw"; then
-    warning "Ignoring $GLOBAL_RECEIPT: expected a regular file holding one Repo Skills global receipt"
-    return 0
+  if ! raw="$(global_receipt_read)"; then
+    GLOBAL_RECEIPT_FOREIGN=true
+    return 1
   fi
+  if [[ -z "$raw" ]]; then return 0; fi
+  GLOBAL_RECEIPT_OBJECT="$raw"
   GLOBAL_RECEIPT_ROOT="$(jq -r 'if (.link_root? | type) == "string" then .link_root else "" end' <<<"$raw")"
   while IFS=$'\t' read -r path target; do
     if global_home_rel_ok "$path" && [[ -n "$target" && "$target" == /* ]]; then
@@ -259,6 +269,18 @@ global_receipt_load() {
     GLOBAL_RECEIPT_MANIFEST_CREATED=true
   fi
   GLOBAL_RECEIPT_ENTRY_PATH="$(jq -r 'if (.manifest_entry_path? | type) == "string" then .manifest_entry_path else "" end' <<<"$raw")"
+  return 0
+}
+
+# global_receipt_recheck <nothing was written|nothing was removed> — stop
+# unless the receipt path still holds what global_receipt_load found there.
+# The plan was listed against that, and a confirmation can be a long wait.
+global_receipt_recheck() {
+  local now foreign=false
+  now="$(global_receipt_read)" || foreign=true
+  if [[ "$now" != "$GLOBAL_RECEIPT_OBJECT" || "$foreign" != "$GLOBAL_RECEIPT_FOREIGN" ]]; then
+    error "$GLOBAL_RECEIPT was created, changed or removed after this run read it; $1. Re-run to plan against what is there now"
+  fi
   return 0
 }
 
@@ -310,18 +332,17 @@ global_receipt_json() {
 }
 
 # global_receipt_save — write the receipt from the state on disk; a no-op when
-# it would not change.
+# it matches the receipt this run loaded. The parent comes first, so the one
+# render records a directory created here.
 global_receipt_save() {
-  local new old dir tmp
-  new="$(global_receipt_json)"
-  old="$(jq -c . "$GLOBAL_RECEIPT" 2>/dev/null || true)"
-  if [[ -n "$old" && "$old" == "$new" ]]; then
-    info "$GLOBAL_RECEIPT unchanged"
-    return 0
-  fi
+  local new dir tmp
   dir="$(dirname "$GLOBAL_RECEIPT")"
   global_mkdir_p "$dir"
   new="$(global_receipt_json)"
+  if [[ -n "$GLOBAL_RECEIPT_OBJECT" && "$new" == "$GLOBAL_RECEIPT_OBJECT" ]]; then
+    info "$GLOBAL_RECEIPT unchanged"
+    return 0
+  fi
   tmp="$dir/.global-install.json.$$"
   if ! (set -C; : >"$tmp"); then
     error "could not stage the install receipt at $tmp"
@@ -431,7 +452,7 @@ global_manifest_current() {
   if [[ ! -f "$f" ]]; then
     error "$f is not a regular file. Nothing was written"
   fi
-  if ! GLOBAL_MANIFEST_CURRENT="$(global_json_read_object "$f")"; then
+  if ! GLOBAL_MANIFEST_CURRENT="$(agents_json_read_object "$f")"; then
     error "$f does not hold one JSON object. Fix it or move it aside, then re-run; nothing was written"
   fi
   if ! jq -e 'select((has("entries") | not) or (.entries | type == "array"))' >/dev/null 2>&1 <<<"$GLOBAL_MANIFEST_CURRENT"; then
@@ -647,7 +668,8 @@ global_mode() {
   done
   GLOBAL_HOME="$(cd "$HOME" && pwd -P)" || error "cannot enter $HOME"
   GLOBAL_RECEIPT="$GLOBAL_HOME/$GLOBAL_RECEIPT_REL"
-  global_receipt_load
+  global_receipt_load \
+    || error "$GLOBAL_RECEIPT is not a regular file holding one Repo Skills global receipt, so install.sh --global will not replace it with its ownership receipt. Move it aside and re-run; nothing was written"
   global_scan
   manifest="$GLOBAL_HOME/$GLOBAL_MANIFEST_REL"
   global_manifest_current "$manifest"
@@ -680,6 +702,7 @@ global_mode() {
   GLOBAL_DRY_RUN=false
   echo ""
   confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
+  global_receipt_recheck "nothing was written"
   global_apply
   echo ""
   success "Repo Skills global: $GLOBAL_HOME -> $GLOBAL_LINK_ROOT/repo/$GLOBAL_CHANNEL (v$ch_version). Remove with: uninstall.sh --global"
@@ -708,7 +731,10 @@ global_uninstall() {
   GLOBAL_HOME="$(cd "$HOME" && pwd -P)" || error "cannot enter $HOME"
   GLOBAL_RECEIPT="$GLOBAL_HOME/$GLOBAL_RECEIPT_REL"
   manifest="$GLOBAL_HOME/$GLOBAL_MANIFEST_REL"
-  global_receipt_load
+  if ! global_receipt_load; then
+    warning "Ignoring $GLOBAL_RECEIPT: expected a regular file holding one Repo Skills global receipt"
+    leave+="  $GLOBAL_RECEIPT (not a regular file holding one Repo Skills global receipt)"$'\n'
+  fi
 
   # Links: every path of the layout that is ours, whatever the receipt says
   # (a receipt removed by hand must not strand a link), plus any other path the
@@ -739,7 +765,7 @@ global_uninstall() {
       :
     elif [[ -L "$manifest" || ! -f "$manifest" ]]; then
       leave+="  $manifest (a symlink or not a regular file; remove the entry for $GLOBAL_RECEIPT_ENTRY_PATH by hand)"$'\n'
-    elif ! current="$(global_json_read_object "$manifest")" \
+    elif ! current="$(agents_json_read_object "$manifest")" \
          || ! jq -e 'select((has("entries") | not) or (.entries | type == "array"))' >/dev/null 2>&1 <<<"$current"; then
       leave+="  $manifest (not one JSON object with an \"entries\" array; remove the entry for $GLOBAL_RECEIPT_ENTRY_PATH by hand)"$'\n'
     else
@@ -752,7 +778,7 @@ global_uninstall() {
         fi
       fi
     fi
-  elif [[ -f "$manifest" && ! -L "$manifest" ]] && current="$(global_json_read_object "$manifest")"; then
+  elif [[ -f "$manifest" && ! -L "$manifest" ]] && current="$(agents_json_read_object "$manifest")"; then
     while IFS= read -r path; do
       [[ -n "$path" ]] || continue
       leave+="  $manifest entry {\"path\": \"$path\"} (not recorded as added by install.sh --global)"$'\n'
@@ -766,8 +792,7 @@ global_uninstall() {
     if [[ -d "$GLOBAL_HOME/$dir" && ! -L "$GLOBAL_HOME/$dir" ]]; then remove_dirs+="$dir"$'\n'; fi
   done <<<"$GLOBAL_RECEIPT_CREATED"
 
-  if [[ -z "$remove_links" && "$do_manifest" != true \
-        && ! ( -e "$GLOBAL_RECEIPT" || -L "$GLOBAL_RECEIPT" ) ]]; then
+  if [[ -z "$remove_links" && "$do_manifest" != true && -z "$GLOBAL_RECEIPT_OBJECT" ]]; then
     info "No global Repo Skills install found under $GLOBAL_HOME"
     exit 0
   fi
@@ -789,7 +814,7 @@ global_uninstall() {
       echo "    $GLOBAL_HOME/$dir"
     done <<<"$remove_dirs"
   fi
-  if [[ -e "$GLOBAL_RECEIPT" || -L "$GLOBAL_RECEIPT" ]]; then
+  if [[ -n "$GLOBAL_RECEIPT_OBJECT" ]]; then
     echo "  $GLOBAL_RECEIPT (the ownership receipt)"
   fi
   if [[ -n "$leave" ]]; then
@@ -802,6 +827,7 @@ global_uninstall() {
     read -r -p "Proceed? [y/N] " reply || reply=""
     if [[ ! "$reply" =~ ^[Yy] ]]; then info "Uninstall cancelled"; exit 0; fi
   fi
+  global_receipt_recheck "nothing was removed"
 
   while IFS=$'\t' read -r p target; do
     [[ -n "$p" ]] || continue
@@ -816,7 +842,7 @@ global_uninstall() {
     global_write_manifest "$manifest" "$updated" true
     success "Removed the Repo Skills entry from $manifest"
   fi
-  if [[ -e "$GLOBAL_RECEIPT" || -L "$GLOBAL_RECEIPT" ]]; then
+  if [[ -n "$GLOBAL_RECEIPT_OBJECT" ]]; then
     rm -f -- "$GLOBAL_RECEIPT" || error "could not remove $GLOBAL_RECEIPT"
     info "Removed $GLOBAL_RECEIPT"
   fi
