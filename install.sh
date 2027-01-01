@@ -2682,6 +2682,34 @@ fi
 # gitignored destination, normal end) so the warning fires on every one.
 resync_ignore_warn_dead_pins
 
+# Keep the working copy and both helpers' backups together. The subshell
+# cleans them up and restores TMPDIR before confirmation or any real edit.
+preview_shell_wrappers() (  # <rcfile> <shell> <flags>
+  local rc="$1" shell="$2" flags="$3" dir before after
+  preview_error() { warning "shell wrapper: could not prepare a preview: $*"; exit 1; }
+
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/repo-skills-preview.XXXXXX")" \
+    || preview_error "could not create a temporary directory"
+  trap 'rm -rf -- "$dir" || exit 1' EXIT
+  export TMPDIR="$dir"
+  after="$dir/rc"
+  if [[ -f "$rc" ]]; then
+    cp "$rc" "$after" || preview_error "could not copy $rc"
+  fi
+
+  # Claude creates a missing rc and backs up the original (possibly empty)
+  # contents. Save that path before Codex replaces SHELL_WRAPPER_BACKUP.
+  shell_wrapper_install "$after" "$flags" || preview_error "$SHELL_WRAPPER_ERROR"
+  before="$SHELL_WRAPPER_BACKUP"
+  shell_wrapper_install_codex "$after" || preview_error "$SHELL_WRAPPER_ERROR"
+
+  echo ""
+  info "claude + codex shell wrappers ($shell) would change $rc:"
+  # diff returns 1 for pending changes. Any other failure must stop the edit.
+  { diff -u "$before" "$after" || [[ $? == 1 ]]; } | tail -n +3 \
+    || preview_error "could not show the diff for $rc"
+)
+
 # 3g. Optional shell `claude` wrapper — surfaces a pending /repo:handoff note
 # to the HUMAN before Claude starts (the SessionStart hook above is the half
 # Claude itself sees). This is the one thing install.sh writes outside the
@@ -2704,20 +2732,7 @@ else
     if ! shell_wrapper_plan "$SW_RC"; then
       warning "claude shell wrapper: $SHELL_WRAPPER_ERROR"
     else
-      SW_PREVIEW_BEFORE="$(mktemp)"
-      [[ -f "$SW_RC" ]] && cp "$SW_RC" "$SW_PREVIEW_BEFORE" || : >"$SW_PREVIEW_BEFORE"
-      SW_PREVIEW_AFTER="$(mktemp)"
-      cp "$SW_PREVIEW_BEFORE" "$SW_PREVIEW_AFTER"
-      if ! shell_wrapper_install "$SW_PREVIEW_AFTER" "$SHELL_WRAPPER_FLAGS" \
-        || ! shell_wrapper_install_codex "$SW_PREVIEW_AFTER"; then
-        warning "shell wrapper: could not prepare a preview: $SHELL_WRAPPER_ERROR"
-        rm -f "$SW_PREVIEW_BEFORE" "$SW_PREVIEW_AFTER"
-      else
-        echo ""
-        info "claude + codex shell wrappers ($SW_SHELL) would change $SW_RC:"
-        diff -u "$SW_PREVIEW_BEFORE" "$SW_PREVIEW_AFTER" | tail -n +3 || true
-        rm -f "$SW_PREVIEW_BEFORE" "$SW_PREVIEW_AFTER" "$SHELL_WRAPPER_BACKUP"
-
+      if preview_shell_wrappers "$SW_RC" "$SW_SHELL" "$SHELL_WRAPPER_FLAGS"; then
         SW_PROCEED=false
         if [[ "$SHELL_WRAPPER" == true ]]; then
           SW_PROCEED=true

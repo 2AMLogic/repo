@@ -6,9 +6,9 @@
 # Exit code 0 = all tests pass, 1 = failures detected.
 #
 # Structured like test-session-start-handoff.sh / test-install-claude-md-markers.sh
-# next door: pure bash, no test framework, PASS/FAIL counters and a summary
-# block. install.sh/uninstall.sh are driven with HOME pointed at a scratch
-# directory so real shell rc files are never touched.
+# next door: no test framework, PASS/FAIL counters and a summary block.
+# Each install fixture gets its own HOME and TMPDIR under the scratch directory.
+# Python supplies a terminal for the interactive confirmation test.
 #
 # The contract under test:
 #   - --yes without --shell-wrapper is a strict no-op (rc never read/written)
@@ -16,7 +16,7 @@
 #     function, adds `unalias claude` ahead of the function definition, and
 #     never invokes `claude` recursively (always `command claude`)
 #   - the block is marker-bounded and idempotent (re-install replaces in place)
-#   - a backup exists after every edit
+#   - only real edits leave backups, one reported recovery file per edit
 #   - fish is skipped with a clear message, rc untouched
 #   - uninstall.sh removes the block (backed up) and is a no-op once absent
 #   - the rendered banner function itself behaves correctly at runtime (fresh
@@ -63,12 +63,23 @@ assert_file_bytes_eq() {  # <label> <file-a> <file-b>
 # Fixture helpers
 # ---------------------------------------------------------------------------
 
-new_home_target() {  # <name> -> prints "home_dir target_dir" (space-separated)
-    local base="$SCRATCH/$1" home target
-    home="$base/home"; target="$base/target"
-    mkdir -p "$home" "$target"
-    git init -q "$target" 2>/dev/null
-    printf '%s %s' "$home" "$target"
+unset ZDOTDIR
+export TMPDIR
+new_home_target() {  # <name> -> home, target and TMPDIR (tab-separated)
+    local base="$SCRATCH/$1"
+    mkdir -p "$base/home" "$base/target" "$base/tmp"
+    git init -q "$base/target" 2>/dev/null
+    printf '%s\t%s\t%s' "$base/home" "$base/target" "$base/tmp"
+}
+
+assert_tmp_contents() {  # <label> [reported backup paths...]
+    local label="$1" actual
+    shift
+    if actual="$(find "$TMPDIR" -mindepth 1 -print | sort)"; then
+        assert_eq "$label: only reported backups remain in TMPDIR" "$(printf '%s\n' "$@" | sort)" "$actual"
+    else
+        no "$label: could not inspect $TMPDIR"
+    fi
 }
 
 # ===========================================================================
@@ -144,7 +155,7 @@ done < "$SCRATCH/unit2.out"
 echo ""
 echo "-- install.sh: --yes without --shell-wrapper is a strict no-op --"
 
-read -r H1 T1 <<<"$(new_home_target strict-noop)"
+IFS=$'\t' read -r H1 T1 TMPDIR <<<"$(new_home_target strict-noop)"
 cat > "$H1/.zshrc" <<'EOF'
 export FOO=bar
 EOF
@@ -154,17 +165,42 @@ OUT1="$(HOME="$H1" SHELL=/bin/zsh bash "$INSTALL_SH" -y "$T1" 2>&1)"; RC1=$?
 assert_eq "strict no-op: install exits 0" "0" "$RC1"
 assert_file_bytes_eq "strict no-op: .zshrc byte-identical" "$SCRATCH/strict-noop-before.zshrc" "$H1/.zshrc"
 assert_not_contains "strict no-op: no wrapper marker mentioned in output" "$OUT1" "REPO-SKILLS CLAUDE WRAPPER"
+assert_tmp_contents "strict no-op"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- install.sh: preview both wrappers, then decline --"
+
+IFS=$'\t' read -r H_DECLINE T_DECLINE TMPDIR <<<"$(new_home_target decline)"
+printf 'export KEEP=decline\n' > "$H_DECLINE/.bashrc"
+cp "$H_DECLINE/.bashrc" "$SCRATCH/decline-before.bashrc"
+# confirm requires a TTY on stdin. Accept the install, then decline the wrappers.
+OUT_DECLINE="$(HOME="$H_DECLINE" SHELL=/bin/bash python3 - "$INSTALL_SH" "$T_DECLINE" 2>&1 <<'PY'
+import os, subprocess, sys
+
+master, slave = os.openpty()
+os.write(master, b"y\nn\n")
+sys.exit(subprocess.run(["bash", *sys.argv[1:]], stdin=slave, timeout=60).returncode)
+PY
+)"; RC_DECLINE=$?
+assert_eq "decline: install exits 0" "0" "$RC_DECLINE"
+assert_contains "decline: previews Claude" "$OUT_DECLINE" "+# BEGIN REPO-SKILLS CLAUDE WRAPPER"
+assert_contains "decline: previews Codex" "$OUT_DECLINE" "+# BEGIN REPO-SKILLS CODEX WRAPPER"
+assert_contains "decline: skips both edits" "$OUT_DECLINE" "Skipped the claude + codex shell wrappers"
+assert_file_bytes_eq "decline: rc byte-identical" "$SCRATCH/decline-before.bashrc" "$H_DECLINE/.bashrc"
+assert_tmp_contents "decline"
 
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- install.sh --shell-wrapper: existing alias flags are preserved --"
 
-read -r H2 T2 <<<"$(new_home_target alias-preserve)"
+IFS=$'\t' read -r H2 T2 TMPDIR <<<"$(new_home_target alias-preserve)"
 cat > "$H2/.zshrc" <<'EOF'
 # my zshrc
 export FOO=bar
 alias claude='command claude --dangerously-skip-permissions'
 EOF
+cp "$H2/.zshrc" "$SCRATCH/alias-before.zshrc"
 
 OUT2="$(HOME="$H2" SHELL=/bin/zsh bash "$INSTALL_SH" -y --shell-wrapper "$T2" 2>&1)"; RC2=$?
 BODY2="$(cat "$H2/.zshrc")"
@@ -184,14 +220,19 @@ FUNC_POS="${BODY2%%claude() {*}"
 assert_eq "alias-preserve: unalias precedes 'claude()' textually" "true" \
     "$([[ ${#UNALIAS_POS} -lt ${#FUNC_POS} ]] && echo true || echo false)"
 
-# A backup must exist after the edit.
-BACKUP2="$(printf '%s\n' "$OUT2" | grep -o '/[^ ]*\.zshrc\.repo-skills-backup\.[A-Za-z0-9]*' | tail -1)"
-if [[ -n "$BACKUP2" && -f "$BACKUP2" ]]; then
-    ok "alias-preserve: backup file exists"
-    assert_contains "alias-preserve: backup holds the pre-edit content" "$(cat "$BACKUP2")" "alias claude='command claude --dangerously-skip-permissions'"
-else
-    no "alias-preserve: backup file exists" "no backup path found/created (parsed: [$BACKUP2])"
-fi
+# The two reported backups must recover the original and the Claude-only edit.
+reported_backup() {
+    grep -F "Installed $1 shell wrapper" <<< "$OUT2" |
+        sed -n 's|.*(backed up to \(.*/\.zshrc\.repo-skills-backup\.[A-Za-z0-9]*\)).*|\1|p'
+}
+CLAUDE_BACKUP="$(reported_backup claude)"
+CODEX_BACKUP="$(reported_backup codex)"
+sed '/^# BEGIN REPO-SKILLS CODEX WRAPPER$/,$d' "$H2/.zshrc" > "$SCRATCH/alias-claude.zshrc"
+assert_file_bytes_eq "alias-preserve: Claude backup holds original rc" "$SCRATCH/alias-before.zshrc" "$CLAUDE_BACKUP"
+assert_file_bytes_eq "alias-preserve: Codex backup holds Claude edit" "$SCRATCH/alias-claude.zshrc" "$CODEX_BACKUP"
+assert_tmp_contents "alias-preserve" "$CLAUDE_BACKUP" "$CODEX_BACKUP"
+assert_contains "alias-preserve: preview matches the applied diff" "$OUT2" \
+    "$(diff -u "$SCRATCH/alias-before.zshrc" "$H2/.zshrc" | tail -n +3)"
 
 # Idempotency: re-running with the same flag yields byte-identical content and
 # exactly one marker pair.
@@ -206,7 +247,7 @@ assert_eq "alias-preserve: exactly one marker pair after re-install" "1" "$N_BEG
 echo ""
 echo "-- install.sh --shell-wrapper: no pre-existing alias --"
 
-read -r H3 T3 <<<"$(new_home_target no-alias)"
+IFS=$'\t' read -r H3 T3 TMPDIR <<<"$(new_home_target no-alias)"
 cat > "$H3/.bashrc" <<'EOF'
 export FOO=bar
 EOF
@@ -220,7 +261,7 @@ assert_not_contains "no-alias: no stray double space from empty flags" "$BODY3" 
 echo ""
 echo "-- install.sh --shell-wrapper: rc file does not exist yet --"
 
-read -r H4 T4 <<<"$(new_home_target missing-rc)"
+IFS=$'\t' read -r H4 T4 TMPDIR <<<"$(new_home_target missing-rc)"
 # H4/.zshrc deliberately not created.
 HOME="$H4" SHELL=/bin/zsh bash "$INSTALL_SH" -y --shell-wrapper "$T4" >/dev/null 2>&1
 if [[ -f "$H4/.zshrc" ]]; then
@@ -234,7 +275,7 @@ fi
 echo ""
 echo "-- install.sh --shell-wrapper: fish is skipped, rc untouched --"
 
-read -r H5 T5 <<<"$(new_home_target fish-skip)"
+IFS=$'\t' read -r H5 T5 TMPDIR <<<"$(new_home_target fish-skip)"
 OUT5="$(HOME="$H5" SHELL=/usr/local/bin/fish bash "$INSTALL_SH" -y --shell-wrapper "$T5" 2>&1)"; RC5=$?
 assert_eq "fish-skip: install still exits 0" "0" "$RC5"
 assert_contains "fish-skip: clear skip message" "$OUT5" "fish"
@@ -248,7 +289,7 @@ fi
 echo ""
 echo "-- install.sh --shell-wrapper: unparseable existing alias bails cleanly --"
 
-read -r H6 T6 <<<"$(new_home_target alias-unparseable)"
+IFS=$'\t' read -r H6 T6 TMPDIR <<<"$(new_home_target alias-unparseable)"
 cat > "$H6/.zshrc" <<'EOF'
 # my zshrc
 alias claude='some-wrapper-script.sh --flag'
@@ -264,9 +305,10 @@ assert_file_bytes_eq "alias-unparseable: rc byte-identical (never guessed)" "$SC
 echo ""
 echo "-- install.sh --dry-run --shell-wrapper: enumerates without writing --"
 
-read -r H7 T7 <<<"$(new_home_target dry-run)"
+IFS=$'\t' read -r H7 T7 TMPDIR <<<"$(new_home_target dry-run)"
 DRY7="$(HOME="$H7" SHELL=/bin/zsh bash "$INSTALL_SH" --dry-run --shell-wrapper "$T7" 2>&1)"
 assert_contains "dry-run: mentions the rc path" "$DRY7" "$H7/.zshrc"
+assert_tmp_contents "dry-run"
 if [[ -f "$H7/.zshrc" ]]; then
     no "dry-run: writes nothing" ".zshrc was created"
 else
@@ -277,7 +319,7 @@ fi
 echo ""
 echo "-- uninstall.sh: removes the block, backs it up, leaves the rest byte-identical --"
 
-read -r H8 T8 <<<"$(new_home_target uninstall-roundtrip)"
+IFS=$'\t' read -r H8 T8 TMPDIR <<<"$(new_home_target uninstall-roundtrip)"
 cat > "$H8/.zshrc" <<'EOF'
 # my zshrc
 export FOO=bar
@@ -304,7 +346,7 @@ assert_not_contains "uninstall-roundtrip: second run reports no removal" "$OUT9"
 echo ""
 echo "-- guard: ambiguous marker layout is refused, never guessed --"
 
-read -r H10 T10 <<<"$(new_home_target ambiguous)"
+IFS=$'\t' read -r H10 T10 TMPDIR <<<"$(new_home_target ambiguous)"
 cat > "$H10/.zshrc" <<'EOF'
 # BEGIN REPO-SKILLS CLAUDE WRAPPER
 first (hand-duplicated)
@@ -318,6 +360,30 @@ cp "$H10/.zshrc" "$SCRATCH/ambiguous-before.zshrc"
 OUT10="$(HOME="$H10" SHELL=/bin/zsh bash "$INSTALL_SH" -y --shell-wrapper "$T10" 2>&1)"
 assert_contains "ambiguous: reports refusal" "$OUT10" "ambiguous REPO-SKILLS CLAUDE WRAPPER marker layout"
 assert_file_bytes_eq "ambiguous: rc untouched" "$SCRATCH/ambiguous-before.zshrc" "$H10/.zshrc"
+assert_tmp_contents "ambiguous Claude markers"
+
+# Codex refuses this after the Claude preview has already created its backup.
+IFS=$'\t' read -r H11 T11 TMPDIR <<<"$(new_home_target unmatched-codex)"
+printf 'export KEEP=malformed\n# BEGIN REPO-SKILLS CODEX WRAPPER\n' > "$H11/.bashrc"
+cp "$H11/.bashrc" "$SCRATCH/unmatched-before.bashrc"
+OUT11="$(HOME="$H11" SHELL=/bin/bash bash "$INSTALL_SH" -y --shell-wrapper "$T11" 2>&1)"; RC11=$?
+assert_eq "unmatched Codex: install still exits 0" "0" "$RC11"
+assert_contains "unmatched Codex: reports preview error" "$OUT11" "could not prepare a preview: ambiguous REPO-SKILLS CODEX WRAPPER"
+assert_file_bytes_eq "unmatched Codex: rc byte-identical" "$SCRATCH/unmatched-before.bashrc" "$H11/.bashrc"
+assert_tmp_contents "unmatched Codex"
+
+# A diff error comes after both preview backups exist. It must not authorize
+# either real edit, even when --shell-wrapper was explicit.
+IFS=$'\t' read -r H12 T12 TMPDIR <<<"$(new_home_target diff-error)"
+printf 'export KEEP=diff\n' > "$H12/.bashrc"
+cp "$H12/.bashrc" "$SCRATCH/diff-before.bashrc"
+printf '#!/bin/sh\nexit 2\n' > "$H12/diff"
+chmod +x "$H12/diff"
+OUT12="$(PATH="$H12:$PATH" HOME="$H12" SHELL=/bin/bash bash "$INSTALL_SH" -y --shell-wrapper "$T12" 2>&1)"; RC12=$?
+assert_eq "diff error: install still exits 0" "0" "$RC12"
+assert_contains "diff error: reports preview error" "$OUT12" "could not prepare a preview"
+assert_file_bytes_eq "diff error: rc byte-identical" "$SCRATCH/diff-before.bashrc" "$H12/.bashrc"
+assert_tmp_contents "diff error"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -429,7 +495,7 @@ assert_eq "runtime: missing helpers -> transparent passthrough, argv unchanged" 
 echo ""
 echo "-- codex install.sh --shell-wrapper: both wrapper blocks land together --"
 
-read -r HCX TCX <<<"$(new_home_target codex-install)"
+IFS=$'\t' read -r HCX TCX TMPDIR <<<"$(new_home_target codex-install)"
 cat > "$HCX/.zshrc" <<'EOF'
 # my zshrc
 export FOO=bar
@@ -469,7 +535,7 @@ assert_not_contains "codex-uninstall: no claude marker remains" "$(cat "$HCX/.zs
 echo ""
 echo "-- codex uninstall: unrelated rc content is preserved --"
 
-read -r HCXP TCXP <<<"$(new_home_target codex-preserve)"
+IFS=$'\t' read -r HCXP TCXP TMPDIR <<<"$(new_home_target codex-preserve)"
 cat > "$HCXP/.zshrc" <<'EOF'
 export BEFORE=1
 alias ll='ls -la'
