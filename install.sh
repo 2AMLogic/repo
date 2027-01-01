@@ -878,7 +878,9 @@ linked_stage_settings() {
   local unusable="could not prepare the hooks in $SETTINGS_JSON. It must hold one JSON object whose hooks are lists of matcher blocks, each with a list of hook objects. Fix the file and re-run"
   # Opening a FIFO or a device can block forever, so look before reading.
   if [[ -f "$SETTINGS_JSON" ]]; then
-    cp -p -- "$SETTINGS_JSON" "$staged" || error "could not read $SETTINGS_JSON"
+    # Keep mktemp's private, writable mode. A read-only copy makes mv prompt
+    # on a terminal, and the preview hides that prompt.
+    cat <"$SETTINGS_JSON" >"$staged" || error "could not read $SETTINGS_JSON"
   elif [[ -e "$SETTINGS_JSON" || -L "$SETTINGS_JSON" ]]; then
     error "$SETTINGS_JSON is not a regular file or a link to one"
   else

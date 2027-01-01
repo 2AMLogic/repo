@@ -104,6 +104,25 @@ link_install() {  # <target> [install.sh args...] — output in LINK_OUT, status
     LINK_RC=$?
 }
 
+# Keep a terminal open on stdin without answering any prompts. Bound the
+# whole process group so a waiting mv cannot hang the suite.
+tty_link_install() {
+    local tgt="$1"; shift
+    LINK_OUT="$(cd "$tgt" && HOME="$FAKE_HOME" TMPDIR="$SCRATCH" python3 - bash "$INSTALL_SH" "$@" "$tgt" 2>&1 <<'PY'
+import os, signal, subprocess, sys
+master, slave = os.openpty()
+proc = subprocess.Popen(sys.argv[1:], stdin=slave, start_new_session=True)
+try:
+    sys.exit(proc.wait(timeout=15))
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
+    sys.exit(124)
+PY
+)"
+    LINK_RC=$?
+}
+
 copy_install() {  # <target> [install.sh args...] — the default, copy mode
     local tgt="$1"; shift
     (cd "$tgt" && HOME="$FAKE_HOME" bash "$INSTALL_SH" -y "$@" "$tgt" >/dev/null 2>&1 </dev/null)
@@ -1518,6 +1537,22 @@ assert_eq "a link to a regular file previews as usual and writes nothing" "Bash 
 link_install "$ODD" --link --root "$ROOT" -y
 assert_eq "...and the run wires those dispatchers, keeping the other settings" "$PREVIEWED/kept" \
     "$(installed_dispatchers "$ODD" "$ROOT/repo/stable/hooks/dispatch.sh")/$(jq -r .model "$ODD/.claude/settings.json")"
+
+# Copying mode 0444 onto the staging file makes mv prompt only on a terminal.
+# The preview suppresses that prompt, so the user cannot see why it waits.
+RO="$SCRATCH/readonly-settings"; new_target "$RO"; mkdir -p "$RO/.claude"
+echo '{"model":"kept"}' >"$RO/.claude/settings.json"
+chmod 0444 "$RO/.claude/settings.json"
+RO_BEFORE="$(tree_fingerprint "$RO")"
+tty_link_install "$RO" --link --root "$ROOT" --dry-run
+assert_eq "the preview of read-only settings finishes without terminal input" "0" "$LINK_RC"
+assert_eq "...and lists all three dispatchers" "Bash startup resume" "$(previewed_dispatchers "$LINK_OUT")"
+assert_eq "...leaving the consumer untouched" "$RO_BEFORE" "$(tree_fingerprint "$RO")"
+assert_eq "...including the read-only mode" "$RO/.claude/settings.json" "$(find "$RO/.claude/settings.json" -perm 0444)"
+tty_link_install "$RO" --link --root "$ROOT" -y
+assert_eq "the link also finishes without terminal input" "0" "$LINK_RC"
+assert_eq "...and installs all three dispatchers alongside the original setting" "Bash startup resume/kept" \
+    "$(installed_dispatchers "$RO" "$ROOT/repo/stable/hooks/dispatch.sh")/$(jq -r .model "$RO/.claude/settings.json")"
 
 COPY_EXTRAS="$SCRATCH/copy-extras"; new_target "$COPY_EXTRAS"; copy_install "$COPY_EXTRAS"
 mkdir -p "$COPY_EXTRAS/.agents/skills/repo/references"
