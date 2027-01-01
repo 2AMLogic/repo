@@ -1305,7 +1305,19 @@ assert_eq "copy mode writes nothing under the foreign link" "" "$(ls -A "$FOREIG
 
 # Switching linked -> copy is a plain copy install, and leaves no link behind.
 link_install "$CG" --link --root "$ROOT" -y --no-guard >/dev/null 2>&1
+# Git cannot probe below the links until apply removes them. A broader rule
+# may then cover both sidecars, so neither addition is certain at preview time.
+echo '*.json' >"$CG/.gitignore"
+CG_BEFORE="$(tree_fingerprint "$CG")"
+CG_PLAN="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --dry-run "$CG" 2>&1)"
+assert_eq "linked to copy: preview succeeds" "0" "$?"
+assert_eq "linked to copy: preview preserves the links and consumer files" "$CG_BEFORE" "$(tree_fingerprint "$CG")"
+CG_CONDITION="if the path is not ignored after unlinking"
+assert_eq "linked to copy: both unresolved rules are conditional" \
+    "  $CG/.gitignore (.claude/skills/repo/.install-local.json entry $CG_CONDITION + .agents/skills/repo/.install-local.json entry $CG_CONDITION)" \
+    "$(grep -F "  $CG/.gitignore" <<<"$CG_PLAN")"
 copy_install "$CG" -y
+assert_eq "linked to copy: the broader rule covers both sidecars after unlinking" '*.json' "$(cat "$CG/.gitignore")"
 assert_eq "switching linked -> copy removes the links" "" "$(find "$CG/.claude" "$CG/.agents" -type l 2>/dev/null)"
 if [[ -f "$CG/.claude/skills/repo/SKILL.md" && ! -L "$CG/.claude/skills/repo" ]]; then ok "switching linked -> copy restores a real copied skill directory"; else no "switching linked -> copy restores a real copied skill directory"; fi
 if [[ ! -e "$CG/.repo/install-metadata.json" ]]; then ok "the linked metadata is removed by the switch"; else no "the linked metadata is removed by the switch"; fi
@@ -1323,6 +1335,15 @@ else
     no "consumer config and metadata live in .repo/, outside every linked directory"
 fi
 assert_eq "nothing under the consumer's .repo is a link into the root" "" "$(find "$CS/.repo" -type l 2>/dev/null)"
+
+# Both literal rules survived the switch to linked mode. They settle the
+# decision even though Git cannot probe through the symlinks.
+CS_PLAN="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --dry-run "$CS" 2>&1)"
+assert_eq "copy to linked to copy: preview succeeds" "0" "$?"
+assert_not_contains "copy to linked to copy: preview omits existing rules" "$CS_PLAN" "  $CS/.gitignore"
+copy_install "$CS"
+assert_eq "copy to linked to copy: apply succeeds" "0" "$?"
+assert_eq "copy to linked to copy: the ignore file stays byte-identical" "$GITIGNORE_BEFORE" "$(cksum <"$CS/.gitignore")"
 [[ "$FAIL" -eq "$L7_FAIL" ]] && { L7=yes; L8=yes; }
 
 # ---------------------------------------------------------------------------

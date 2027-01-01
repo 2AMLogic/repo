@@ -245,6 +245,58 @@ else
 fi
 [[ "$C4_RC" -eq 0 && "$C4_BEFORE" == "$C4_AFTER" && -z "$C4_MISSING" && -z "$C4_EXTRA" && -z "$C4_REPEATED" ]] && C4=yes
 
+# A path comparison cannot see which rules will be appended to an existing
+# .gitignore. Compare the single root listing to the actual additions in order.
+# test-guard-engine.sh covers the successful download with its pinned fixture.
+check_ignore_preview() {  # <target> [install flags...]
+    local target="$1" before lines=0 preview entries="" rule expected=""
+    shift
+    local label="${target##*/}" ignore="$target/.gitignore"
+    local install=(bash "$REPO_ROOT/install.sh" -y --skills=help "$@")
+    [[ ! -f "$ignore" ]] || lines="$(awk 'END { print NR }' "$ignore")"
+    before="$(tree_fingerprint "$target")"
+    preview="$(HOME="$FAKE_HOME" "${install[@]}" --dry-run "$target" 2>&1)"
+    assert_eq "$label: preview succeeds" "0" "$?"
+    assert_eq "$label: preview leaves the target and index intact" "$before" "$(tree_fingerprint "$target")"
+    HOME="$FAKE_HOME" "${install[@]}" "$target" >/dev/null 2>&1 </dev/null
+    assert_eq "$label: apply succeeds" "0" "$?"
+    if [[ -f "$ignore" ]]; then
+        while IFS= read -r rule; do
+            entries+="${entries:+ + }$rule entry"
+        done < <(awk -v n="$lines" 'NR > n && NF && !/^#/' "$ignore")
+    fi
+    [[ -z "$entries" ]] || expected="  $ignore ($entries)"
+    assert_eq "$label: preview lists only the appended rules on one line" \
+        "$expected" "$(grep -F "  $ignore" <<<"$preview")"
+    preview="$(HOME="$FAKE_HOME" "${install[@]}" --dry-run "$target" 2>&1)"
+    assert_eq "$label: repeat preview succeeds" "0" "$?"
+    assert_not_contains "$label: repeat preview omits the root .gitignore" "$preview" "  $ignore"
+}
+
+C4_IGNORE_FAIL="$FAIL"
+C4_COMMAND="$SCRATCH/ignored-command"; new_target "$C4_COMMAND"
+echo '.claude/commands/repo/help.md' >"$C4_COMMAND/.gitignore"
+check_ignore_preview "$C4_COMMAND" --no-codex
+C4_SIDECAR="$SCRATCH/ignored-sidecar"; new_target "$C4_SIDECAR"
+echo '.claude/skills/repo/.install-local.json' >"$C4_SIDECAR/.gitignore"
+check_ignore_preview "$C4_SIDECAR" --no-codex
+C4_DEV="$SCRATCH/partial-dev"; new_target "$C4_DEV"
+printf '%s\n' '.claude/' '.agents/skills/repo/' >"$C4_DEV/.gitignore"
+check_ignore_preview "$C4_DEV" --dev
+# Only Claude's sidecar will be untracked. Git still sees the tracked legacy
+# Codex file even under a broad ignore rule.
+C4_TRACKED="$SCRATCH/tracked-sidecar"; new_target "$C4_TRACKED"
+mkdir -p "$C4_TRACKED/.claude/skills/repo" "$C4_TRACKED/.agents/skills/repo"
+echo '{}' >"$C4_TRACKED/.claude/skills/repo/.install-local.json"
+echo '{}' >"$C4_TRACKED/.agents/skills/repo/.install-local.json"
+git -C "$C4_TRACKED" add .claude/skills/repo/.install-local.json .agents/skills/repo/.install-local.json
+assert_eq "fixture tracks both sidecars" "0" "$?"
+echo '*.json' >"$C4_TRACKED/.gitignore"
+check_ignore_preview "$C4_TRACKED"
+C4_DISABLED="$SCRATCH/disabled-guard"; new_target "$C4_DISABLED"
+check_ignore_preview "$C4_DISABLED" --no-guard --guard-engine=rust
+[[ "$FAIL" == "$C4_IGNORE_FAIL" ]] || C4=no
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- C3: -y completes with no TTY --"
