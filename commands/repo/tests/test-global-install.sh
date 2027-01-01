@@ -485,6 +485,75 @@ assert_eq "and the receipt does not claim that entry" "false" "$(receipt_field "
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- one receipt covers one exact skills.json entry, even after user edits --"
+CANARY="$ROOT/repo/canary/codex-skills"
+for action in uninstall switch; do
+    H_P="$SCRATCH/h-shared-path-$action"; mkdir -p "$H_P"
+    ginstall "$H_P" -y
+    MANIFEST="$H_P/.gemini/config/skills.json"
+    jq '.entries += [.entries[0] | .exclude += ["mine"]]' "$MANIFEST" >"$MANIFEST.new" && mv "$MANIFEST.new" "$MANIFEST"
+    CUSTOM="$(jq -ce '.entries[1]' "$MANIFEST")" || exit 1
+    if [[ "$action" == switch ]]; then
+        ginstall "$H_P" -y --link=canary
+        assert_eq "switching channels keeps the custom entry next to the new registration" \
+            "$CUSTOM
+{\"path\":\"$CANARY\",\"exclude\":[\"references\"]}" "$(manifest_entries "$H_P")"
+        assert_eq "the receipt claims the new registration" "$CANARY" "$(receipt_field "$H_P" '.manifest_entry_path')"
+    fi
+    guninstall "$H_P" -y
+    assert_eq "uninstall succeeds with a shared path ($action)" "0" "$G_RC"
+    assert_eq "the custom entry at the same path survives $action" "$CUSTOM" "$(manifest_entries "$H_P")"
+done
+
+H_P="$SCRATCH/h-edited-entry"; mkdir -p "$H_P"
+ginstall "$H_P" -y
+MANIFEST="$H_P/.gemini/config/skills.json"
+jq -c '.entries[0].exclude += ["mine"]' "$MANIFEST" >"$MANIFEST.new" && mv "$MANIFEST.new" "$MANIFEST"
+cp "$MANIFEST" "$SCRATCH/edited.before"
+ginstall "$H_P" --dry-run --link=canary
+assert_contains "switching away from an edited entry previews only an addition" "$G_OUT" "$MANIFEST  (register $CANARY"
+ginstall "$H_P" -y
+assert_eq "reinstalling the same channel releases the edited entry" "false" "$(receipt_field "$H_P" 'has("manifest_entry_path")')"
+guninstall "$H_P" -y
+assert_eq "reinstall and uninstall leave the edited manifest byte-identical" "0" \
+    "$(cmp -s "$SCRATCH/edited.before" "$MANIFEST" && echo 0 || echo 1)"
+
+H_P="$SCRATCH/h-existing-canary"; mkdir -p "$H_P/.gemini/config"
+MANIFEST="$H_P/.gemini/config/skills.json"
+jq -n --arg path "$CANARY" '{entries: [{path: $path, exclude: ["mine"]}]}' >"$MANIFEST"
+chmod 0640 "$MANIFEST"
+cp "$MANIFEST" "$SCRATCH/canary.before"
+ginstall "$H_P" -y
+ginstall "$H_P" --dry-run --link=canary
+assert_contains "switching to a custom entry previews only removal of stable" "$G_OUT" \
+    "$MANIFEST  (remove the entry for $CHANNEL/codex-skills)"
+ginstall "$H_P" -y --link=canary
+assert_not_contains "the switch does not report registering the user's entry" "$G_OUT" "Registered $CANARY"
+assert_eq "the receipt leaves the custom canary entry unclaimed" "false" "$(receipt_field "$H_P" 'has("manifest_entry_path")')"
+guninstall "$H_P" -y
+assert_eq "switching to a custom registration and uninstalling preserve its bytes" "0" \
+    "$(cmp -s "$SCRATCH/canary.before" "$MANIFEST" && echo 0 || echo 1)"
+assert_eq "the custom manifest keeps its mode" "640" "$(mode_of "$MANIFEST")"
+
+H_P="$SCRATCH/h-identical-entries"; mkdir -p "$H_P"
+ginstall "$H_P" -y
+MANIFEST="$H_P/.gemini/config/skills.json"
+ORIGINAL="$(manifest_entries "$H_P")" || exit 1
+jq '.entries += .entries' "$MANIFEST" >"$MANIFEST.new" && mv "$MANIFEST.new" "$MANIFEST"
+guninstall "$H_P" -y
+assert_eq "one of two identical entries survives uninstall" "$ORIGINAL" "$(manifest_entries "$H_P")"
+ginstall "$H_P" -y
+assert_eq "an identical entry without a receipt stays unclaimed" "false" "$(receipt_field "$H_P" 'has("manifest_entry_path")')"
+
+H_P="$SCRATCH/h-cleared-entries"; mkdir -p "$H_P"
+ginstall "$H_P" -y
+MANIFEST="$H_P/.gemini/config/skills.json"
+printf '%s\n' '{"entries": []}' >"$MANIFEST"
+guninstall "$H_P" -y
+assert_eq "a stale receipt leaves the user's empty entries array alone" '{"entries": []}' "$(cat "$MANIFEST")"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "-- uninstall removes what the installer wrote and leaves the home as it was seeded --"
 H_R="$SCRATCH/h-restore"; seed_home "$H_R"
 SEED_FINGERPRINT="$(fingerprint "$H_R")"

@@ -338,40 +338,35 @@ global_receipt_save() {
   return 0
 }
 
-# global_manifest_updated <current-object> <owned-entry-path> <wanted-entry-path>
-# The object the Antigravity skills manifest should hold (compact). The entry
-# the installer owns at <owned-entry-path> is dropped unless it is the wanted
-# one, and <wanted-entry-path> is registered — excluding the channel's
-# reference guides, which are documents, not skills — when no entry with that
-# path is there already. An "entries" list that ends up empty goes with its key.
-global_manifest_updated() {
-  # Not "${1:-{\}}": bash 3.2 keeps the backslash, which is not JSON.
-  local current="${1:-}"
-  [[ -n "$current" ]] || current='{}'
-  jq -c --arg owned "$2" --arg wanted "$3" '
-    . as $obj
-    | (if has("entries") then .entries else [] end) as $e
-    | (if $owned != "" and $owned != $wanted
-       then $e | map(select((type == "object" and .path == $owned) | not))
-       else $e end)
-    | (if $wanted != "" and (($e | any(.[]?; type == "object" and .path == $wanted)) | not)
-       then . + [{path: $wanted, exclude: ["references"]}]
-       else . end)
-    as $out
-    | $obj
-    | if ($out | length) > 0 then .entries = $out else del(.entries) end
-  ' <<<"$current"
-}
+GLOBAL_MANIFEST_UPDATED=""     # the planned manifest (compact)
+GLOBAL_REMOVE_ENTRY=false      # remove one registration from the old receipt
+GLOBAL_ADD_ENTRY=false         # insert the wanted registration
+GLOBAL_ENTRY_PATH=""           # the skills.json entry this run leaves owned
 
-# global_manifest_entry_owned — true when the manifest's wanted entry is one
-# the installer added: a new entry, or the one the receipt already names.
-global_manifest_entry_owned() {  # <current-object> <owned-entry-path> <wanted-entry-path>
-  local have current="${1:-}"
+# global_manifest_plan <current-object> <wanted-entry-path> (empty on uninstall)
+# Any entry at the wanted path prevents a duplicate. Only one exact match
+# from the receipt can be removed or kept as ours. An edit makes it the user's.
+global_manifest_plan() {
+  # Not "${1:-{\}}": bash 3.2 keeps the backslash, which is not JSON.
+  local current="$1" wanted="$2" plan claim
   [[ -n "$current" ]] || current='{}'
-  have="$(jq -r --arg p "$3" 'if $p == "" then "false"
-    else any((.entries // [])[]?; type == "object" and .path == $p) end' <<<"$current")"
-  if [[ -n "$3" && ( "$have" != true || "$2" == "$3" ) ]]; then return 0; fi
-  return 1
+  plan="$(jq -er --arg owned "$GLOBAL_RECEIPT_ENTRY_PATH" --arg wanted "$wanted" '
+    def entry($path): {path: $path, exclude: ["references"]};
+    (.entries // []) as $entries
+    | (if $owned != "" then $entries | index(entry($owned)) else null end) as $i
+    | ($i != null and $owned != $wanted) as $remove
+    | ($wanted != "" and (any($entries[]; type == "object" and .path == $wanted) | not)) as $add
+    | ($add or ($i != null and $owned == $wanted)) as $claim
+    | if $remove then del(.entries[$i]) else . end
+    | if $add then .entries += [entry($wanted)]
+      elif $remove and .entries == [] then del(.entries)
+      else . end
+    | "\($remove)\t\($add)\t\($claim)\t\(tojson)"
+  ' <<<"$current")" || return 1
+  # Compact JSON escapes tabs and newlines, so only the three flags split off.
+  IFS=$'\t' read -r GLOBAL_REMOVE_ENTRY GLOBAL_ADD_ENTRY claim GLOBAL_MANIFEST_UPDATED <<<"$plan" || return 1
+  GLOBAL_ENTRY_PATH=""
+  if [[ "$claim" == true ]]; then GLOBAL_ENTRY_PATH="$wanted"; fi
 }
 
 # global_write_manifest <file> <compact-object> <existed:true|false> — publish
@@ -413,8 +408,6 @@ GLOBAL_FOREIGN=""              # "<absolute-path>TAB<description>" per line
 GLOBAL_NOTES=""                # one line per skipped surface
 GLOBAL_MANIFEST_CURRENT=""     # the manifest as it is (compact), "" when absent
 GLOBAL_MANIFEST_EXISTS=false   # the manifest file is there
-GLOBAL_MANIFEST_UPDATED=""     # what it should be (compact)
-GLOBAL_ENTRY_PATH=""           # the skills.json entry this run leaves owned
 
 # global_manifest_current <file> — the Antigravity skills manifest as it is
 # (compact), "" when absent. A manifest that exists but cannot be merged into
@@ -543,13 +536,15 @@ global_plan_text() {
     esac
     if [[ "$action" == create ]]; then global_mkdir_p "${p%/*}"; fi
   done <<<"$GLOBAL_PLAN"
-  if [[ "$GLOBAL_MANIFEST_UPDATED" == "$GLOBAL_MANIFEST_CURRENT" ]]; then
-    echo "  $manifest  (unchanged)"
-  elif [[ -n "$GLOBAL_RECEIPT_ENTRY_PATH" && "$GLOBAL_RECEIPT_ENTRY_PATH" != "$entry" ]]; then
+  if [[ "$GLOBAL_REMOVE_ENTRY" == true && "$GLOBAL_ADD_ENTRY" == true ]]; then
     echo "  $manifest  (replace the entry for $GLOBAL_RECEIPT_ENTRY_PATH with $entry)"
-  else
+  elif [[ "$GLOBAL_REMOVE_ENTRY" == true ]]; then
+    echo "  $manifest  (remove the entry for $GLOBAL_RECEIPT_ENTRY_PATH)"
+  elif [[ "$GLOBAL_ADD_ENTRY" == true ]]; then
     echo "  $manifest  (register $entry under \"entries\" for Antigravity discovery)"
     global_mkdir_p "${manifest%/*}"
+  else
+    echo "  $manifest  (unchanged)"
   fi
   echo "  $GLOBAL_RECEIPT  (ownership receipt)"
   global_mkdir_p "${GLOBAL_RECEIPT%/*}"
@@ -584,9 +579,13 @@ global_apply() {
     esac
   done <<<"$GLOBAL_PLAN"
   manifest="$GLOBAL_HOME/$GLOBAL_MANIFEST_REL"
-  if [[ "$GLOBAL_MANIFEST_UPDATED" != "$GLOBAL_MANIFEST_CURRENT" ]]; then
+  if [[ "$GLOBAL_REMOVE_ENTRY" == true || "$GLOBAL_ADD_ENTRY" == true ]]; then
     global_write_manifest "$manifest" "$GLOBAL_MANIFEST_UPDATED" "$GLOBAL_MANIFEST_EXISTS"
-    success "Registered $GLOBAL_CHANNEL_HOME/codex-skills in $manifest (Antigravity discovers repo and every repo-<command> skill there)"
+    if [[ "$GLOBAL_ADD_ENTRY" == true ]]; then
+      success "Registered $GLOBAL_CHANNEL_HOME/codex-skills in $manifest (Antigravity discovers repo and every repo-<command> skill there)"
+    else
+      success "Removed the entry for $GLOBAL_RECEIPT_ENTRY_PATH from $manifest"
+    fi
   else
     info "Unchanged $manifest"
   fi
@@ -654,11 +653,8 @@ global_mode() {
   # A manifest this run creates is the installer's to remove again; one that
   # was there is the user's, whatever it ends up holding.
   if [[ "$GLOBAL_MANIFEST_EXISTS" != true ]]; then GLOBAL_RECEIPT_MANIFEST_CREATED=true; fi
-  GLOBAL_MANIFEST_UPDATED="$(global_manifest_updated "$GLOBAL_MANIFEST_CURRENT" "$GLOBAL_RECEIPT_ENTRY_PATH" "$GLOBAL_CHANNEL_HOME/codex-skills")" \
+  global_manifest_plan "$GLOBAL_MANIFEST_CURRENT" "$GLOBAL_CHANNEL_HOME/codex-skills" \
     || error "could not compute the updated $manifest; nothing was written"
-  if global_manifest_entry_owned "$GLOBAL_MANIFEST_CURRENT" "$GLOBAL_RECEIPT_ENTRY_PATH" "$GLOBAL_CHANNEL_HOME/codex-skills"; then
-    GLOBAL_ENTRY_PATH="$GLOBAL_CHANNEL_HOME/codex-skills"
-  fi
 
   echo ""
   if [[ "$DRY_RUN" == true ]]; then
@@ -698,9 +694,9 @@ global_mode() {
 # asks unless -y, then removes exactly what it listed and never touches the
 # link root.
 global_uninstall() {
-  local rel sub surface p target recorded chan_home manifest current updated path
+  local rel sub surface p target recorded chan_home manifest current path
   local reply dir removed=0 remove_links="" leave="" remove_dirs=""
-  local do_manifest=false remove_manifest=false slashes max=0
+  local remove_manifest=false slashes max=0
   command -v jq >/dev/null 2>&1 || error "uninstall.sh --global needs jq (it reads the install receipt and skills.json)"
   if [[ -z "${HOME:-}" || ! -d "$HOME" ]]; then
     error "uninstall.sh --global removes the install from the current user's home directory and \$HOME is unset or not a directory"
@@ -743,13 +739,10 @@ global_uninstall() {
          || ! jq -e 'select((has("entries") | not) or (.entries | type == "array"))' >/dev/null 2>&1 <<<"$current"; then
       leave+="  $manifest (not one JSON object with an \"entries\" array; remove the entry for $GLOBAL_RECEIPT_ENTRY_PATH by hand)"$'\n'
     else
-      updated="$(global_manifest_updated "$current" "$GLOBAL_RECEIPT_ENTRY_PATH" "")" \
+      global_manifest_plan "$current" "" \
         || error "could not compute $manifest without the Repo Skills entry; nothing was removed"
-      if [[ "$updated" != "$current" ]]; then
-        do_manifest=true
-        if [[ "$updated" == "{}" && "$GLOBAL_RECEIPT_MANIFEST_CREATED" == true ]]; then
-          remove_manifest=true
-        fi
+      if [[ "$GLOBAL_REMOVE_ENTRY" == true && "$GLOBAL_MANIFEST_UPDATED" == "{}" && "$GLOBAL_RECEIPT_MANIFEST_CREATED" == true ]]; then
+        remove_manifest=true
       fi
     fi
   elif [[ -f "$manifest" && ! -L "$manifest" ]] && current="$(global_json_read_object "$manifest")"; then
@@ -766,7 +759,7 @@ global_uninstall() {
     if [[ -d "$GLOBAL_HOME/$dir" && ! -L "$GLOBAL_HOME/$dir" ]]; then remove_dirs+="$dir"$'\n'; fi
   done <<<"$GLOBAL_RECEIPT_CREATED"
 
-  if [[ -z "$remove_links" && "$do_manifest" != true \
+  if [[ -z "$remove_links" && "$GLOBAL_REMOVE_ENTRY" != true \
         && ! ( -e "$GLOBAL_RECEIPT" || -L "$GLOBAL_RECEIPT" ) ]]; then
     info "No global Repo Skills install found under $GLOBAL_HOME"
     exit 0
@@ -779,7 +772,7 @@ global_uninstall() {
   done <<<"$remove_links"
   if [[ "$remove_manifest" == true ]]; then
     echo "  $manifest (created by install.sh --global and empty without the Repo Skills entry)"
-  elif [[ "$do_manifest" == true ]]; then
+  elif [[ "$GLOBAL_REMOVE_ENTRY" == true ]]; then
     echo "  $manifest: the entry for $GLOBAL_RECEIPT_ENTRY_PATH (other entries and fields stay)"
   fi
   if [[ -n "$remove_dirs" ]]; then
@@ -812,8 +805,8 @@ global_uninstall() {
   if [[ "$remove_manifest" == true ]]; then
     rm -f -- "$manifest" || error "could not remove $manifest"
     success "Removed $manifest"
-  elif [[ "$do_manifest" == true ]]; then
-    global_write_manifest "$manifest" "$updated" true
+  elif [[ "$GLOBAL_REMOVE_ENTRY" == true ]]; then
+    global_write_manifest "$manifest" "$GLOBAL_MANIFEST_UPDATED" true
     success "Removed the Repo Skills entry from $manifest"
   fi
   if [[ -e "$GLOBAL_RECEIPT" || -L "$GLOBAL_RECEIPT" ]]; then
@@ -837,7 +830,7 @@ global_uninstall() {
   done
 
   echo ""
-  if [[ "$removed" -gt 0 || "$do_manifest" == true ]]; then
+  if [[ "$removed" -gt 0 || "$GLOBAL_REMOVE_ENTRY" == true ]]; then
     success "Repo Skills global install removed from $GLOBAL_HOME"
   else
     success "Nothing of the Repo Skills global install was left under $GLOBAL_HOME; removed its record"
