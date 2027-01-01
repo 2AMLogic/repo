@@ -1974,7 +1974,22 @@ SHIM
     chmod +x "$bin/readlink"
     REAL_READLINK="$(command -v readlink)" UNREADABLE="$1" PATH="$bin:$PATH" "${@:2}"
 }
-for kind in outside parent parent-empty parent-back removed through through-newline unreadable dotdot metadata agents-hooks claude-md; do
+# bsd_readlink <command...> — run <command> with a readlink that prints as the one
+# on macOS does: no newline of its own after a target that already ends in one.
+bsd_readlink() {
+    local bin="$SCRATCH/bsd-readlink-bin"
+    rm -rf "$bin"; mkdir "$bin"
+    cat >"$bin/readlink" <<'SHIM'
+#!/usr/bin/env bash
+out="$("$REAL_READLINK" -n "${!#}" && echo .)" || exit 1
+out="${out%.}"
+printf '%s' "$out"
+if [[ "$1" != -n && "$out" != *$'\n' ]]; then echo; fi
+SHIM
+    chmod +x "$bin/readlink"
+    REAL_READLINK="$(command -v readlink)" PATH="$bin:$PATH" "$@"
+}
+for kind in outside parent parent-empty parent-back removed through through-newline through-newline-bsd unreadable dotdot metadata agents-hooks claude-md; do
     SL="$SCRATCH/settings-link-$kind"; new_target "$SL"
     SL_SETTINGS="$SL/.claude/settings.json"
     SL_RUN=()
@@ -2005,6 +2020,14 @@ for kind in outside parent parent-empty parent-back removed through through-newl
             what="a settings.json link into a copied directory by way of a link whose name ends in a newline"
             why="reached through the copied .claude/skills/repo that linking removes"
             mv "$SL_SETTINGS" "$SL/backing.json"; ln -s "$SL/backing.json" "$SL/.claude/skills/repo/config.json"
+            ln -s skills/repo/config.json "$SL/.claude/bridge"$'\n'; ln -s "bridge"$'\n' "$SL_SETTINGS" ;;
+        through-newline-bsd)
+            # The shorter name is a link too, straight to the file that survives.
+            what="the same link beside one of the shorter name, under the readlink of macOS"
+            why="reached through the copied .claude/skills/repo that linking removes"
+            SL_RUN=(bsd_readlink)
+            mv "$SL_SETTINGS" "$SL/backing.json"; ln -s "$SL/backing.json" "$SL/.claude/skills/repo/config.json"
+            ln -s ../backing.json "$SL/.claude/bridge"
             ln -s skills/repo/config.json "$SL/.claude/bridge"$'\n'; ln -s "bridge"$'\n' "$SL_SETTINGS" ;;
         unreadable)
             what="a settings.json link that cannot be read"; why="a link on the way to $SL_SETTINGS cannot be read"
@@ -2058,12 +2081,16 @@ fi
 assert_eq "...leaving no copied hook" "0" "$(wired_count "$SN" .claude/skills/repo/hooks/)"
 assert_eq "...and writing nothing in the directory of the shorter name" "$SN_OTHER_FP" "$(tree_fingerprint "$SN_OTHER")"
 
-# The same goes for the checkout itself, which is refused under such a name.
-SNC="$SCRATCH/checkout-newline"; new_target "$SNC"; new_target "$SNC"$'\n'
+# The same goes for the checkout itself, which is refused under such a name, also
+# when a link of another name leads to it.
+SNC="$SCRATCH/checkout-newline"; new_target "$SNC"; new_target "$SNC"$'\n'; ln -s "$SNC"$'\n' "$SNC-alias"
 for args in --dry-run -y; do
     link_install "$SNC"$'\n' --link --root "$ROOT" "$args"
     assert_eq "--link $args refuses a checkout whose name ends in a newline (exit 1)" "1" "$LINK_RC"
     assert_contains "...saying why" "$LINK_OUT" "the target directory's name ends in a newline"
+    link_install "$SNC-alias" --link --root "$ROOT" "$args"
+    assert_eq "...and refuses it through a link to it (exit 1)" "1" "$LINK_RC"
+    assert_contains "...for the same reason" "$LINK_OUT" "the target directory's name ends in a newline"
 done
 assert_eq "...writing nothing there, or in the checkout with the shorter name" "" \
     "$(find "$SNC" "$SNC"$'\n' -mindepth 1 -maxdepth 1 ! -name .git)"

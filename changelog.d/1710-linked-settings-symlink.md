@@ -10,5 +10,5 @@
   before anything changes, and `--dry-run` says so. If the file is saved,
   replaced or pointed elsewhere while the links are written, the run stops and
   keeps what is there now. `install.sh` also refuses a target directory whose
-  name ends in a newline: it installed into the directory of the shorter name
-  (#1710).
+  name ends in a newline, and `--link` a symlink to one: it installed into the
+  directory of the shorter name (#1710).

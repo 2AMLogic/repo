@@ -131,6 +131,13 @@ info()    { echo -e "${BLUE}ℹ $*${NC}"; }
 success() { echo -e "${GREEN}✓ $*${NC}"; }
 warning() { echo -e "${YELLOW}⚠ $*${NC}"; }
 
+# require_exact_target <given> — stop unless TARGET, just resolved from <given>, is
+# still that directory. $(...) drops a newline that ends the name, and what is left
+# can be another checkout.
+require_exact_target() {
+  [[ "$TARGET" -ef "$1" ]] || error "the target directory's name ends in a newline, which this installer cannot handle. Nothing was changed. Rename the directory and re-run."
+}
+
 confirm() {  # <prompt> <default: Y|N> — returns 0 to proceed; honors --yes, never fails silently
   local prompt="$1" default="$2" reply
   [[ "$YES" == true ]] && return 0
@@ -1159,8 +1166,10 @@ linked_walk() {
     if [[ ! -L "$part" ]]; then LINKED_WALKED="$part"; continue; fi
     hops=$((hops + 1))
     [[ "$hops" -le 40 ]] || return 1
-    link="$(readlink "$part" && echo .)" || return 1
-    link="${link%??}" # the newline readlink adds, and the dot that protects the link's own
+    # The dot protects a newline that ends the target. -n, as without it readlink
+    # adds one of its own, but on macOS only if the target has none.
+    link="$(readlink -n "$part" && echo .)" || return 1
+    link="${link%.}"
     if [[ "$link" == /* ]]; then LINKED_WALKED=""; fi
     rest="$link/$rest"
   done
@@ -1340,7 +1349,9 @@ link_mode() {
   if [[ -z "$LINK_CHANNEL" ]]; then LINK_CHANNEL="stable"; fi
   host_validate_channel_name "$LINK_CHANNEL"
   linked_resolve_root
+  local given_target="$TARGET"
   TARGET="$(cd "$TARGET" 2>/dev/null && pwd -P)" || error "Target directory does not exist"
+  require_exact_target "$given_target" # again, as a link can lead to such a name
   SETTINGS_JSON="$TARGET/.claude/settings.json"
   LINKED_CHANNEL_HOME="$(linked_channel_dir "$LINK_ROOT" "$LINK_CHANNEL")"
   if [[ ! -f "$LINKED_CHANNEL_HOME/VERSION" ]]; then
@@ -1639,8 +1650,7 @@ fi
 [[ -n "$TARGET" ]] || TARGET="."
 _given_target="$TARGET"
 TARGET="$(cd "$TARGET" 2>/dev/null && pwd)" || error "Target directory does not exist"
-# $(...) drops a newline that ends the name, and what is left can be another checkout.
-[[ "$TARGET" -ef "$_given_target" ]] || error "the target directory's name ends in a newline, which this installer cannot handle. Nothing was changed. Rename the directory and re-run."
+require_exact_target "$_given_target"
 
 if [[ "$TARGET" == "$SOURCE_ROOT" && "$DEV" != true ]]; then
   error "Refusing to install into the repo-skills source repo itself (use --dev to dogfood via symlinks)"
