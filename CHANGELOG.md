@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.31.22 (2027-01-01)
+
+- `install.sh` removes temporary copies of `.bashrc` and `.zshrc` after the
+  shell wrapper preview, even when the preview fails or you decline the
+  wrappers. Each real edit still creates a backup and reports its path (#1633).
+
 ## 0.31.21 (2027-01-01)
 
 - When Loom or another tool already guards Bash commands, `install.sh --dry-run`
