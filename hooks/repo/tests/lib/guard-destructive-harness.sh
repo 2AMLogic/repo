@@ -17,6 +17,8 @@
 # test-guard-destructive.sh does not source this file: it defines its own
 # make_input, run_guard* and assert_* helpers under the same names, so a fix to
 # one here is usually owed to its twin there as well (repo#1178, repo#1198).
+# The exception is assert_ask_reason_matches: both take it from
+# guard-destructive-reason-assert.sh, sourced below (repo#1673).
 #
 # Portability: bash 3.2 clean (macOS stock). No associative arrays, no ${x,,}.
 
@@ -312,43 +314,10 @@ assert_ask() {
     fi
 }
 
-assert_ask_reason_matches() {
-    local description="$1"
-    local cmd="$2"
-    local pattern="$3"
-    local cwd="${4:-$TEST_REPO}"
-    TOTAL=$((TOTAL + 1))
-
-    local output reason decision decision_ok=0
-    output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
-    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$output"; then
-        decision_ok=1
-    fi
-
-    if [[ "$decision_ok" -eq 1 ]] && grep -qE "$pattern" <<<"$reason"; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $description"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: ask with reason matching /$pattern/"
-        if [[ -z "$output" ]]; then
-            echo "       Failed condition: the guard printed no output"
-        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
-            echo "       Failed condition: the captured output is not parseable JSON"
-        elif [[ "$decision_ok" -eq 0 ]]; then
-            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
-            echo "       Failed condition: permissionDecision is not \"ask\" (got: $decision)"
-        else
-            echo "       Failed condition: the reason does not match the pattern"
-        fi
-        printf '       Raw reason (%s bytes): %q\n' "${#reason}" "$reason"
-        printf '       Raw output (%s bytes): %q\n' "${#output}" "$output"
-        echo -e "       Got: $output"
-    fi
-}
+# assert_ask_reason_matches and its print helpers. It calls the run_guard
+# above, so a case that names no directory still runs in TEST_REPO.
+# shellcheck source=guard-destructive-reason-assert.sh
+. "$SCRIPT_DIR/guard-destructive-reason-assert.sh"
 
 assert_allow() {
     local description="$1"
