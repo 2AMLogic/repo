@@ -105,26 +105,31 @@ linked_surface_channel() {  # <consumer-root> <consumer-relative-path>
 
 # Match the dispatcher assignment and invocation emitted by linked_cmd. Older
 # installations used double quotes. An ordinary command mentioning the path
-# stays owned by its author.
+# stays owned by its author. A hook without a string command is never ours.
 LINKED_HOOK_JQ='def linked_dispatch($l):
-  (.command // "") as $cmd | "; if [ -x \"$d\" ]; then exec \"$d\" " as $invoke |
+  ((.command? | strings) // "") as $cmd | "; if [ -x \"$d\" ]; then exec \"$d\" " as $invoke |
   ($l != "" and ($cmd | (startswith("d=" + ($l | @sh) + $invoke) or
                           startswith("d=\"" + $l + "\"" + $invoke))));
-  def is_ours($c; $l): ((.command // "") == $c or (.command // "") == ("\"" + $c + "\"") or linked_dispatch($l));
+  def is_ours($c; $l): ((.command? | strings) // "") as $cmd |
+    ($cmd == $c or $cmd == ("\"" + $c + "\"") or linked_dispatch($l));
   def is_ours($c): is_ours($c; ""); '
 
-# Follow a settings symlink only to a regular file inside the consumer checkout.
+# Resolve the parent too. A regular file can move outside the checkout when
+# .claude is replaced by a link between the uninstall preview and confirmation.
 hook_settings_path() {
-  local path="$1" root
-  if [[ -L "$path" ]]; then
-    if ! path="$(realpath "$1" 2>/dev/null)" ||
-       ! root="$(cd "$TARGET" && pwd -P)" ||
-       [[ "$path" != "${root%/}/"* || ! -f "$path" || ! "$path" -ef "$1" ]]; then
-      warning "Skipping hook settings update: cannot resolve $1 to a regular file inside $TARGET. Update the hook commands by hand." >&2
-      return 1
-    fi
-  elif [[ -e "$path" && ! -f "$path" ]]; then
-    warning "Skipping hook settings update: $path is not a regular file." >&2
+  local path root parent="${1%/*}"
+  root="$(cd "$TARGET" && pwd -P)" || return 1
+  if [[ -L "$1" ]]; then
+    path="$(realpath "$1" 2>/dev/null)" || path=""
+  elif [[ -e "$parent" || -L "$parent" ]]; then
+    path="$(cd "$parent" 2>/dev/null && pwd -P)/${1##*/}" || path=""
+  else
+    # A new consumer may have no .claude directory yet.
+    path="${root%/}/${1#"$TARGET"/}"
+  fi
+  if [[ "$path" != "${root%/}/"* ||
+        ( ( -e "$1" || -L "$1" ) && ( ! -f "$path" || ! "$path" -ef "$1" ) ) ]]; then
+    warning "Skipping hook settings update: cannot resolve $1 to a regular file inside $TARGET. Update the hook commands by hand." >&2
     return 1
   fi
   printf '%s\n' "$path"
@@ -140,7 +145,7 @@ write_hook_settings() (
   cp -p "$settings" "$tmp" || return 1
   mode="$(stat -c '%a' "$tmp" 2>/dev/null || stat -f '%Lp' "$tmp")" || return 1
   chmod u+w "$tmp" || return 1
-  jq "$@" "$settings" >"$tmp" || return 1
+  jq -e "$@" "$settings" >"$tmp" || return 1
   chmod "$mode" "$tmp" || return 1
   mv -f "$tmp" "$settings"
 )
@@ -153,14 +158,18 @@ remove_hook_entries() {
   shift 4
   [[ -f "$settings" ]] || return 0
   defs="$LINKED_HOOK_JQ def ours: $predicate;"'
-    def affected_group: any(.hooks?[]?; ours);
+    def affected_group: type == "object" and (.hooks | type == "array" and any(.[]; ours));
     def affected_events:
       ($events | split(" ")[]) as $key
       | select(.hooks[$key] | type == "array" and any(.[]; affected_group))
       | $key;'
-  jq -se --arg events "$events" "$@" "$defs"'
-    length == 1 and (.[0] | any(affected_events; true))
-  ' "$settings" >/dev/null 2>&1 || return 0
+  # With -e only status 1 means the predicate was false. A failed read or
+  # evaluation must stop the caller before it removes the corresponding files.
+  jq -e --arg events "$events" "$@" "$defs"'any(affected_events; true)' "$settings" >/dev/null || {
+    [[ $? == 1 ]] && return 0
+    warning "Failed to inspect $settings — left unchanged"
+    return 1
+  }
 
   if write_hook_settings "$settings" --arg events "$events" "$@" "$defs"'
     reduce affected_events as $key (.;

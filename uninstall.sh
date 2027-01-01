@@ -383,7 +383,10 @@ remove_installed_path() {  # <target-relative-dir>
 # can be repeated. The prompt may have waited: edit only the file it listed.
 [[ "$(hook_settings_path "$TARGET/.claude/settings.json" 2>/dev/null)" == "$SETTINGS_JSON" ]] ||
   error "$TARGET/.claude/settings.json changed after the list above was printed. Nothing was removed. Run uninstall.sh again to review the new list."
-if command -v jq >/dev/null 2>&1; then
+# Standalone uninstall skips malformed settings. A failure while inspecting or
+# editing a valid settings object still stops removal of the installed scripts.
+if [[ -f "$SETTINGS_JSON" ]] && command -v jq >/dev/null 2>&1 &&
+   jq -se 'length == 1 and (.[0] | type == "object")' "$SETTINGS_JSON" >/dev/null 2>&1; then
   if [[ "$LINKED" == true ]]; then _pt_label="PreToolUse dispatcher entry (linked mode)"; else _pt_label="PreToolUse guard entry"; fi
   remove_hook_entries "$SETTINGS_JSON" PreToolUse 'is_ours($c; $l)' "$_pt_label" \
     --arg c "$HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH"

@@ -95,7 +95,7 @@ fi
 #     (bare or double-quoted), under every matcher we manage, with no owned
 #     absolute commands left under those matchers.
 jq -e --arg c "$HOOK" --arg abs "$ABS" '
-      def is_ours($c): ((.command // "") | (. == $c or . == ("\"" + $c + "\"")));
+      def is_ours($c): (((.command? | strings) // "") | (. == $c or . == ("\"" + $c + "\"")));
       (.hooks.SessionStart // []) as $ss |
       (["startup","resume"] | all(. as $m |
         [$ss[]? | select(.matcher == $m) | .hooks[]?] |
@@ -104,10 +104,10 @@ jq -e --arg c "$HOOK" --arg abs "$ABS" '
 
 # 2b. Only if 2a fails: is a DIFFERENT session-start-handoff.sh already wired?
 jq -e --arg c "$HOOK" --arg abs "$ABS" '
-      def is_ours($c): ((.command // "") | (. == $c or . == ("\"" + $c + "\"")));
+      def is_ours($c): (((.command? | strings) // "") | (. == $c or . == ("\"" + $c + "\"")));
       (.hooks.SessionStart // []) | any(.[]?;
         (.hooks // []) | any(.[]?;
-          ((.command // "") | test("session-start-handoff\\.sh")) and ((is_ours($c) or is_ours($abs)) | not)))
+          (((.command? | strings) // "") | test("session-start-handoff\\.sh")) and ((is_ours($c) or is_ours($abs)) | not)))
     ' .claude/settings.json
 
 # 2L. Linked consumer only (LINKED is true) — replaces 2a and 2b. Under every
@@ -119,14 +119,14 @@ jq -e --arg c "$HOOK" --arg abs "$ABS" '
 jq -e -r --arg d "$D" --arg re 'session-start-handoff\.sh' '
       def covers($m): (.matcher // "") as $pattern |
         ($pattern == "" or $pattern == "*" or ($m | try test("^(" + $pattern + ")$") catch false));
-      def managed($d): (.command // "") as $cmd | "; if [ -x \"$d\" ]; then exec \"$d\" SessionStart; else " as $invoke |
+      def managed($d): ((.command? | strings) // "") as $cmd | "; if [ -x \"$d\" ]; then exec \"$d\" SessionStart; else " as $invoke |
         ($d != "" and ($cmd | (startswith("d=" + ($d | @sh) + $invoke) or startswith("d=\"" + $d + "\"" + $invoke))));
-      def foreign($re): (.hooks // []) | any(.[]?; ((.command // "") | test($re)));
+      def foreign($re): (.hooks // []) | any(.[]?; (((.command? | strings) // "") | test($re)));
       (.hooks.SessionStart // []) as $ss |
       ["startup","resume"] as $ms |
       ($ms[] | . as $m | [$ss[]? | select(covers($m))] as $g |
          if any($g[]; (.hooks // []) | any(.[]?; managed($d))) then [$m, "managed", $d]
-         else $g[] | (.hooks // [])[]? | select((.command // "") | test($re)) | [$m, "foreign", .command] end | @tsv),
+         else $g[] | (.hooks // [])[]? | select(((.command? | strings) // "") | test($re)) | [$m, "foreign", .command] end | @tsv),
       ($ms | all(. as $m | [$ss[]? | select(covers($m))] as $g |
          any($g[]; (.hooks // []) | any(.[]?; managed($d))) or any($g[]; foreign($re))))
     ' .claude/settings.json
@@ -164,7 +164,7 @@ sentence here even when compressing:
   them exactly the way a valid-but-unwired one does. Three states, three
   repairs.
 - **Absent is fully repaired by `install.sh`** — never send it to a by-hand
-  fix. `merge_settings_sessionstart_hook` creates an empty `{}` settings file
+  fix. `install.sh` creates an empty `{}` settings file
   *before* its invalid-JSON guard, so one re-install creates the file, wires
   both matchers and copies the script. Reachable on a fresh clone, not
   theoretical — the test header has the worked example.

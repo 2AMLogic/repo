@@ -3,8 +3,8 @@
   link. Uninstall preserves file permissions, other hooks and unrelated
   settings. It warns and skips broken links and links outside the checkout.
   It removes the hooks before the scripts they run, and stops without removing
-  anything if the link changes while it waits for confirmation (#1638).
-- Switching a linked install to copy mode follows the same links. If the
-  settings file is invalid, or its link is broken or leaves the checkout,
-  `install.sh` now stops before it changes the linked install. It used to
-  finish and leave the old hooks active (#1638).
+  anything if the settings path changes during confirmation (#1638).
+- When switching from linked to copy mode, `install.sh` prepares the guard
+  and handoff hooks together. If the settings link is broken or leaves the
+  checkout, or the hooks cannot be merged, the linked install stays intact
+  (#1638).

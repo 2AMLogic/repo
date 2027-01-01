@@ -128,7 +128,7 @@ done
 # the guard no guard. Fleet Judges reproduced this on the Repo Skills install
 # PRs of 2026-12-04 (e.g. 2AMLogic/gf180-rcosc#589).
 echo ""; echo "-- hook commands are quoted, and run in a path with a space --"
-all_cmds() { jq -r '[.hooks.PreToolUse[]?.hooks[]?.command, .hooks.SessionStart[]?.hooks[]?.command] | join("\n")' "$1/.claude/settings.json"; }
+all_cmds() { jq -r '[.hooks.PreToolUse[]?.hooks[]?.command?, .hooks.SessionStart[]?.hooks[]?.command?] | join("\n")' "$1/.claude/settings.json"; }
 
 T="$SCRATCH/dir with space/fresh"; mkdir -p "$T"; git_fixture_init "$T"
 HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null
@@ -203,8 +203,10 @@ assert_eq "uninstall preserves the external link" "$SCRATCH/bare.json" "$(readli
 assert_eq "uninstall leaves external settings byte-identical" "$BEFORE" "$(cksum <"$SCRATCH/bare.json")"
 
 echo ""; echo "-- uninstall restores the consumer's settings --"
-# Share the Bash group with our guard and leave a separate empty group intact.
+# A malformed hook ahead of ours must neither hide it nor be removed. Share
+# the Bash group with another command and keep a separate empty group intact.
 ORIGINAL="$(jq -ncS --arg u "$UNRELATED" '{custom:"keep", hooks:{PreToolUse:[
+    {matcher:"Other", hooks:["bad", {command:42}]},
     {matcher:"Bash", hooks:[{type:"command", command:$u}]}, {matcher:"Edit", hooks:[]}]}}')"
 for layout in regular symlink; do
     T="$SCRATCH/dir with space/uninstall-$layout"
@@ -220,6 +222,7 @@ for layout in regular symlink; do
     HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null || no "$layout install" "exit $?"
     assert_eq "$layout install wires the guard and both handoff commands" "3" "$(all_cmds "$T" | grep -c 'skills/repo/hooks/')"
     OUT="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" -y "$T" 2>&1 </dev/null)" || no "$layout uninstall" "$OUT"
+    assert_contains "$layout preview still lists the guard" "$OUT" "PreToolUse guard entry"
     if [[ "$layout" == symlink ]]; then
         assert_eq "uninstall preserves the relative settings link" "../project-settings.json" "$(readlink "$SETTINGS")"
     fi
@@ -250,14 +253,17 @@ ln -s ../settings-a.json "$SETTINGS"
 BEFORE="$(cksum <"$T/settings-a.json")"
 PAYLOAD="$(find "$T/.claude/skills/repo" "$T/.claude/commands/repo" -type f | LC_ALL=C sort)"
 LOG="$SCRATCH/retarget.log"; : >"$LOG"
-# Retarget the link only after the preview has listed the hooks in the first file.
-{
+wait_for_hook_preview() {
+    local i
     for ((i = 0; i < 200; i++)); do
-        grep -q 'SessionStart handoff entry' "$LOG" && break
+        grep -q 'SessionStart handoff entry' "$LOG" && return 0
         sleep 0.05
     done
-    ln -sfn ../settings-b.json "$SETTINGS"
-    echo y
+    return 1
+}
+# Retarget the link only after the preview has listed the hooks in the first file.
+{
+    wait_for_hook_preview && ln -sfn ../settings-b.json "$SETTINGS" && echo y
 } | HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" "$T" >>"$LOG" 2>&1
 RC=$?
 assert_eq "uninstall stops when the settings link changes at the prompt" "1" "$RC"
@@ -279,6 +285,23 @@ else
     OUT="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" -y "$T" 2>&1 </dev/null)" || no "retried uninstall" "$OUT"
     assert_eq "a retry removes the hooks" "{}" "$(jq -c . "$T/locked/settings.json")"
 fi
+
+echo ""; echo "-- a regular settings file reached through a changed parent --"
+T="$SCRATCH/uninstall-parent"; mkdir -p "$T"; git_fixture_init "$T"
+HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null || no "parent install" "exit $?"
+BEFORE="$(cksum <"$T/.claude/settings.json")"
+cp -R "$T/.claude" "$SCRATCH/external-claude"
+: >"$LOG"
+{
+    wait_for_hook_preview && mv "$T/.claude" "$T/previewed" &&
+        ln -s "$SCRATCH/external-claude" "$T/.claude" && echo y
+} | HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" "$T" >>"$LOG" 2>&1
+RC=$?
+assert_eq "uninstall stops when the settings parent changes at the prompt" "1" "$RC"
+assert_contains "...and asks for another run" "$(cat "$LOG")" "Run uninstall.sh again"
+assert_eq "...leaving the previewed settings intact" "$BEFORE" "$(cksum <"$T/previewed/settings.json")"
+assert_eq "...and the external settings intact" "$BEFORE" "$(cksum <"$SCRATCH/external-claude/settings.json")"
+assert_eq "...and the external guard in place" "yes" "$([[ -f "$T/.claude/skills/repo/hooks/guard-destructive.sh" ]] && echo yes)"
 
 echo ""; echo "-- hook settings with mode 0444 --"
 if [[ "$EUID" -eq 0 ]]; then
