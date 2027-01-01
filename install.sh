@@ -741,7 +741,7 @@ linked_hook_other_wired() {
         (.hooks[$key] // []) | any(.[]?;
           (.matcher // "") as $pattern |
           ($pattern == "" or $pattern == "*" or ($matcher | try test("^(" + $pattern + ")$") catch false))
-          and ((.hooks // []) | any(.[]?; ((.command // "") | test($re)))))
+          and ((.hooks // []) | any(.[]?; (((.command? | strings) // "") | test($re)))))
       ' "$settings" >/dev/null 2>&1
 }
 
@@ -770,40 +770,11 @@ linked_add_hook() {
   return 1
 }
 
-# linked_unwire_settings <settings> <dispatch-path> — remove every entry that
-# names the dispatcher (PreToolUse and SessionStart), pruning containers that
-# become empty. Also the linked -> copy switch's cleanup.
+# Both mode switches remove the old dispatcher from a staged settings file.
 linked_unwire_settings() {
-  local settings="$1" l="$2" tmp
-  [[ -n "$l" && -f "$settings" ]] || return 0
-  jq -se 'length == 1 and (.[0] | type == "object")' "$settings" >/dev/null || error "invalid settings in $settings"
-  if ! jq -e --arg l "$l" "$LINKED_HOOK_JQ"'
-        any( (.hooks.PreToolUse // [])[], (.hooks.SessionStart // [])[];
-             any((.hooks // [])[]?; linked_dispatch($l)))
-      ' "$settings" >/dev/null 2>&1; then
-    return 0
-  fi
-  tmp="$(mktemp)"
-  if jq --arg l "$l" "$LINKED_HOOK_JQ"'
-        def ours: linked_dispatch($l);
-        def strip: [ .[] | if ((.hooks // []) | any(.[]?; ours))
-            then (.hooks |= map(select(ours | not)))
-                 | if (.hooks | length) == 0 then empty else . end
-            else . end ];
-        if (.hooks.PreToolUse | type) == "array" then .hooks.PreToolUse |= strip else . end
-        | if (.hooks.SessionStart | type) == "array" then .hooks.SessionStart |= strip else . end
-        | if ((.hooks.PreToolUse // []) | length) == 0 then .hooks |= del(.PreToolUse) else . end
-        | if ((.hooks.SessionStart // []) | length) == 0 then .hooks |= del(.SessionStart) else . end
-        | if (.hooks | length) == 0 then del(.hooks) else . end
-      ' "$settings" >"$tmp"; then
-    mv "$tmp" "$settings" || return 1
-    success "Removed the linked Repo Skills dispatcher entries from .claude/settings.json"
-  else
-    rm -f "$tmp"
-    warning "Failed to update $settings — left unchanged"
-    return 1
-  fi
-  return 0
+  [[ -n "$2" ]] || return 0
+  remove_hook_entries "$1" "PreToolUse SessionStart" 'linked_dispatch($l)' \
+    "the linked Repo Skills dispatcher entries" --arg l "$2"
 }
 
 # settings_strip_copy_hook <settings> <hook-key> <cmd> <abs-spelling> <label> —
@@ -811,31 +782,8 @@ linked_unwire_settings() {
 # prune containers that become empty. The copy -> linked switch uses it so the
 # consumer never carries both wirings.
 settings_strip_copy_hook() {
-  local settings="$1" key="$2" c="$3" abs="$4" label="$5" tmp
-  if [[ ! -f "$settings" ]]; then return 0; fi
-  if ! jq -e --arg key "$key" --arg c "$c" --arg abs "$abs" "$GUARD_IS_OURS_JQ"'
-        (.hooks[$key] // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs)))
-      ' "$settings" >/dev/null 2>&1; then
-    return 0
-  fi
-  tmp="$(mktemp)"
-  if jq --arg key "$key" --arg c "$c" --arg abs "$abs" "$GUARD_IS_OURS_JQ"'
-        .hooks[$key] |= [ .[]
-          | if ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs)))
-            then (.hooks |= map(select((is_ours($c) or is_ours($abs)) | not)))
-                 | if (.hooks | length) == 0 then empty else . end
-            else . end ]
-        | if ((.hooks[$key] // []) | length) == 0 then .hooks |= del(.[$key]) else . end
-        | if (.hooks | length) == 0 then del(.hooks) else . end
-      ' "$settings" >"$tmp"; then
-    mv "$tmp" "$settings" || return 1
-    info "Removed the copy-mode $label from .claude/settings.json"
-  else
-    rm -f "$tmp"
-    warning "Failed to update $settings — left unchanged"
-    return 1
-  fi
-  return 0
+  remove_hook_entries "$1" "$2" 'is_ours($c) or is_ours($abs)' \
+    "the copy-mode $5" --arg c "$3" --arg abs "$4"
 }
 
 # linked_foreign_files <abs-dir> <consumer-rel> — print every file under a
@@ -1266,14 +1214,36 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
   exit 0
 }
 
-# linked_to_copy_switch — a plain copy install over a LINKED consumer (L7): the
-# links, the linked metadata and the linked wiring go first, so the copy flow
-# that follows leaves no mix of copied and linked payload. The link root is
-# never touched — the links are removed as links.
+# Check the containers the copy writers need, including during a read-only
+# preview. Leave unrelated events and hook-specific options to their owners.
+valid_copy_switch_settings() {
+  [[ ! -f "$1" ]] || jq -se '
+    def groups: . == null or (type == "array" and all(.[];
+      type == "object" and (.hooks == null or (.hooks | type == "array"))));
+    length == 1 and (.[0] | type == "object" and
+      (.hooks == null or (.hooks | type == "object" and
+        (.PreToolUse | groups) and (.SessionStart | groups))))
+  ' "$1" >/dev/null
+}
+
+# Base validation, the guard decision and both hook merges on one staged copy.
+# Return the guard decision to the payload installer.
+switch_linked_settings() {
+  valid_copy_switch_settings "$1" || return 1
+  decide_copy_guard "$1"
+  linked_unwire_settings "$1" "$LINKED_DISPATCH_PATH" >/dev/null || return 1
+  merge_copy_settings "$1" >/dev/null || return 1
+  printf '%s\n' "$GUARD_HOOK_INSTALLED"
+}
+
+# L7: remove only the links, never the shared channel they point at.
 linked_to_copy_switch() {
-  local rel sub
+  local rel sub settings
+  settings="$(hook_settings_path "$SETTINGS_JSON")" || error "Cannot switch to copy mode. Fix $SETTINGS_JSON and re-run the installer."
+  GUARD_HOOK_INSTALLED="$(edit_hook_settings "$settings" switch_linked_settings)" ||
+    error "Could not prepare copy hooks in $SETTINGS_JSON. The linked install is unchanged."
+  success "Switched .claude/settings.json from linked to copy hooks"
   linked_agents_manifest "$TARGET" false || true
-  linked_unwire_settings "$SETTINGS_JSON" "$LINKED_DISPATCH_PATH"
   while IFS=$'\t' read -r rel sub; do
     if linked_surface_channel "$TARGET" "$rel" >/dev/null 2>&1; then
       rm -f -- "$TARGET/$rel"
@@ -1723,39 +1693,6 @@ saved_guard_policy() {
 # exactly the historical predicate.
 GUARD_IS_OURS_JQ="$LINKED_HOOK_JQ"
 
-# Copy-mode hooks share one consumer settings file. When it is a symlink,
-# update its backing file only if we can resolve it inside this checkout.
-copy_hook_settings_path() {
-  local path="$SETTINGS_JSON" root
-  if [[ -L "$path" ]]; then
-    if ! path="$(realpath "$SETTINGS_JSON" 2>/dev/null)" ||
-       ! root="$(cd "$TARGET" && pwd -P)" ||
-       [[ "$path" != "${root%/}/"* || ! -f "$path" || ! "$path" -ef "$SETTINGS_JSON" ]]; then
-      warning "Skipping hook settings migration: cannot resolve $SETTINGS_JSON to a regular file inside $TARGET. Update the hook commands by hand." >&2
-      return 1
-    fi
-  elif [[ -e "$path" && ! -f "$path" ]]; then
-    warning "Skipping hook settings migration: $path is not a regular file." >&2
-    return 1
-  fi
-  printf '%s\n' "$path"
-}
-
-# Stage jq output beside the resolved destination so publication is one rename.
-# Keep the copy writable during staging, even if the original is read-only.
-write_hook_settings() (
-  local settings="$1" tmp mode
-  shift
-  tmp="$(mktemp "${settings%/*}/.settings.XXXXXX")" || return 1
-  trap 'rm -f -- "$tmp"' EXIT
-  cp -p "$settings" "$tmp" || return 1
-  mode="$(stat -c '%a' "$tmp" 2>/dev/null || stat -f '%Lp' "$tmp")" || return 1
-  chmod u+w "$tmp" || return 1
-  jq "$@" "$settings" >"$tmp" || return 1
-  chmod "$mode" "$tmp" || return 1
-  mv -f "$tmp" "$settings"
-)
-
 # quote_own_hook_entries <settings-file> <event> <our-cmd>
 # Rewrite each bare <our-cmd> under hooks.<event> to its double-quoted form.
 # The command is run by a shell, so a bare ${CLAUDE_PROJECT_DIR}/... is split
@@ -1767,14 +1704,18 @@ write_hook_settings() (
 quote_own_hook_entries() {
   local settings="$1" event="$2" cmd="$3"
   jq -e --arg e "$event" --arg c "$cmd" '
-      any(.hooks[$e][]?.hooks[]?; .command == $c)
-    ' "$settings" >/dev/null 2>&1 || return 0
+      any(.hooks[$e][]?.hooks[]?; .command? == $c)
+    ' "$settings" >/dev/null 2>&1 || {
+      [[ $? == 1 ]] && return 0
+      return 1
+    }
   if write_hook_settings "$settings" --arg e "$event" --arg c "$cmd" '
-      (.hooks[$e][]?.hooks[]? | select(.command == $c) | .command) = ("\"" + $c + "\"")
+      (.hooks[$e][]?.hooks[]? | select(.command? == $c) | .command) = ("\"" + $c + "\"")
     '; then
     success "Quoted our $event hook command in .claude/settings.json"
   else
-    warning "Failed to update $settings — left unchanged"
+    warning "Failed to update $SETTINGS_JSON — left unchanged"
+    return 1
   fi
 }
 
@@ -1801,7 +1742,7 @@ existing_guard_wired() {
   jq -e --arg c "$cmd" --arg l "$LINKED_DISPATCH_PATH" "$GUARD_IS_OURS_JQ"'
         (.hooks.PreToolUse // []) | any(.[]?;
           (.matcher == "Bash") and ((.hooks // []) | any(.[]?;
-            ((.command // "") | test("guard-destructive\\.sh")) and (is_ours($c; $l) | not))))
+            (((.command? | strings) // "") | test("guard-destructive\\.sh")) and (is_ours($c; $l) | not))))
       ' "$settings" >/dev/null 2>&1
 }
 
@@ -1869,6 +1810,11 @@ fi
 echo ""
 
 if [[ "$DRY_RUN" == true ]]; then
+  if [[ "$TARGET_IS_LINKED" == true ]] &&
+     { ! settings="$(hook_settings_path "$SETTINGS_JSON")" || ! valid_copy_switch_settings "$settings"; }; then
+    warning "Cannot switch to copy mode. Fix $SETTINGS_JSON and re-run the installer."
+    exit 0
+  fi
   [[ "$DEV" == true ]] && echo "Dev mode: files below are symlinks into $SOURCE_ROOT"
   echo "Template identity: {{REPO_OWNER}}=$REPO_OWNER {{REPO_NAME}}=$REPO_NAME"
   echo "Would write:"
@@ -1991,37 +1937,6 @@ fi
 
 confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
 
-# Linked -> copy switch (L7, repo#880): before anything is written, take out
-# the links (as links — the link root is never touched), the linked metadata
-# and the linked wiring, so the copy flow below leaves no mix of copied and
-# linked payload behind.
-if [[ "$TARGET_IS_LINKED" == true ]]; then
-  linked_to_copy_switch
-fi
-
-# Clear retired paths before replacing payload files or stamping the new version.
-for _retired_rel in "${RETIRED_INSTALLED_FILES[@]}"; do
-  retired_path_is_codex "$_retired_rel" && continue
-  if [[ -e "$TARGET/$_retired_rel" || -L "$TARGET/$_retired_rel" ]] && resync_ignore_is_pinned "$_retired_rel"; then
-    info "Pinned (repo-owned, left alone): $_retired_rel"
-  fi
-done
-if [[ "$CODEX_MANAGED" == true ]]; then
-  _retired_skill="$RETIRED_CODEX_SKILL_DIR/SKILL.md"
-  if codex_skill_is_managed "$TARGET/$_retired_skill" --include-pinned && resync_ignore_is_pinned "$_retired_skill"; then
-    info "Pinned (repo-owned, left alone): $_retired_skill"
-  fi
-fi
-_retired_status=0
-_retired_output="$(retire_installed_files "$TARGET" false "$CODEX_MANAGED" "$SOURCE_ROOT")" || _retired_status=$?
-while IFS=$'\t' read -r _v _p; do
-  case "$_v" in
-    removed) success "Removed retired $_p" ;;
-    failed) warning "Could not remove retired $_p" ;;
-  esac
-done <<<"$_retired_output"
-[[ "$_retired_status" -eq 0 ]] || error "Retirement incomplete. Fix the reported paths and re-run the installer."
-
 # In dev mode we symlink source files (edits are live, no re-install needed);
 # otherwise we render template variables and copy. We symlink per-file rather
 # than whole directories so install-metadata.json and any target-only files
@@ -2103,23 +2018,11 @@ success_installed() {  # <dest-rel>
 # JSON-merge with jq via a temp-file-and-mv write (never redirect jq straight
 # onto the file: a mid-read jq failure would truncate it).
 merge_settings_hook() {
-  local settings cmd="$HOOK_CMD"
-  settings="$(copy_hook_settings_path)" || return 0
-  [[ -f "$settings" ]] || (umask 077; echo '{}' >"$settings")
-
-  # Refuse to touch a malformed file rather than risk corrupting it.
-  if ! jq -e . "$settings" >/dev/null 2>&1; then
-    warning "Skipping hook wiring: $settings is not valid JSON (wire it by hand)"
-    return
-  fi
-
-  quote_own_hook_entries "$settings" PreToolUse "$cmd"
+  local settings="$1" cmd="$HOOK_CMD"
+  quote_own_hook_entries "$settings" PreToolUse "$cmd" || return 1
 
   # Idempotent re-install: our exact command is already present.
-  if jq -e --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
-        (.hooks.PreToolUse // []) | any(.[]?;
-          (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c))))
-      ' "$settings" >/dev/null 2>&1; then
+  if own_guard_wired "$settings"; then
     info "PreToolUse guard already wired in .claude/settings.json (no change)"
     return
   fi
@@ -2148,8 +2051,17 @@ merge_settings_hook() {
       '; then
     success "Wired PreToolUse guard into .claude/settings.json"
   else
-    warning "Failed to update $settings — left unchanged"
+    warning "Failed to update $SETTINGS_JSON — left unchanged"
+    return 1
   fi
+}
+
+# Status 1 means our guard is not wired. Any other failure means unknown.
+own_guard_wired() {  # <settings-file>
+  jq -e --arg c "$HOOK_CMD" "$GUARD_IS_OURS_JQ"'
+      (.hooks.PreToolUse // []) | any(.[]?;
+        (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c))))
+    ' "$1" >/dev/null 2>&1
 }
 
 # Deferral heal (repo#733). When another guard-destructive.sh is wired and we
@@ -2157,37 +2069,28 @@ merge_settings_hook() {
 # install must not stay behind: it would keep running a copy this run no longer
 # refreshes, and doubles the guard. Remove only our $HOOK_CMD entry, bare or double-quoted (repo#798) (other
 # hooks sharing the Bash matcher are kept; a matcher block is dropped only if
-# our removal emptied it) and delete the script/symlink, so the recorded
-# guardHookInstalled:false matches the tree. No-op when neither is present, so
-# a second run changes nothing. (The --no-guard branch deliberately does NOT
-# call this: opt-out leftovers stay an explicit operator action, repo#557.)
+# our removal emptied it). The installer deletes the script/symlink once this
+# edit is live, so the recorded guardHookInstalled:false matches the tree. No-op
+# when our entry is absent, so a second run changes nothing. (The --no-guard
+# branch deliberately does NOT call this: opt-out leftovers stay an explicit
+# operator action, repo#557.)
 unwire_own_guard() {
-  local settings cmd="$HOOK_CMD" script="$TARGET/$HOOK_INSTALL_REL"
-  settings="$(copy_hook_settings_path)" || return 0
-  if [[ -f "$settings" ]]; then
-    if ! jq -e . "$settings" >/dev/null 2>&1; then
-      warning "Skipping guard unwiring: $settings is not valid JSON (remove the Repo Skills guard entry by hand)"
-    elif jq -e --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
-          (.hooks.PreToolUse // []) | any(.[]?;
-            (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c))))
-        ' "$settings" >/dev/null 2>&1; then
-      if write_hook_settings "$settings" --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
-            .hooks.PreToolUse |= [.[]
-              | if (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c)))
-                then (.hooks |= map(select(is_ours($c) | not)))
-                     | if (.hooks | length) == 0 then empty else . end
-                else . end]
-          '; then
-        success "Removed duplicate Repo Skills guard entry from .claude/settings.json (another guard is wired)"
-      else
-        warning "Failed to update $settings — left unchanged"
-        return
-      fi
+  local settings="$1" cmd="$HOOK_CMD"
+  if own_guard_wired "$settings"; then
+    if write_hook_settings "$settings" --arg c "$cmd" "$GUARD_IS_OURS_JQ"'
+          .hooks.PreToolUse |= [.[]
+            | if (.matcher == "Bash") and ((.hooks // []) | any(.[]?; is_ours($c)))
+              then (.hooks |= map(select(is_ours($c) | not)))
+                   | if (.hooks | length) == 0 then empty else . end
+              else . end]
+        '; then
+      success "Removed duplicate Repo Skills guard entry from .claude/settings.json (another guard is wired)"
+    else
+      warning "Failed to update $SETTINGS_JSON — left unchanged"
+      return 1
     fi
-  fi
-  if [[ -e "$script" || -L "$script" ]]; then
-    rm -f "$script"
-    info "Removed stale .claude/skills/repo/hooks/guard-destructive.sh (another guard is wired)"
+  elif [[ $? != 1 ]]; then
+    return 1
   fi
 }
 
@@ -2199,8 +2102,7 @@ unwire_own_guard() {
 # truncate the consumer's settings. Existing SessionStart entries — hand-authored
 # or another tool's — are appended to, never replaced.
 merge_settings_sessionstart_hook() {
-  local settings cmd="$SESSIONSTART_HOOK_CMD" sources_json flags rewrote complete
-  settings="$(copy_hook_settings_path)" || return 0
+  local settings="$1" cmd="$SESSIONSTART_HOOK_CMD" sources_json flags rewrote complete
   # Absolute spelling of the same script (a harness or agent may have expanded
   # ${CLAUDE_PROJECT_DIR}): ours, so never "foreign" and never wired twice — but
   # not "already wired" either. It is rewritten to $canon below, because a hook
@@ -2210,13 +2112,7 @@ merge_settings_sessionstart_hook() {
   # a space in the checkout path. Only $canon — $cmd in double quotes —
   # survives both (repo#971).
   local abs="$TARGET/$SESSIONSTART_HOOK_INSTALL_REL" canon="\"$cmd\""
-  sources_json="$(jq -nc '$ARGS.positional' --args "${SESSIONSTART_SOURCES[@]}")"
-  [[ -f "$settings" ]] || (umask 077; echo '{}' >"$settings")
-
-  if ! jq -e . "$settings" >/dev/null 2>&1; then
-    warning "Skipping SessionStart hook wiring: $settings is not valid JSON (wire it by hand)"
-    return
-  fi
+  sources_json="$(jq -nc '$ARGS.positional' --args "${SESSIONSTART_SOURCES[@]}")" || return 1
 
   # Each managed matcher needs a variable command across its groups, and
   # every owned absolute command still needs migration, even beside a variable one.
@@ -2226,7 +2122,7 @@ merge_settings_sessionstart_hook() {
           [$ss[]? | select(.matcher == $m) | .hooks[]?] |
           any(.[]; is_ours($c)) and all(.[]; is_ours($abs) | not)))
       ' "$settings" >/dev/null 2>&1; then
-    quote_own_hook_entries "$settings" SessionStart "$cmd"
+    quote_own_hook_entries "$settings" SessionStart "$cmd" || return 1
     info "SessionStart handoff hook already wired in .claude/settings.json (no change)"
     return
   fi
@@ -2236,13 +2132,13 @@ merge_settings_sessionstart_hook() {
   if jq -e --arg c "$cmd" --arg abs "$abs" "$GUARD_IS_OURS_JQ"'
         (.hooks.SessionStart // []) | any(.[]?;
           (.hooks // []) | any(.[]?;
-            ((.command // "") | test("session-start-handoff\\.sh")) and ((is_ours($c) or is_ours($abs)) | not)))
+            (((.command? | strings) // "") | test("session-start-handoff\\.sh")) and ((is_ours($c) or is_ours($abs)) | not)))
       ' "$settings" >/dev/null 2>&1; then
     info "A handoff SessionStart hook is already wired in .claude/settings.json — deferring to it (not adding a duplicate)"
     return
   fi
 
-  quote_own_hook_entries "$settings" SessionStart "$cmd"
+  quote_own_hook_entries "$settings" SessionStart "$cmd" || return 1
 
   # What this run changes, for the report below — [rewrote complete]: whether
   # an absolute entry (bare or double-quoted) under a matcher we manage is
@@ -2279,8 +2175,34 @@ merge_settings_sessionstart_hook() {
       success "Replaced the absolute SessionStart handoff hook command with $canon in .claude/settings.json"
     fi
   else
-    warning "Failed to update $settings — left unchanged"
+    warning "Failed to update $SETTINGS_JSON — left unchanged"
+    return 1
   fi
+}
+
+# Normal installs can report individual wiring failures and keep going. A
+# switch needs the result of both merges before it can retire the linked hooks.
+merge_copy_settings() {
+  local settings="$1" failed=0
+  if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
+    merge_settings_hook "$settings" || failed=1
+  elif [[ "$GUARD_POLICY" != disabled ]]; then
+    unwire_own_guard "$settings" || failed=1
+  fi
+  merge_settings_sessionstart_hook "$settings" || failed=1
+  return "$failed"
+}
+
+# The guard payload was chosen from an earlier read of the settings. If another
+# guard has come or gone since, wiring for that choice could leave none.
+wire_copy_settings() {
+  local decided="$GUARD_HOOK_INSTALLED"
+  decide_copy_guard "$1"
+  if [[ "$GUARD_HOOK_INSTALLED" != "$decided" ]]; then
+    warning "Another destructive-command guard was added to or removed from $SETTINGS_JSON during the install."
+    return 1
+  fi
+  merge_copy_settings "$1" || warning "Check the hook wiring in $SETTINGS_JSON"
 }
 
 # Decide, up front, whether hooks/repo/guard-destructive.sh is even going to be
@@ -2292,13 +2214,43 @@ merge_settings_sessionstart_hook() {
 #
 # An explicit opt-out (GUARD_POLICY=disabled, repo#557) short-circuits this to
 # false before the coexistence check is even consulted.
-if [[ "$GUARD_POLICY" == disabled ]]; then
-  GUARD_HOOK_INSTALLED=false
-elif existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then
-  GUARD_HOOK_INSTALLED=false
+decide_copy_guard() {
+  if [[ "$GUARD_POLICY" == disabled ]] || existing_guard_wired "$1" "$HOOK_CMD"; then
+    GUARD_HOOK_INSTALLED=false
+  else
+    GUARD_HOOK_INSTALLED=true
+  fi
+}
+
+# Finish the settings switch before removing links or writing copied payload.
+if [[ "$TARGET_IS_LINKED" == true ]]; then
+  linked_to_copy_switch
 else
-  GUARD_HOOK_INSTALLED=true
+  decide_copy_guard "$SETTINGS_JSON"
 fi
+
+# Clear retired paths before replacing payload files or stamping the new version.
+for _retired_rel in "${RETIRED_INSTALLED_FILES[@]}"; do
+  retired_path_is_codex "$_retired_rel" && continue
+  if [[ -e "$TARGET/$_retired_rel" || -L "$TARGET/$_retired_rel" ]] && resync_ignore_is_pinned "$_retired_rel"; then
+    info "Pinned (repo-owned, left alone): $_retired_rel"
+  fi
+done
+if [[ "$CODEX_MANAGED" == true ]]; then
+  _retired_skill="$RETIRED_CODEX_SKILL_DIR/SKILL.md"
+  if codex_skill_is_managed "$TARGET/$_retired_skill" --include-pinned && resync_ignore_is_pinned "$_retired_skill"; then
+    info "Pinned (repo-owned, left alone): $_retired_skill"
+  fi
+fi
+_retired_status=0
+_retired_output="$(retire_installed_files "$TARGET" false "$CODEX_MANAGED" "$SOURCE_ROOT")" || _retired_status=$?
+while IFS=$'\t' read -r _v _p; do
+  case "$_v" in
+    removed) success "Removed retired $_p" ;;
+    failed) warning "Could not remove retired $_p" ;;
+  esac
+done <<<"$_retired_output"
+[[ "$_retired_status" -eq 0 ]] || error "Retirement incomplete. Fix the reported paths and re-run the installer."
 
 # Report an unsatisfied explicit binary request after completing the Bash install.
 GUARD_ENGINE_STATUS=0
@@ -2463,7 +2415,6 @@ if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
     "$TARGET/.claude/skills/repo/hooks/guard-destructive.sh" "hooks/repo/guard-destructive.sh" =rwx
   chmod +x "$TARGET/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null || true
   success_installed ".claude/skills/repo/hooks/guard-destructive.sh"
-  merge_settings_hook
   if [[ "$GUARD_ENGINE_BIN" == true ]]; then
     if ! guard_engine_install "$TARGET"; then
       GUARD_ENGINE_STATUS=1
@@ -2493,7 +2444,6 @@ elif [[ "$GUARD_POLICY" == disabled ]]; then
   fi
 else
   info "Another destructive-command guard is already wired in .claude/settings.json — skipping the guard-destructive.sh copy (nothing would run it) — deferring to it"
-  unwire_own_guard
 fi
 
 # 3c. SessionStart handoff hook + settings.json wiring. Same colocation and
@@ -2509,7 +2459,25 @@ for hook_rel in "$SESSIONSTART_HOOK_INSTALL_REL" "$AGY_BRIDGE_INSTALL_REL" "$AGY
     success_installed "$hook_rel"
   fi
 done
-merge_settings_sessionstart_hook
+
+# A linked-to-copy switch already published the complete settings file.
+if [[ "$TARGET_IS_LINKED" != true ]] && settings="$(hook_settings_path "$SETTINGS_JSON")"; then
+  if [[ -f "$settings" ]] && ! jq -e . "$settings" >/dev/null 2>&1; then
+    warning "Skipping hook wiring: $settings is not valid JSON (wire it by hand)"
+  else
+    edit_hook_settings "$settings" wire_copy_settings ||
+      error "The install is incomplete: could not wire the hooks in $SETTINGS_JSON. Run the installer again."
+    # When deferring to another guard, drop our script once nothing runs it.
+    _own_guard="$TARGET/$HOOK_INSTALL_REL"
+    if [[ "$GUARD_HOOK_INSTALLED" != true && "$GUARD_POLICY" != disabled && ( -e "$_own_guard" || -L "$_own_guard" ) ]]; then
+      _own_guard_status=0
+      own_guard_wired "$SETTINGS_JSON" || _own_guard_status=$?
+      if [[ "$_own_guard_status" == 1 ]] && rm -f "$_own_guard"; then
+        info "Removed stale $HOOK_INSTALL_REL (another guard is wired)"
+      fi
+    fi
+  fi
+fi
 
 mkdir -p "$TARGET/.claude/skills/repo/scripts"
 

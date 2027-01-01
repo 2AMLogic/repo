@@ -8,24 +8,15 @@ user-invocable: true
 
 # /repo:handoff — Roll the Session Safely
 
-Rolling a CLI session — quitting the CLI and starting fresh — is the
-moment a session's most valuable output is most likely to be lost, because what
-is worth carrying forward is exactly what exists *only* in the session's
-context: in-flight state, settled decisions, and empirically-discovered traps.
-This command makes the roll a repeatable ritual instead of an ad-hoc scramble.
-
-It **composes** the existing commands rather than reimplementing them —
-[[followups]] to capture deferred work, [[reset]] to reach a clean git baseline
-— and adds only what does not exist yet: the CLI version check, the handoff
-note, and exact restart instructions.
+Before a restart or CLI upgrade, save work in progress, decisions and pitfalls
+for the next session. This command runs [[followups]] to record deferred work
+and [[reset]] to clean up the checkout, then checks the CLI version, writes a
+handoff note and gives restart instructions.
 
 **Runtime:** `ANTIGRAVITY_AGENT=1` means Antigravity CLI (`agy`); otherwise
 `CODEX_CI` or `CODEX_HOME` means Codex CLI; otherwise Claude Code.
 
-**Relationship to `/compact`:** compaction handles the *soft* boundary —
-context pressure within a continuous session. `/repo:handoff` handles the
-*hard* boundary: process restart, CLI upgrade, or a deliberate fresh start. If
-the only pressure is context size, a `/compact` may be all that's needed.
+If you only need more context space in the current session, try `/compact`.
 
 ## Usage
 
@@ -95,7 +86,7 @@ fi
 #     (bare or double-quoted), under every matcher we manage, with no owned
 #     absolute commands left under those matchers.
 jq -e --arg c "$HOOK" --arg abs "$ABS" '
-      def is_ours($c): ((.command // "") | (. == $c or . == ("\"" + $c + "\"")));
+      def is_ours($c): (((.command? | strings) // "") | (. == $c or . == ("\"" + $c + "\"")));
       (.hooks.SessionStart // []) as $ss |
       (["startup","resume"] | all(. as $m |
         [$ss[]? | select(.matcher == $m) | .hooks[]?] |
@@ -104,10 +95,10 @@ jq -e --arg c "$HOOK" --arg abs "$ABS" '
 
 # 2b. Only if 2a fails: is a DIFFERENT session-start-handoff.sh already wired?
 jq -e --arg c "$HOOK" --arg abs "$ABS" '
-      def is_ours($c): ((.command // "") | (. == $c or . == ("\"" + $c + "\"")));
+      def is_ours($c): (((.command? | strings) // "") | (. == $c or . == ("\"" + $c + "\"")));
       (.hooks.SessionStart // []) | any(.[]?;
         (.hooks // []) | any(.[]?;
-          ((.command // "") | test("session-start-handoff\\.sh")) and ((is_ours($c) or is_ours($abs)) | not)))
+          (((.command? | strings) // "") | test("session-start-handoff\\.sh")) and ((is_ours($c) or is_ours($abs)) | not)))
     ' .claude/settings.json
 
 # 2L. Linked consumer only (LINKED is true) — replaces 2a and 2b. Under every
@@ -119,14 +110,14 @@ jq -e --arg c "$HOOK" --arg abs "$ABS" '
 jq -e -r --arg d "$D" --arg re 'session-start-handoff\.sh' '
       def covers($m): (.matcher // "") as $pattern |
         ($pattern == "" or $pattern == "*" or ($m | try test("^(" + $pattern + ")$") catch false));
-      def managed($d): (.command // "") as $cmd | "; if [ -x \"$d\" ]; then exec \"$d\" SessionStart; else " as $invoke |
+      def managed($d): ((.command? | strings) // "") as $cmd | "; if [ -x \"$d\" ]; then exec \"$d\" SessionStart; else " as $invoke |
         ($d != "" and ($cmd | (startswith("d=" + ($d | @sh) + $invoke) or startswith("d=\"" + $d + "\"" + $invoke))));
-      def foreign($re): (.hooks // []) | any(.[]?; ((.command // "") | test($re)));
+      def foreign($re): (.hooks // []) | any(.[]?; (((.command? | strings) // "") | test($re)));
       (.hooks.SessionStart // []) as $ss |
       ["startup","resume"] as $ms |
       ($ms[] | . as $m | [$ss[]? | select(covers($m))] as $g |
          if any($g[]; (.hooks // []) | any(.[]?; managed($d))) then [$m, "managed", $d]
-         else $g[] | (.hooks // [])[]? | select((.command // "") | test($re)) | [$m, "foreign", .command] end | @tsv),
+         else $g[] | (.hooks // [])[]? | select(((.command? | strings) // "") | test($re)) | [$m, "foreign", .command] end | @tsv),
       ($ms | all(. as $m | [$ss[]? | select(covers($m))] as $g |
          any($g[]; (.hooks // []) | any(.[]?; managed($d))) or any($g[]; foreign($re))))
     ' .claude/settings.json
@@ -164,7 +155,7 @@ sentence here even when compressing:
   them exactly the way a valid-but-unwired one does. Three states, three
   repairs.
 - **Absent is fully repaired by `install.sh`** — never send it to a by-hand
-  fix. `merge_settings_sessionstart_hook` creates an empty `{}` settings file
+  fix. `install.sh` creates an empty `{}` settings file
   *before* its invalid-JSON guard, so one re-install creates the file, wires
   both matchers and copies the script. Reachable on a fresh clone, not
   theoretical — the test header has the worked example.

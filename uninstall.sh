@@ -108,38 +108,6 @@ IS_OURS_JQ="$LINKED_HOOK_JQ"
 # empty for a copy install.
 LINKED_DISPATCH_PATH=""
 
-# remove_settings_hook_entry <settings-path> <hook-key> <command> <label>
-# Remove only the Repo-Skills-owned hook entry for a given hook key (e.g.
-# PreToolUse's guard command, or SessionStart's handoff command) from
-# .claude/settings.json, leaving any other entries (a hand-authored hook, or
-# Loom's own guard) untouched, and pruning containers that become empty so no
-# `"hooks": {}` litter is left behind. Called once per hook key at each call
-# site below (PreToolUse guard entry, SessionStart handoff entry), which
-# differ only in hook key, command, and success-message label. A linked
-# consumer's dispatcher entry (repo#880) matches through $LINKED_DISPATCH_PATH.
-remove_settings_hook_entry() {  # <settings-path> <hook-key> <command> <label>
-  local settings="$1" key="$2" cmd="$3" label="$4" tmp
-  [[ -f "$settings" ]] || return 0
-  jq -e . "$settings" >/dev/null 2>&1 || return 0
-  # Only act if our command is actually present.
-  jq -e --arg key "$key" --arg c "$cmd" --arg l "$LINKED_DISPATCH_PATH" "$IS_OURS_JQ"'(.hooks[$key] // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c; $l)))' \
-    "$settings" >/dev/null 2>&1 || return 0
-  tmp="$(mktemp)"
-  if jq --arg key "$key" --arg c "$cmd" --arg l "$LINKED_DISPATCH_PATH" "$IS_OURS_JQ"'
-        if (.hooks[$key] | type) == "array" then
-          .hooks[$key] |= map(.hooks |= ((. // []) | map(select(is_ours($c; $l) | not))))
-          | .hooks[$key] |= map(select(((.hooks // []) | length) > 0))
-          | (if (.hooks[$key] | length) == 0 then .hooks |= del(.[$key]) else . end)
-          | (if (.hooks | length) == 0 then del(.hooks) else . end)
-        else . end
-      ' "$settings" >"$tmp"; then
-    mv "$tmp" "$settings"
-    success "Removed $label from .claude/settings.json"
-  else
-    rm -f "$tmp"
-  fi
-}
-
 TARGET=""
 YES=false
 GLOBAL=false
@@ -302,18 +270,19 @@ fi
 agents_hooks_has_ours && echo "  .agents/hooks.json (repo-skills-handoff / repo-skills-guard entries)"
 grep -qF "$MARKER_BEGIN" "$TARGET/CLAUDE.md" 2>/dev/null && echo "  CLAUDE.md REPO-SKILLS block"
 agents_md_has_separate_block && echo "  AGENTS.md REPO-SKILLS block"
-if [[ -f "$TARGET/.claude/settings.json" ]] && \
-   jq -e --arg c "$HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH" "$IS_OURS_JQ"'(.hooks.PreToolUse // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c; $l)))' \
-     "$TARGET/.claude/settings.json" >/dev/null 2>&1; then
+SETTINGS_JSON="$(hook_settings_path "$TARGET/.claude/settings.json")" || SETTINGS_JSON=""
+if [[ -f "$SETTINGS_JSON" ]] && \
+   jq -e --arg c "$HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH" "$IS_OURS_JQ"'(.hooks.PreToolUse // []) | any(.[]?; any(.hooks?[]?; is_ours($c; $l)))' \
+     "$SETTINGS_JSON" >/dev/null 2>&1; then
   if [[ "$LINKED" == true ]]; then
     echo "  .claude/settings.json PreToolUse dispatcher entry (linked mode)"
   else
     echo "  .claude/settings.json PreToolUse guard entry"
   fi
 fi
-if [[ -f "$TARGET/.claude/settings.json" ]] && \
-   jq -e --arg c "$SESSIONSTART_HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH" "$IS_OURS_JQ"'(.hooks.SessionStart // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c; $l)))' \
-     "$TARGET/.claude/settings.json" >/dev/null 2>&1; then
+if [[ -f "$SETTINGS_JSON" ]] && \
+   jq -e --arg c "$SESSIONSTART_HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH" "$IS_OURS_JQ"'(.hooks.SessionStart // []) | any(.[]?; any(.hooks?[]?; is_ours($c; $l)))' \
+     "$SETTINGS_JSON" >/dev/null 2>&1; then
   echo "  .claude/settings.json SessionStart handoff entry"
 fi
 while IFS= read -r _rule; do
@@ -409,6 +378,31 @@ remove_installed_path() {  # <target-relative-dir>
     rm -rf -- "${TARGET:?}/${1:?}"
   fi
 }
+
+# Unwire the hooks before deleting the scripts they run, so a run that stops here
+# can be repeated. The prompt may have waited: edit only the file it listed.
+[[ "$(hook_settings_path "$TARGET/.claude/settings.json" 2>/dev/null)" == "$SETTINGS_JSON" ]] ||
+  error "$TARGET/.claude/settings.json changed after the list above was printed. Nothing was removed. Run uninstall.sh again to review the new list."
+# edit_hook_settings checks the file once more before it publishes the result.
+unwire_hooks() {  # <staged-settings>
+  local guard_label="PreToolUse guard entry"
+  if [[ "$LINKED" == true ]]; then guard_label="PreToolUse dispatcher entry (linked mode)"; fi
+  # Parse the file inside jq so malformed input returns false (status 1), which
+  # skips the edit. Any other failure stops uninstall.
+  jq -Rse 'try (fromjson | type == "object") catch false' "$1" >/dev/null || {
+    [[ $? == 1 ]] && return 0
+    return 1
+  }
+  remove_hook_entries "$1" PreToolUse 'is_ours($c; $l)' "$guard_label" \
+    --arg c "$HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH" || return 1
+  remove_hook_entries "$1" SessionStart 'is_ours($c; $l)' "SessionStart handoff entry" \
+    --arg c "$SESSIONSTART_HOOK_CMD" --arg l "$LINKED_DISPATCH_PATH"
+}
+if [[ -f "$SETTINGS_JSON" ]] && command -v jq >/dev/null 2>&1; then
+  edit_hook_settings "$SETTINGS_JSON" unwire_hooks ||
+    error "Could not remove the hooks from $SETTINGS_JSON, so the scripts they run were kept. Fix the problem reported above and run uninstall.sh again."
+fi
+
 remove_installed_path ".claude/skills/repo"
 remove_installed_path ".claude/commands/repo"
 if [[ "$LINKED" == true ]]; then
@@ -447,14 +441,6 @@ fi
 remove_agents_hooks_json
 remove_agents_local_ignore "$TARGET"
 rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
-
-# Remove the settings.json hook entry BEFORE pruning empty .claude dirs, so the
-# rmdir below can clean up an empty .claude if settings.json was the only file.
-if command -v jq >/dev/null 2>&1; then
-  if [[ "$LINKED" == true ]]; then _pt_label="PreToolUse dispatcher entry (linked mode)"; else _pt_label="PreToolUse guard entry"; fi
-  remove_settings_hook_entry "$TARGET/.claude/settings.json" "PreToolUse" "$HOOK_CMD" "$_pt_label"
-  remove_settings_hook_entry "$TARGET/.claude/settings.json" "SessionStart" "$SESSIONSTART_HOOK_CMD" "SessionStart handoff entry"
-fi
 
 # The linked-mode metadata file, and nothing else under .repo/ — the directory
 # is the consumer's own config home (config.json, logs/, release policy, scrub

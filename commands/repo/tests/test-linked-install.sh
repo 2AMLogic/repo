@@ -1311,8 +1311,164 @@ if [[ -f "$CG/.claude/skills/repo/SKILL.md" && ! -L "$CG/.claude/skills/repo" ]]
 if [[ ! -e "$CG/.repo/install-metadata.json" ]]; then ok "the linked metadata is removed by the switch"; else no "the linked metadata is removed by the switch"; fi
 assert_eq "no linked dispatcher entry survives the switch to copy mode" "" "$(wired_count "$CG" "dispatch.sh" | sed 's/^0$//')"
 assert_eq "the copy-mode guard policy carries into copy-mode metadata" "disabled" "$(jq -r .guardHook "$CG/.claude/skills/repo/install-metadata.json" 2>/dev/null)"
+assert_eq "the saved guard opt-out still permits both handoffs" "2" "$(wired_count "$CG" "session-start-handoff.sh")"
+assert_eq "the switch respects the saved guard opt-out" "0" "$(wired_count "$CG" "guard-destructive.sh")"
 assert_contains "the copy-mode CLAUDE.md block states the version again" "$(cat "$CG/CLAUDE.md")" "v$VER"
+link_install "$CO" -y
+assert_eq "the copy switch can defer to another guard" "0" "$LINK_RC"
+assert_eq "the other guard stays wired alone" '${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh' \
+    "$(jq -r '.hooks.PreToolUse[].hooks[].command' "$CO/.claude/settings.json")"
+assert_eq "deferral still replaces both handoffs" "2" "$(wired_count "$CO" "session-start-handoff.sh")"
 assert_eq "the switch to copy leaves the link root untouched" "$ROOT_FP" "$(tree_fingerprint "$ROOT")"
+
+# The switch edits the settings before it removes anything, so settings it cannot
+# edit safely stop it while the linked install still works.
+SWITCH="$SCRATCH/switch-settings"; new_target "$SWITCH"
+link_install "$SWITCH" --link --root "$ROOT" -y
+SWITCH_JSON="$SWITCH/.claude/settings.json"
+OUTSIDE="$SCRATCH/outside-settings.json"
+mv "$SWITCH_JSON" "$SCRATCH/linked-settings.json"
+for scenario in external external-invalid dangling invalid; do
+    rm -f "$SWITCH_JSON" "$OUTSIDE"
+    case "$scenario" in
+        external) cp "$SCRATCH/linked-settings.json" "$OUTSIDE" ;;
+        external-invalid) printf '{' >"$OUTSIDE" ;;
+        invalid) printf '{' >"$SWITCH_JSON" ;;
+    esac
+    [[ "$scenario" == invalid ]] || ln -s "$OUTSIDE" "$SWITCH_JSON"
+    BEFORE="$(tree_fingerprint "$SWITCH"; cksum "$OUTSIDE" 2>&1)"
+    link_install "$SWITCH" --dry-run
+    assert_eq "$scenario settings preview exits normally" "0" "$LINK_RC"
+    assert_contains "the preview reports the $scenario settings problem" "$LINK_OUT" "Cannot switch to copy mode"
+    assert_not_contains "...without proposing to remove the links" "$LINK_OUT" "switching linked"
+    link_install "$SWITCH" -y
+    assert_eq "$scenario settings refuse the switch to copy mode" "1" "$LINK_RC"
+    assert_contains "...and the error names the settings file" "$LINK_OUT" "$SWITCH_JSON"
+    assert_eq "...before the consumer or the link target changes" "$BEFORE" "$(tree_fingerprint "$SWITCH"; cksum "$OUTSIDE" 2>&1)"
+done
+
+# A failed merge for either event must leave the working linked install intact,
+# even when the other event could have been converted successfully.
+for event in PreToolUse SessionStart; do
+    BAD="$SCRATCH/switch-$event"; new_target "$BAD"
+    link_install "$BAD" --link --root "$ROOT" -y
+    assert_eq "$event fixture is linked" "0" "$LINK_RC"
+    jq --arg e "$event" '.hooks[$e] += ["not a group"]' "$BAD/.claude/settings.json" >"$BAD/project-settings.json"
+    ln -sf ../project-settings.json "$BAD/.claude/settings.json"
+    BEFORE="$(tree_fingerprint "$BAD" | cksum)"
+    link_install "$BAD" -y
+    assert_eq "malformed $event group stops the copy switch" "1" "$LINK_RC"
+    assert_contains "...and the error names the settings file" "$LINK_OUT" "$BAD/.claude/settings.json"
+    assert_eq "...preserving settings, manifest, links and metadata" "$BEFORE" "$(tree_fingerprint "$BAD" | cksum)"
+done
+
+# A link to a file inside the checkout is followed. Check the exact matcher
+# and command for each replacement. A malformed hook ahead of the dispatchers
+# must not hide them or prevent the merge into a valid Bash group.
+rm -f "$SWITCH_JSON"
+jq '.custom = "keep" | .hooks.PreToolUse[0].hooks += [{type:"command",command:"audit"}]
+    | .hooks.PreToolUse |= [{matcher:"Other",hooks:["bad"]}] + .' \
+    "$SCRATCH/linked-settings.json" >"$SWITCH/project-settings.json"
+chmod 0640 "$SWITCH/project-settings.json"
+ln -s ../project-settings.json "$SWITCH_JSON"
+assert_eq "the linked fixture starts with three dispatcher entries" "3" "$(grep -c 'hooks/dispatch\.sh' "$SWITCH/project-settings.json")"
+
+# Intercept the handoff write after the guard merge, before final publication.
+# Either fail the write or make one concurrent edit without relying on sleeps.
+mkdir "$SCRATCH/handoff-write"
+cat >"$SCRATCH/handoff-write/mv" <<'SH'
+#!/bin/sh
+for f in "$@"; do
+    if [ -f "$f" ] && grep -qF 'skills/repo/hooks/session-start-handoff.sh' "$f"; then
+        if [ -z "${EDIT_FROM:-}" ]; then
+            echo "simulated handoff write failure" >&2
+            exit 1
+        fi
+        if [ -e "$EDIT_FROM" ] || [ -L "$EDIT_FROM" ]; then
+            /bin/mv -f "$EDIT_FROM" "$EDIT_TO" || exit 1
+            echo "settings edited during staging" >&2
+        fi
+        break
+    fi
+done
+exec /bin/mv "$@"
+SH
+chmod +x "$SCRATCH/handoff-write/mv"
+BEFORE="$(tree_fingerprint "$SWITCH" | cksum)"
+PATH="$SCRATCH/handoff-write:$PATH" link_install "$SWITCH" -y
+assert_contains "the switch attempted to publish the handoffs" "$LINK_OUT" "simulated handoff write failure"
+assert_eq "a failed handoff write stops the switch" "1" "$LINK_RC"
+assert_eq "...without publishing a partial edit or leaving temporary files" "$BEFORE" "$(tree_fingerprint "$SWITCH" | cksum)"
+
+for change in save permissions retarget create; do
+    RACE="$SCRATCH/switch-$change"; new_target "$RACE"
+    link_install "$RACE" --link --root "$ROOT" -y
+    assert_eq "$change fixture is linked" "0" "$LINK_RC"
+    LIVE="$RACE/.claude/settings.json"
+    mv "$LIVE" "$SCRATCH/original.json"
+
+    # Fingerprint the linked tree with just the user's edit, then set the edit
+    # aside for the shim. Both retarget destinations have identical contents.
+    DEST="$LIVE"
+    case "$change" in
+        save|permissions)
+            DEST="$RACE/a.json"
+            ln -s ../a.json "$LIVE"
+            if [[ "$change" == save ]]; then
+                jq '.custom = "new" | .hooks.PostToolUse = [{hooks:[{type:"command",command:"audit"}]}]' \
+                    "$SCRATCH/original.json" >"$DEST"
+                chmod 0640 "$DEST"
+            else
+                cp "$SCRATCH/original.json" "$DEST"
+                chmod 0600 "$DEST"
+            fi ;;
+        retarget)
+            cp "$SCRATCH/original.json" "$RACE/a.json"
+            cp "$RACE/a.json" "$RACE/b.json"
+            ln -s ../b.json "$LIVE" ;;
+        create) echo '{}' >"$LIVE" ;;
+    esac
+    EXPECTED="$(tree_fingerprint "$RACE" | cksum)"
+    mv "$DEST" "$SCRATCH/pending-$change"
+    case "$change" in
+        save|permissions) cp "$SCRATCH/original.json" "$DEST"; chmod 0640 "$DEST" ;;
+        retarget) ln -s ../a.json "$LIVE" ;;
+    esac
+    EDIT_FROM="$SCRATCH/pending-$change" EDIT_TO="$DEST" PATH="$SCRATCH/handoff-write:$PATH" link_install "$RACE" -y
+    assert_contains "$change happened during staging" "$LINK_OUT" "settings edited during staging"
+    assert_eq "the switch stops on a concurrent edit ($change)" "1" "$LINK_RC"
+    assert_contains "...and explains the conflict" "$LINK_OUT" "changed while preparing"
+    assert_eq "...leaving only the user's edit ($change)" "$EXPECTED" "$(tree_fingerprint "$RACE" | cksum)"
+    if [[ "$change" == permissions ]]; then
+        assert_eq "...preserving the tighter permissions" "$DEST" "$(find "$DEST" -perm 0600)"
+    elif [[ "$change" == create ]]; then
+        # Retry with settings absent throughout the switch.
+        mv "$LIVE" "$SCRATCH/new-settings.json"
+        link_install "$RACE" -y
+        assert_eq "the switch can create missing settings on retry" "0" "$LINK_RC"
+        assert_eq "...with a guard and both handoffs" "3" "$(wired_count "$RACE" "skills/repo/hooks/")"
+        assert_eq "...and a private settings file" "$LIVE" "$(find "$LIVE" -perm 0600)"
+    fi
+done
+
+link_install "$SWITCH" -y
+assert_eq "settings linked inside the checkout allow the switch" "0" "$LINK_RC"
+assert_eq "...and keep their relative link" "../project-settings.json" "$(readlink "$SWITCH_JSON")"
+assert_eq "...and mode 0640" "$SWITCH/project-settings.json" "$(find "$SWITCH/project-settings.json" -perm 0640)"
+assert_eq "...and the unrelated key" "keep" "$(jq -r .custom "$SWITCH/project-settings.json")"
+assert_eq "...with no dispatcher entry left" "0" "$(grep -c 'hooks/dispatch\.sh' "$SWITCH/project-settings.json")"
+assert_eq "...and the unrecognised hook intact" '["bad"]' "$(jq -c '.hooks.PreToolUse[0].hooks' "$SWITCH_JSON")"
+assert_eq "...and the foreign hook intact" "audit" "$(jq -r '.hooks.PreToolUse[1].hooks[0].command' "$SWITCH_JSON")"
+copy_commands() {
+    jq -r --arg event "$1" --arg matcher "$2" '
+        .hooks[$event][] | select(.matcher == $matcher) | .hooks[] |
+        select(.type == "command" and (.command | contains("skills/repo/hooks/"))) | .command
+    ' "$SWITCH/project-settings.json"
+}
+assert_eq "...and one Bash guard" '"${CLAUDE_PROJECT_DIR}/.claude/skills/repo/hooks/guard-destructive.sh"' "$(copy_commands PreToolUse Bash)"
+for source in startup resume; do
+    assert_eq "...and one $source handoff" '"${CLAUDE_PROJECT_DIR}/.claude/skills/repo/hooks/session-start-handoff.sh"' "$(copy_commands SessionStart "$source")"
+done
 
 # L8: what stays in the consumer states no version and is committed.
 assert_not_contains "settings.json states no version" "$(cat "$CS/.claude/settings.json")" "v$VER"
