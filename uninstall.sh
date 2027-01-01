@@ -183,6 +183,7 @@ LINKED_METADATA="$TARGET/.repo/install-metadata.json"
 LINKED=false
 LINKED_ROOT=""
 LINKED_CHANNEL=""
+linked_metadata_require_readable "$LINKED_METADATA"
 if linked_metadata_is_linked "$LINKED_METADATA"; then
   LINKED=true
   LINKED_ROOT="$(linked_metadata_field "$LINKED_METADATA" link_root)"
@@ -359,6 +360,8 @@ fi
 if [[ "$YES" != true ]]; then
   read -r -p "Proceed? [y/N] " reply
   [[ "$reply" =~ ^[Yy] ]] || { info "Uninstall cancelled"; exit 0; }
+  # The receipt may have changed while the prompt was open.
+  linked_metadata_require_readable "$LINKED_METADATA"
 fi
 
 # A link is removed AS A LINK (`rm -f` — never `rm -rf <dir>/`, which would

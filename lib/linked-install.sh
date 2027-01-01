@@ -8,18 +8,37 @@ linked_link_specs() {
   printf '%s\tcodex-skills\n' "$CODEX_SKILL_REL"
 }
 
-# Read a top-level string from either install metadata file. $(...) drops NULs
-# and trailing newlines, so a value holding either prints nothing: it must not
-# reach a caller as the different string "linked" or "disabled". Without jq,
-# handle the flat, one-field-per-line format emitted by the installer.
+# True when jq can read <file> as exactly one JSON object.
+install_metadata_parses() {
+  jq -se 'length == 1 and (.[0] | type == "object")' "$1" >/dev/null 2>&1
+}
+
+# Read a top-level string from either install metadata file, looking only at its
+# first JSON document. $(...) drops NULs and trailing newlines, so a value
+# holding either prints nothing: it must not reach a caller as the different
+# string "linked" or "disabled". Without jq, handle the flat, one-field-per-line
+# format emitted by the installer.
 linked_metadata_field() {  # <file> <field>
   local f="$1" k="$2"
   [[ -f "$f" ]] || return 0
   if command -v jq >/dev/null 2>&1; then
-    jq -rs --arg k "$k" 'select(length == 1) | .[0][$k]? | strings
+    jq -rn --arg k "$k" 'first(inputs) | .[$k]? | strings
       | select(explode | (any(. == 0) or .[-1] == 10) | not)' "$f" 2>/dev/null || true
   else
     sed -n "s/.*\"$k\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$f" | head -n1
+  fi
+}
+
+# Stop when a linked receipt exists but its mode cannot be read. Treating that
+# as "not linked" would let uninstall delete real directories a linked consumer
+# keeps, and let an install drop the saved guard policy and strand the receipt.
+linked_metadata_require_readable() {  # <file>
+  [[ -f "$1" ]] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    install_metadata_parses "$1" ||
+      error "cannot read $1: expected exactly one JSON object. Nothing was changed. Repair the file or restore it from Git, then run this again."
+  elif [[ -z "$(linked_metadata_field "$1" mode)" ]]; then
+    error "cannot read \"mode\" from $1 without jq. Nothing was changed. Install jq, or repair the file or restore it from Git, then run this again."
   fi
 }
 

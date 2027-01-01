@@ -119,6 +119,23 @@ split_linked_mode() {
     mv "$file.tmp" "$file"
 }
 
+# Damage a receipt in ways that keep its first object readable, or not at all.
+# Every command given must refuse it, name it and change nothing.
+RECEIPT_DAMAGE=('{}' 'accidental trailing text' TRUNCATED)
+assert_damaged_receipt_refused() {  # <target> <label> <command...>
+    local tgt="$1" label="$2" file="$1/.repo/install-metadata.json" damage before out rc; shift 2
+    cp "$file" "$SCRATCH/receipt.saved"
+    for damage in "${RECEIPT_DAMAGE[@]}"; do
+        if [[ "$damage" == TRUNCATED ]]; then : >"$file"; else printf '%s\n' "$damage" >>"$file"; fi
+        before="$(tree_fingerprint "$tgt")"
+        out="$(HOME="$FAKE_HOME" "$@" "$tgt" 2>&1 </dev/null)"; rc=$?
+        assert_eq "$label refuses a damaged receipt ($damage)" "1" "$rc"
+        assert_contains "$label names the damaged receipt ($damage)" "$out" "cannot read $file"
+        assert_eq "$label changes nothing beside a damaged receipt ($damage)" "$before" "$(tree_fingerprint "$tgt")"
+        cp "$SCRATCH/receipt.saved" "$file"
+    done
+}
+
 guard_decision() {  # <cwd> <command> [hook] -> deny|ask|allow, as the harness would see it
     local cwd="$1" cmd="$2" hook="${3:-$GUARD}" out
     out="$(jq -nc --arg c "$cmd" --arg w "$cwd" '{tool_input:{command:$c}, cwd:$w}' \
@@ -1328,6 +1345,11 @@ split_linked_mode "$CG"
 COPY_OUT="$(cd "$CG" && HOME="$FAKE_HOME" bash "$INSTALL_SH" --dry-run "$CG" 2>&1)"
 assert_eq "copy preview succeeds with multiline mode" "0" "$?"
 assert_contains "copy preview honors the saved opt-out" "$COPY_OUT" "disabled via saved in .repo/install-metadata.json"
+# A receipt that cannot be read stops both modes before the switch or re-link,
+# rather than losing the opt-out and stranding the receipt.
+assert_damaged_receipt_refused "$CG" "copy preview" bash "$INSTALL_SH" --dry-run
+assert_damaged_receipt_refused "$CG" "copy install" bash "$INSTALL_SH" -y
+assert_damaged_receipt_refused "$CG" "re-link" bash "$INSTALL_SH" --link --root "$ROOT" -y
 copy_install "$CG"
 assert_eq "copy install succeeds with multiline mode" "0" "$?"
 assert_eq "switching linked -> copy removes the links" "" "$(find "$CG/.claude" "$CG/.agents" -type l 2>/dev/null)"
@@ -1337,6 +1359,16 @@ assert_eq "no linked dispatcher entry survives the switch to copy mode" "" "$(wi
 assert_eq "the copy-mode guard policy carries into copy-mode metadata" "disabled" "$(jq -r .guardHook "$CG/.claude/skills/repo/install-metadata.json" 2>/dev/null)"
 assert_eq "copy mode keeps the guard unwired" "0" "$(wired_count "$CG" "guard-destructive.sh")"
 assert_eq "copy mode keeps both SessionStart hooks" "2" "$(wired_count "$CG" "session-start-handoff.sh")"
+# Reinstalling repairs damaged copy metadata and keeps the opt-out it records.
+CG_META="$CG/.claude/skills/repo/install-metadata.json"
+for damage in '{}' 'accidental trailing text'; do
+    printf '%s\n' "$damage" >>"$CG_META"
+    link_install "$CG" -y
+    assert_eq "copy reinstall succeeds over damaged copy metadata ($damage)" "0" "$LINK_RC"
+    assert_contains "copy reinstall names the damaged copy metadata ($damage)" "$LINK_OUT" "$CG_META is not exactly one JSON object"
+    assert_eq "copy reinstall keeps the guard unwired ($damage)" "0" "$(wired_count "$CG" "guard-destructive.sh")"
+    assert_eq "copy reinstall rewrites one object with the opt-out ($damage)" '["disabled"]' "$(jq -sc 'map(.guardHook)' "$CG_META" 2>/dev/null)"
+done
 assert_contains "the copy-mode CLAUDE.md block states the version again" "$(cat "$CG/CLAUDE.md")" "v$VER"
 if [[ ! -L "$CG/.claude/commands/repo" && -f "$CG/.claude/commands/repo/help.md" ]]; then
     printf '\nLocal edit\n' >>"$CG/.claude/commands/repo/help.md"
@@ -1402,6 +1434,31 @@ for slug in repo repo-readme; do
 done
 preserved=(.claude/skills/repo .claude/commands/repo .agents/skills/repo .agents/skills/repo-readme)
 for rel in "${preserved[@]}"; do printf 'notes for %s\n' "$rel" >"$RD/$rel/team-notes.md"; done
+# With no link left, only the receipt says these directories are not a copy
+# install, so a receipt that cannot be read must stop the uninstall.
+assert_damaged_receipt_refused "$RD" "uninstall" bash "$UNINSTALL_SH" -y
+# ...including one damaged while the confirmation prompt was open.
+RD_META="$RD/.repo/install-metadata.json"
+cp "$RD_META" "$SCRATCH/receipt.saved"
+UN_LOG="$SCRATCH/uninstall-prompt.log"; : >"$UN_LOG"
+{
+    for _ in $(seq 1 100); do grep -q 'Will NOT touch the link root' "$UN_LOG" && break; sleep 0.1; done
+    echo '{}' >>"$RD_META"; echo y
+} | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$RD" >"$UN_LOG" 2>&1
+assert_eq "uninstall refuses a receipt damaged at the prompt" "1" "${PIPESTATUS[1]}"
+assert_contains "...after previewing a linked uninstall" "$(cat "$UN_LOG")" "Will NOT touch the link root"
+assert_contains "...and names the receipt" "$(cat "$UN_LOG")" "cannot read $RD_META"
+assert_eq "...and keeps every preserved directory" "4" "$(find "$RD" -name team-notes.md | wc -l | tr -d ' ')"
+cp "$SCRATCH/receipt.saved" "$RD_META"
+# Without jq, a mode the flat reader cannot see is unreadable too.
+NOJQ_BIN="$SCRATCH/nojq-bin"; mkdir -p "$NOJQ_BIN"
+for tool in bash cat dirname grep head sed; do ln -s "$(command -v "$tool")" "$NOJQ_BIN/$tool"; done
+split_linked_mode "$RD"
+UN_OUT="$(HOME="$FAKE_HOME" PATH="$NOJQ_BIN" "$NOJQ_BIN/bash" "$UNINSTALL_SH" -y "$RD" 2>&1)"; UN_RC=$?
+assert_eq "uninstall without jq refuses a receipt whose mode it cannot read" "1" "$UN_RC"
+assert_contains "...and names the receipt" "$UN_OUT" "from $RD_META without jq"
+assert_eq "...and keeps every preserved directory" "4" "$(find "$RD" -name team-notes.md | wc -l | tr -d ' ')"
+cp "$SCRATCH/receipt.saved" "$RD_META"
 for run in 1 2; do
     UN_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$RD" 2>&1)"; UN_RC=$?
     assert_eq "linked uninstall over preserved directories exits 0 on run $run" "0" "$UN_RC"

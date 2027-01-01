@@ -1646,6 +1646,7 @@ INSTALLED_METADATA="$TARGET/.claude/skills/repo/install-metadata.json"
 LINKED_METADATA="$TARGET/.repo/install-metadata.json"
 _l_root=""
 _l_channel=""
+linked_metadata_require_readable "$LINKED_METADATA"
 if linked_metadata_is_linked "$LINKED_METADATA"; then
   TARGET_IS_LINKED=true
   _l_root="$(linked_metadata_field "$LINKED_METADATA" link_root)"
@@ -1681,6 +1682,11 @@ saved_guard_policy() {
   for f in "$LINKED_METADATA" "$INSTALLED_METADATA"; do
     if [[ "$f" == "$LINKED_METADATA" ]] && ! linked_metadata_is_linked "$f"; then continue; fi
     SAVED_GUARD_POLICY="$(linked_metadata_field "$f" guardHook)"
+    # Reinstalling is the documented repair for damaged copy metadata, so go on,
+    # but say which policy was recovered from it.
+    if [[ -f "$f" ]] && command -v jq >/dev/null 2>&1 && ! install_metadata_parses "$f"; then
+      warning "$f is not exactly one JSON object. Using the guard policy found in it: ${SAVED_GUARD_POLICY:-auto}. Pass --no-guard to keep the guard out."
+    fi
     if [[ -n "$SAVED_GUARD_POLICY" ]]; then
       SAVED_GUARD_POLICY_FILE="$f"
       return 0
@@ -1970,6 +1976,8 @@ if [[ "$DRY_RUN" == true ]]; then
 fi
 
 confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
+# The receipt may have changed while the prompt was open.
+linked_metadata_require_readable "$LINKED_METADATA"
 
 # Linked -> copy switch (L7, repo#880): before anything is written, take out
 # the links (as links — the link root is never touched), the linked metadata
