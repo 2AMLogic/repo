@@ -24,6 +24,8 @@
 #   - the non-adjacent common case is unchanged
 #   - an unresolvable marker layout is refused loudly, leaves CLAUDE.md
 #     untouched, and exits non-zero from install.sh
+#   - a file holding only one of the two markers is such a layout, in CLAUDE.md
+#     and AGENTS.md, in copy and linked mode: nothing is appended to it (#1663)
 
 set -uo pipefail
 
@@ -108,6 +110,12 @@ assert_pointer_preview() {  # <target> <expected CLAUDE.md plan>
     assert_contains "${target##*/}: preview reports pointer plan" "$output" "$target/CLAUDE.md ($2)"
     assert_bytes "${target##*/}: preview preserves CLAUDE.md" "$target/CLAUDE.md" "$SCRATCH/before-preview-claude-md"
     assert_bytes "${target##*/}: preview preserves .gitignore" "$target/.gitignore" "$SCRATCH/before-preview-gitignore"
+}
+
+mode_of() {  # <file> -> its permission string, e.g. -rw-r--r--
+    # `ls -l` rather than `stat`, whose flags differ between BSD and GNU.
+    # shellcheck disable=SC2012
+    ls -lL "$1" | awk '{print substr($1, 1, 10)}'
 }
 
 # uninstall.sh bails early unless an install is present; these tests care only
@@ -496,6 +504,78 @@ assert_eq       "guard uninstall: CLAUDE.md untouched" "$BEFORE11" "$(slurp "$T1
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- guard: a lone END marker is refused, never appended to (#1663) --"
+
+# The writers looked for the BEGIN marker only, so a file holding just the END
+# marker was appended to. That install exited 0 and left two END markers, which
+# the next install, resync and uninstall all refused. All four writers are
+# covered: CLAUDE.md and a separate AGENTS.md, in copy and in linked mode.
+LONE_ROOT="$SCRATCH/lone-end-root"
+LONE_HOME="$SCRATCH/lone-end-home"
+mkdir -p "$LONE_ROOT" "$LONE_HOME"
+HOME="$LONE_HOME" bash "$INSTALL_SH" --host --root "$LONE_ROOT" --channel stable >/dev/null 2>&1 </dev/null
+assert_eq "lone END: the linked fixture's channel is hosted" "0" "$?"
+
+lone_end_install() {  # <copy|linked> <target> -> install output; returns the install's status
+    if [[ "$1" == linked ]]; then
+        HOME="$LONE_HOME" bash "$INSTALL_SH" --link --root "$LONE_ROOT" -y "$2" 2>&1 </dev/null
+    else
+        bash "$INSTALL_SH" -y --skills=help "$2" 2>&1 </dev/null
+    fi
+}
+count_of() {  # <file> <needle> -> number of lines holding the needle
+    grep -cF -- "$2" "$1" || true
+}
+
+for LONE_MODE in copy linked; do
+    for LONE_FILE in CLAUDE.md AGENTS.md; do
+        LONE_T="$(new_target "lone-end-$LONE_MODE-$LONE_FILE")"
+        LONE_CASE="lone END, $LONE_MODE $LONE_FILE"
+        # Only the linked CLAUDE.md block has wording of its own.
+        LONE_NOTE=""
+        LONE_IN_PLACE="skills and commands were installed"
+        if [[ "$LONE_MODE" == linked && "$LONE_FILE" == CLAUDE.md ]]; then
+            LONE_NOTE=" (linked mode, no version)"
+            LONE_IN_PLACE="the links are in place"
+        fi
+
+        printf 'Notes above.\n<!-- END REPO-SKILLS -->\nNotes below.\n' > "$LONE_T/$LONE_FILE"
+        chmod 640 "$LONE_T/$LONE_FILE"
+        cp "$LONE_T/$LONE_FILE" "$SCRATCH/lone-end-before"
+
+        LONE_OUT="$(lone_end_install "$LONE_MODE" "$LONE_T")"; LONE_RC=$?
+        assert_eq       "$LONE_CASE: install exits non-zero" "1" "$LONE_RC"
+        assert_contains "$LONE_CASE: refusal names the file and the missing marker" "$LONE_OUT" \
+            "Refusing to update the REPO-SKILLS block in $LONE_T/$LONE_FILE: found 0 occurrences of '<!-- BEGIN REPO-SKILLS -->'"
+        assert_contains "$LONE_CASE: error says what is already in place" "$LONE_OUT" \
+            "fix the markers in $LONE_T/$LONE_FILE by hand ($LONE_IN_PLACE)."
+        assert_not_contains "$LONE_CASE: never claims an append" "$LONE_OUT" "Appended REPO-SKILLS block to $LONE_FILE"
+        assert_bytes    "$LONE_CASE: file is byte-for-byte untouched" "$LONE_T/$LONE_FILE" "$SCRATCH/lone-end-before"
+        assert_eq       "$LONE_CASE: file keeps its mode" "-rw-r-----" "$(mode_of "$LONE_T/$LONE_FILE")"
+
+        # With the stray marker removed by hand, the install appends once and
+        # is repeatable, with each mode's own wording.
+        printf 'Notes above.\nNotes below.\n' > "$LONE_T/$LONE_FILE"
+        LONE_OUT="$(lone_end_install "$LONE_MODE" "$LONE_T")"; LONE_RC=$?
+        assert_eq       "$LONE_CASE: install succeeds once the stray marker is gone" "0" "$LONE_RC"
+        assert_contains "$LONE_CASE: that install reports the append" "$LONE_OUT" \
+            "Appended REPO-SKILLS block to $LONE_FILE$LONE_NOTE"
+        LONE_OUT="$(lone_end_install "$LONE_MODE" "$LONE_T")"; LONE_RC=$?
+        assert_eq       "$LONE_CASE: the next install succeeds too" "0" "$LONE_RC"
+        assert_contains "$LONE_CASE: the next install reports the update" "$LONE_OUT" \
+            "Updated REPO-SKILLS block in $LONE_FILE$LONE_NOTE"
+        if [[ -z "$LONE_NOTE" ]]; then
+            assert_not_contains "$LONE_CASE: the linked CLAUDE.md wording stays out" "$LONE_OUT" "$LONE_FILE (linked mode"
+        fi
+        assert_eq       "$LONE_CASE: one BEGIN and one END marker remain" "1 1" \
+            "$(count_of "$LONE_T/$LONE_FILE" '<!-- BEGIN REPO-SKILLS -->') $(count_of "$LONE_T/$LONE_FILE" '<!-- END REPO-SKILLS -->')"
+        assert_eq       "$LONE_CASE: the notes survive" "Notes above.|Notes below." \
+            "$(grep -F 'Notes' "$LONE_T/$LONE_FILE" | tr '\n' '|' | sed 's/|$//')"
+    done
+done
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "-- install.sh update path: CLAUDE.md is a symlink to AGENTS.md (2AMLogic/2am#4508) --"
 
 TS="$(new_target symlinked)"
@@ -534,11 +614,6 @@ lib_rewrite() {  # <file> [block-file]
         claude_md_block_rewrite "$1" "<!-- BEGIN REPO-SKILLS -->" "<!-- END REPO-SKILLS -->" ${2:+"$2"}
         printf '%s|%s' "$?" "$CLAUDE_MD_BLOCK_ERROR"
     )
-}
-mode_of() {  # <file> -> its permission string, e.g. -rw-r--r--
-    # `ls -l` rather than `stat`, whose flags differ between BSD and GNU.
-    # shellcheck disable=SC2012
-    ls -lL "$1" | awk '{print substr($1, 1, 10)}'
 }
 BLOCKFILE="$SCRATCH/lib-block.md"
 printf '<!-- BEGIN REPO-SKILLS -->\nNEW body\n<!-- END REPO-SKILLS -->\n' > "$BLOCKFILE"

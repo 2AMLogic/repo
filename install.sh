@@ -980,20 +980,7 @@ linked_write_claude_md_block() {
     echo "Run \`/repo:help\` for the command list. Managed by \`install.sh --link\` — edit outside the markers only."
     echo "$MARKER_END"
   } >"$block_file"
-  if [[ -f "$claude_md" ]] && grep -qF "$MARKER_BEGIN" "$claude_md"; then
-    if claude_md_block_rewrite "$claude_md" "$MARKER_BEGIN" "$MARKER_END" "$block_file"; then
-      info "Backed up CLAUDE.md to $CLAUDE_MD_BLOCK_BACKUP before rewriting"
-      success "Updated REPO-SKILLS block in CLAUDE.md (linked mode, no version)"
-    else
-      rm -f "$block_file"
-      warning "Refusing to update the REPO-SKILLS block in $claude_md: $CLAUDE_MD_BLOCK_ERROR"
-      error "Could not safely update the REPO-SKILLS block; fix the markers in $claude_md by hand (the links are in place)."
-    fi
-  else
-    if [[ -s "$claude_md" ]]; then echo "" >>"$claude_md"; fi
-    cat "$block_file" >>"$claude_md"
-    success "Appended REPO-SKILLS block to CLAUDE.md (linked mode, no version)"
-  fi
+  write_markdown_marker_block "$claude_md" "CLAUDE.md" "$block_file" "linked mode, no version" "the links are in place"
   rm -f "$block_file"
   return 0
 }
@@ -1620,22 +1607,29 @@ clear_agents_wiring() {
   clear_agents_md_block
 }
 
-write_markdown_marker_block() {  # <md-file> <label> <block-file>
+# write_markdown_marker_block — every install's choice between appending the
+# REPO-SKILLS block and rewriting it, in copy and linked mode alike. A file
+# holding EITHER marker goes to claude_md_block_rewrite, whose validation
+# refuses a lone half. Appending below a stray END marker would exit 0 and
+# leave two END markers, which the next install, resync and uninstall all
+# refuse (#1663).
+write_markdown_marker_block() {  # <md-file> <label> <block-file> [<success-note> [<already-in-place>]]
   local md_file="$1" label="$2" block_file="$3"
-  if [[ -f "$md_file" ]] && grep -qF "$MARKER_BEGIN" "$md_file"; then
+  local note="${4:+ ($4)}" in_place="${5:-skills and commands were installed}"
+  if [[ -f "$md_file" ]] && grep -qF -e "$MARKER_BEGIN" -e "$MARKER_END" "$md_file"; then
     if claude_md_block_rewrite "$md_file" "$MARKER_BEGIN" "$MARKER_END" "$block_file"; then
       info "Backed up $label to $CLAUDE_MD_BLOCK_BACKUP before rewriting"
-      success "Updated REPO-SKILLS block in $label"
+      success "Updated REPO-SKILLS block in $label$note"
     else
       rm -f "$block_file"
       warning "Refusing to update the REPO-SKILLS block in $md_file: $CLAUDE_MD_BLOCK_ERROR"
       warning "The marker layout cannot be resolved unambiguously, and guessing risks"
       warning "deleting content this installer does not own. $label is untouched."
-      error "Could not safely update the REPO-SKILLS block; fix the markers in $md_file by hand (skills and commands were installed)."
+      error "Could not safely update the REPO-SKILLS block; fix the markers in $md_file by hand ($in_place)."
     fi
   else
     { [[ -s "$md_file" ]] && echo ""; cat "$block_file"; } >>"$md_file"
-    success "Appended REPO-SKILLS block to $label"
+    success "Appended REPO-SKILLS block to $label$note"
   fi
 }
 
