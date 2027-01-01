@@ -1835,9 +1835,22 @@ CODEX_SKILL_MD="$CODEX_SKILL_DIR/SKILL.md"
 # and `.claude/commands/repo`, which this installer alone populates — a
 # same-named directory here may legitimately be someone else's hand-authored
 # skill. Prove ownership via the marker before writing over it.
+#
+# A DIRECTORY where a generated SKILL.md belongs cannot carry the marker, so it
+# is a conflict as well, and one the -f tests never saw (repo#1685): `mv` onto a
+# directory, or onto a symlink to one, puts the rendered file INSIDE it under
+# its temporary name and exits 0, which through a link is a write outside the
+# consumer (C3). So codex_skill_md_is_dir() is asked first at every ownership
+# check: the umbrella's below, and the per-command ones in the preview and in
+# the write loop.
+codex_skill_md_is_dir() { [[ -d "$1" ]]; }  # -d follows a symlink to a directory
+CODEX_SKILL_MD_DIR_TXT="is a directory or a symlink to one, not a skill file"
+
 codex_target_is_foreign() {
   if [[ -L "$CODEX_SKILL_DIR" ]]; then
     ! linked_surface_channel "$TARGET" "$CODEX_SKILL_REL" >/dev/null
+  elif codex_skill_md_is_dir "$CODEX_SKILL_MD"; then
+    return 0
   else
     [[ -f "$CODEX_SKILL_MD" ]] && ! codex_skill_is_managed "$CODEX_SKILL_MD"
   fi
@@ -1911,7 +1924,11 @@ if [[ "$DRY_RUN" == true ]]; then
   if [[ "$CODEX" != true ]]; then
     echo "  (--no-codex given — the $CODEX_SKILL_REL/ Codex surface is skipped)"
   elif codex_target_is_foreign; then
-    echo "  (skipped — $CODEX_SKILL_REL/SKILL.md exists and is not managed by Repo Skills)"
+    if codex_skill_md_is_dir "$CODEX_SKILL_MD"; then
+      echo "  (skipped — $CODEX_SKILL_REL/SKILL.md $CODEX_SKILL_MD_DIR_TXT)"
+    else
+      echo "  (skipped — $CODEX_SKILL_REL/SKILL.md exists and is not managed by Repo Skills)"
+    fi
   else
     echo "  $TARGET/$CODEX_SKILL_REL/SKILL.md (Codex skill: canonical body, Codex-native frontmatter)"
     for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
@@ -1922,12 +1939,15 @@ if [[ "$DRY_RUN" == true ]]; then
     # One concrete path per selected command (repo#1305): the `<verb>` placeholder
     # this line used to carry could not be checked against what the real run
     # creates. A repo-<verb> dir someone else authored is named as skipped, the
-    # same way the umbrella above is; a pinned SKILL.md is listed here like any
-    # other payload path and reported as NOT written with the pins further down.
+    # same way the umbrella above is, and so is a directory at its SKILL.md; a
+    # pinned SKILL.md is listed here like any other payload path and reported as
+    # NOT written with the pins further down.
     while IFS= read -r _cmd; do
       [[ -n "$_cmd" ]] || continue
       _cmd_rel="$(codex_command_skill_rel "$_cmd")"
-      if [[ -f "$TARGET/$_cmd_rel/SKILL.md" ]] && ! codex_skill_is_managed "$TARGET/$_cmd_rel/SKILL.md" --include-pinned; then
+      if codex_skill_md_is_dir "$TARGET/$_cmd_rel/SKILL.md"; then
+        echo "  (skipped — $_cmd_rel/SKILL.md $CODEX_SKILL_MD_DIR_TXT)"
+      elif [[ -f "$TARGET/$_cmd_rel/SKILL.md" ]] && ! codex_skill_is_managed "$TARGET/$_cmd_rel/SKILL.md" --include-pinned; then
         echo "  (skipped — $_cmd_rel/SKILL.md exists and is not managed by Repo Skills)"
       else
         echo "  $TARGET/$_cmd_rel/SKILL.md"
@@ -2579,10 +2599,17 @@ fi
 if [[ "$CODEX" != true ]]; then
   info "Skipping the Codex skill surface at $CODEX_SKILL_REL/ (--no-codex)"
 elif codex_target_is_foreign; then
-  warning "$CODEX_SKILL_REL/SKILL.md exists but carries no Repo Skills marker, so it is"
-  warning "someone else's skill sharing the name 'repo'. Leaving it and everything beside"
-  warning "it untouched — the Claude Code surface installed normally. Move or rename that"
-  warning "skill and re-run to install the Codex surface too, or pass --no-codex to silence this."
+  if codex_skill_md_is_dir "$CODEX_SKILL_MD"; then
+    warning "$CODEX_SKILL_REL/SKILL.md $CODEX_SKILL_MD_DIR_TXT,"
+    warning "so this is not a skill Repo Skills installed. Leaving it and everything beside"
+    warning "it untouched — the Claude Code surface installed normally. Move it aside and"
+    warning "re-run to install the Codex surface too, or pass --no-codex to silence this."
+  else
+    warning "$CODEX_SKILL_REL/SKILL.md exists but carries no Repo Skills marker, so it is"
+    warning "someone else's skill sharing the name 'repo'. Leaving it and everything beside"
+    warning "it untouched — the Claude Code surface installed normally. Move or rename that"
+    warning "skill and re-run to install the Codex surface too, or pass --no-codex to silence this."
+  fi
 else
   # Check the existing umbrella's marker before installation can create one.
   codex_migrate_unpinned_references "$TARGET" false report_legacy_reference ||
@@ -2627,14 +2654,18 @@ else
   # Per-command skills (repo#676): each selected command is also its own
   # `repo-<verb>` skill so Codex lists the verbs individually. Generated (never
   # symlinked) like SKILL.md. Ownership is per directory: a `repo-<verb>` dir
-  # whose SKILL.md carries no marker is someone else's and is left alone.
+  # whose SKILL.md carries no marker is someone else's and is left alone, and
+  # so is one that holds a directory where that file belongs.
   CODEX_CMD_WRITTEN=0
   CODEX_CMD_LEFT=0
   while IFS= read -r cmd; do
     [[ -n "$cmd" ]] || continue
     cmd_rel="$(codex_command_skill_rel "$cmd")"
     cmd_md="$TARGET/$cmd_rel/SKILL.md"
-    if [[ -f "$cmd_md" ]] && ! codex_skill_is_managed "$cmd_md" --include-pinned; then
+    if codex_skill_md_is_dir "$cmd_md"; then
+      warning "$cmd_rel/SKILL.md $CODEX_SKILL_MD_DIR_TXT; leaving it untouched"
+      CODEX_CMD_LEFT=$((CODEX_CMD_LEFT + 1))
+    elif [[ -f "$cmd_md" ]] && ! codex_skill_is_managed "$cmd_md" --include-pinned; then
       warning "$cmd_rel/SKILL.md exists but carries no Repo Skills marker; leaving it untouched"
       CODEX_CMD_LEFT=$((CODEX_CMD_LEFT + 1))
     elif resync_ignore_is_pinned "$cmd_rel/SKILL.md"; then

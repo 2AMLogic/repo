@@ -376,6 +376,133 @@ assert_not_contains "foreign+dev: the foreign skill dir is NOT added to .gitigno
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- ownership: a directory at SKILL.md is a conflict, never a destination (repo#1685) --"
+
+# The two generated writers (the umbrella's SKILL.md, and each repo-<verb>'s)
+# put their rendered file in place with `mv`. Onto a directory, or a symlink to
+# one, `mv` drops the file INSIDE it under its temporary name and exits 0:
+# through a link, a write outside the consumer that -y never consented to
+# (INSTALLER-CONTRACT C3), repeated on every install and reported as
+# "Installed". The ownership checks asked only -f, which is false for a
+# directory, so the write went ahead.
+#
+# Each writer is exercised on its own, because an umbrella in conflict skips
+# the whole Codex surface and so never reaches the per-command loop. Both
+# shapes are covered for each: `link` is a symlink to an empty directory
+# OUTSIDE the consumer, `dir` a real directory holding the consumer's own file.
+SKILL_MD_DIR_TXT="is a directory or a symlink to one, not a skill file"
+mk_skill_md_dir() {  # <link|dir> <target> <skill-name> <outside-dir>
+    local at="$2/.agents/skills/$3"
+    mkdir -p "$at" "$4"
+    if [[ "$1" == link ]]; then
+        ln -s "$4" "$at/SKILL.md"
+    else
+        mkdir "$at/SKILL.md"
+        printf '%s\n' 'mine' > "$at/SKILL.md/note"
+    fi
+}
+
+for KIND in link dir; do
+    # The umbrella writer.
+    TU="$(new_target "skillmd-$KIND-umbrella")"
+    OUTU="$SCRATCH/outside-$KIND-umbrella"
+    mk_skill_md_dir "$KIND" "$TU" repo "$OUTU"
+    FPU="$(fingerprint "$TU")"
+    FPU_AGENTS="$(fingerprint "$TU/.agents")"
+
+    DRYU="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --dry-run --skills=tidy "$TU" 2>&1)"; RCU=$?
+    assert_eq           "$KIND at repo/SKILL.md: --dry-run exits 0" "0" "$RCU"
+    assert_contains     "$KIND at repo/SKILL.md: --dry-run names the skipped path" \
+                        "$DRYU" "(skipped — $CODEX_REL/SKILL.md $SKILL_MD_DIR_TXT)"
+    assert_not_contains "$KIND at repo/SKILL.md: --dry-run does not plan the write" \
+                        "$DRYU" "$TU/$CODEX_REL/SKILL.md"
+    assert_not_contains "$KIND at repo/SKILL.md: --dry-run plans nothing beside it either" \
+                        "$DRYU" "$TU/.agents/skills/repo-"
+    assert_eq           "$KIND at repo/SKILL.md: --dry-run leaves the consumer byte-identical" \
+                        "$FPU" "$(fingerprint "$TU")"
+    assert_eq           "$KIND at repo/SKILL.md: --dry-run writes nothing outside the consumer" \
+                        "" "$(ls -A "$OUTU")"
+
+    for RUN in install reinstall; do
+        OUTPUT_U="$(install_into "$TU" --skills=tidy)"; RCU=$?
+        assert_eq           "$KIND at repo/SKILL.md: $RUN exits 0" "0" "$RCU"
+        assert_contains     "$KIND at repo/SKILL.md: $RUN names the conflict" \
+                            "$OUTPUT_U" "$CODEX_REL/SKILL.md $SKILL_MD_DIR_TXT"
+        assert_not_contains "$KIND at repo/SKILL.md: $RUN does not report the umbrella as installed" \
+                            "$OUTPUT_U" "Installed $CODEX_REL/SKILL.md"
+        assert_not_contains "$KIND at repo/SKILL.md: $RUN reports no per-command skill as installed" \
+                            "$OUTPUT_U" "per-command Codex skills"
+        assert_eq           "$KIND at repo/SKILL.md: $RUN leaves the .agents tree untouched" \
+                            "$FPU_AGENTS" "$(fingerprint "$TU/.agents")"
+        assert_eq           "$KIND at repo/SKILL.md: $RUN writes nothing outside the consumer" \
+                            "" "$(ls -A "$OUTU")"
+    done
+    assert_file "$KIND at repo/SKILL.md: the Claude surface installed anyway" "$TU/.claude/skills/repo/SKILL.md"
+
+    # The per-command writer: only repo-tidy is in conflict, so the umbrella and
+    # repo-help install normally and the summary counts tidy as left alone.
+    TC="$(new_target "skillmd-$KIND-command")"
+    OUTC="$SCRATCH/outside-$KIND-command"
+    mk_skill_md_dir "$KIND" "$TC" repo-tidy "$OUTC"
+    FPC="$(fingerprint "$TC")"
+    FPC_TIDY="$(fingerprint "$TC/.agents/skills/repo-tidy")"
+
+    DRYC="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --dry-run --skills=tidy "$TC" 2>&1)"; RCC=$?
+    assert_eq           "$KIND at repo-tidy/SKILL.md: --dry-run exits 0" "0" "$RCC"
+    assert_contains     "$KIND at repo-tidy/SKILL.md: --dry-run names the skipped path" \
+                        "$DRYC" "(skipped — .agents/skills/repo-tidy/SKILL.md $SKILL_MD_DIR_TXT)"
+    assert_not_contains "$KIND at repo-tidy/SKILL.md: --dry-run does not plan the write" \
+                        "$DRYC" "$TC/.agents/skills/repo-tidy/SKILL.md"
+    assert_contains     "$KIND at repo-tidy/SKILL.md: --dry-run still plans the umbrella" \
+                        "$DRYC" "$TC/$CODEX_REL/SKILL.md"
+    assert_contains     "$KIND at repo-tidy/SKILL.md: --dry-run still plans repo-help" \
+                        "$DRYC" "$TC/.agents/skills/repo-help/SKILL.md"
+    assert_eq           "$KIND at repo-tidy/SKILL.md: --dry-run leaves the consumer byte-identical" \
+                        "$FPC" "$(fingerprint "$TC")"
+    assert_eq           "$KIND at repo-tidy/SKILL.md: --dry-run writes nothing outside the consumer" \
+                        "" "$(ls -A "$OUTC")"
+
+    for RUN in install reinstall; do
+        OUTPUT_C="$(install_into "$TC" --skills=tidy)"; RCC=$?
+        assert_eq       "$KIND at repo-tidy/SKILL.md: $RUN exits 0" "0" "$RCC"
+        assert_contains "$KIND at repo-tidy/SKILL.md: $RUN names the conflict" \
+                        "$OUTPUT_C" ".agents/skills/repo-tidy/SKILL.md $SKILL_MD_DIR_TXT"
+        assert_contains "$KIND at repo-tidy/SKILL.md: $RUN counts one installed and one left alone" \
+                        "$OUTPUT_C" "Installed 1 per-command Codex skills (.agents/skills/repo-*/) (1 left alone"
+        assert_contains "$KIND at repo-tidy/SKILL.md: $RUN installs the umbrella" \
+                        "$OUTPUT_C" "Installed $CODEX_REL/SKILL.md"
+        assert_eq       "$KIND at repo-tidy/SKILL.md: $RUN leaves repo-tidy/ untouched" \
+                        "$FPC_TIDY" "$(fingerprint "$TC/.agents/skills/repo-tidy")"
+        assert_eq       "$KIND at repo-tidy/SKILL.md: $RUN writes nothing outside the consumer" \
+                        "" "$(ls -A "$OUTC")"
+    done
+    assert_contains "$KIND at repo-tidy/SKILL.md: the umbrella is our generated file" \
+                    "$(cat "$TC/$CODEX_REL/SKILL.md" 2>/dev/null)" "$MARKER"
+    assert_contains "$KIND at repo-tidy/SKILL.md: repo-help is our generated file" \
+                    "$(cat "$TC/.agents/skills/repo-help/SKILL.md" 2>/dev/null)" "$MARKER"
+done
+
+# The reported shape, under --dev: both SKILL.md entries link to one outside
+# directory. --dev generates these two files as well, and it must not
+# gitignore a Codex directory it declined to write.
+TBOTH="$(new_target skillmd-link-both-dev)"
+OUTBOTH="$SCRATCH/outside-link-both-dev"
+mk_skill_md_dir link "$TBOTH" repo "$OUTBOTH"
+mk_skill_md_dir link "$TBOTH" repo-tidy "$OUTBOTH"
+FPBOTH="$(fingerprint "$TBOTH/.agents")"
+for RUN in install reinstall; do
+    install_into "$TBOTH" --dev --skills=tidy >/dev/null; RCBOTH=$?
+    assert_eq "both linked, --dev: $RUN exits 0" "0" "$RCBOTH"
+    assert_eq "both linked, --dev: $RUN leaves both links pointing where they did" \
+              "$FPBOTH" "$(fingerprint "$TBOTH/.agents")"
+    assert_eq "both linked, --dev: $RUN writes nothing outside the consumer" \
+              "" "$(ls -A "$OUTBOTH")"
+done
+assert_not_contains "both linked, --dev: the Codex skill dir is NOT added to .gitignore" \
+                    "$(cat "$TBOTH/.gitignore" 2>/dev/null)" "$CODEX_REL/"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "-- uninstall removes our skill, and only ours --"
 
 T6="$(new_target uninstall-sibling)"
