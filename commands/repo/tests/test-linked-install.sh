@@ -195,10 +195,10 @@ guard_decision() {  # <cwd> <command> [hook] -> deny|ask|allow, as the harness w
 
 tree_fingerprint() {  # <dir> — path, checksum and link target of everything below
     [[ -d "$1" ]] || { echo "ABSENT"; return; }
-    ( cd "$1" && find . \( -type f -o -type l \) | LC_ALL=C sort | while IFS= read -r f; do
-        if [[ -L "$f" ]]; then printf '%s SYMLINK %s\n' "$f" "$(readlink "$f")"
-        else printf '%s %s\n' "$f" "$(cksum <"$f")"; fi
-      done )
+    ( cd "$1" && find . \( -type f -o -type l \) -print0 | while IFS= read -r -d '' f; do
+        if [[ -L "$f" ]]; then printf '%q SYMLINK %q\n' "$f" "$(readlink "$f")"
+        else printf '%q %s\n' "$f" "$(cksum <"$f")"; fi
+      done | LC_ALL=C sort )
 }
 
 committed_payload_modes() { (cd "$1" && git add -A >/dev/null 2>&1 && git ls-files -s); }
@@ -1954,15 +1954,31 @@ assert_eq "...through the link, which it keeps (repo#1710)" "shared.json" "$(rea
 
 # settings.json is followed only to a regular file that is in this checkout and
 # stays put (repo#1710). Refused before anything changes: one that leads outside,
-# through its own link or through .claude; one reached through a copied directory
-# the switch removes, wherever the file itself is (the scan lets config.json
-# through as the tool's own); and one the run writes for its own use.
+# through its own link or through .claude, even if it comes back from there; one
+# reached through a copied directory the switch removes, wherever the file itself
+# is (the scan lets config.json through as the tool's own) and whatever the links
+# on the way are called; one behind a link that cannot be read, which might do the
+# same; and one the run writes for its own use, even if neither name exists yet.
 SL_OUTSIDE="$SCRATCH/settings-outside"; mkdir "$SL_OUTSIDE"
 printf '%s' '{"model":"outside"}' >"$SL_OUTSIDE/shared.json"
-for kind in outside parent parent-empty removed through dotdot metadata agents-hooks; do
+# unreadable_link <suffix> <command...> — run <command> with a readlink that fails
+# for any path ending in <suffix>.
+unreadable_link() {
+    local bin="$SCRATCH/unreadable-bin"
+    rm -rf "$bin"; mkdir "$bin"
+    cat >"$bin/readlink" <<'SHIM'
+#!/usr/bin/env bash
+if [[ "${!#}" == *"$UNREADABLE" ]]; then exit 1; fi
+exec "$REAL_READLINK" "$@"
+SHIM
+    chmod +x "$bin/readlink"
+    REAL_READLINK="$(command -v readlink)" UNREADABLE="$1" PATH="$bin:$PATH" "${@:2}"
+}
+for kind in outside parent parent-empty parent-back removed through through-newline unreadable dotdot metadata agents-hooks claude-md; do
     SL="$SCRATCH/settings-link-$kind"; new_target "$SL"
     SL_SETTINGS="$SL/.claude/settings.json"
-    if [[ "$kind" != parent-empty ]]; then copy_install "$SL" -y; fi
+    SL_RUN=()
+    case "$kind" in parent-empty|claude-md) ;; *) copy_install "$SL" -y ;; esac
     case "$kind" in
         outside)
             what="a settings.json link that leaves the checkout"; why="is not a regular file or a link to one inside $SL"
@@ -1973,6 +1989,10 @@ for kind in outside parent parent-empty removed through dotdot metadata agents-h
         parent-empty)
             what="a .claude outside the checkout with no settings.json yet"; why="is not in a directory inside $SL"
             mkdir "$SL_OUTSIDE/claude-empty"; ln -s "$SL_OUTSIDE/claude-empty" "$SL/.claude" ;;
+        parent-back)
+            what="a .claude outside the checkout whose settings.json links back into it"; why="is not in a directory inside $SL"
+            mv "$SL_SETTINGS" "$SL/project-settings.json"; ln -s "$SL/project-settings.json" "$SL_SETTINGS"
+            mv "$SL/.claude" "$SL_OUTSIDE/claude-back"; ln -s "$SL_OUTSIDE/claude-back" "$SL/.claude" ;;
         removed)
             what="a settings.json link into a copied directory"; why="reached through the copied .claude/skills/repo that linking removes"
             mv "$SL_SETTINGS" "$SL/.claude/skills/repo/config.json"
@@ -1981,29 +2001,73 @@ for kind in outside parent parent-empty removed through dotdot metadata agents-h
             what="a settings.json link through a second link in a copied directory"; why="reached through the copied .claude/skills/repo that linking removes"
             mv "$SL_SETTINGS" "$SL/backing.json"; ln -s "$SL/backing.json" "$SL/.claude/skills/repo/config.json"
             ln -s skills/repo/config.json "$SL_SETTINGS" ;;
+        through-newline)
+            what="a settings.json link into a copied directory by way of a link whose name ends in a newline"
+            why="reached through the copied .claude/skills/repo that linking removes"
+            mv "$SL_SETTINGS" "$SL/backing.json"; ln -s "$SL/backing.json" "$SL/.claude/skills/repo/config.json"
+            ln -s skills/repo/config.json "$SL/.claude/bridge"$'\n'; ln -s "bridge"$'\n' "$SL_SETTINGS" ;;
+        unreadable)
+            what="a settings.json link that cannot be read"; why="a link on the way to $SL_SETTINGS cannot be read"
+            SL_RUN=(unreadable_link .claude/settings.json)
+            mv "$SL_SETTINGS" "$SL/backing.json"; ln -s "$SL/backing.json" "$SL/.claude/skills/repo/config.json"
+            ln -s skills/repo/config.json "$SL_SETTINGS" ;;
         dotdot)
             what="a settings.json link that climbs out of a copied directory"; why="reached through the copied .claude/skills/repo that linking removes"
             mv "$SL_SETTINGS" "$SL/backing.json"; ln -s skills/repo/../../../backing.json "$SL_SETTINGS" ;;
         metadata)
-            what="a settings.json link to the linked metadata file"; why="resolves to .repo/install-metadata.json, which linking writes for its own use"
+            what="a settings.json link to the linked metadata file"; why="shares its file with .repo/install-metadata.json, which linking writes for its own use"
             mkdir -p "$SL/.repo"; mv "$SL_SETTINGS" "$SL/.repo/install-metadata.json"
             ln -s ../.repo/install-metadata.json "$SL_SETTINGS" ;;
         agents-hooks)
-            what="a settings.json link to the Antigravity hooks file"; why="resolves to .agents/hooks.json, which linking writes for its own use"
+            what="a settings.json link to the Antigravity hooks file"; why="shares its file with .agents/hooks.json, which linking writes for its own use"
             mv "$SL_SETTINGS" "$SL/.agents/hooks.json"; ln -s ../.agents/hooks.json "$SL_SETTINGS" ;;
+        claude-md)
+            what="a CLAUDE.md link to a settings.json that does not exist yet"; why="shares its file with CLAUDE.md, which linking writes for its own use"
+            ln -s .claude/settings.json "$SL/CLAUDE.md" ;;
     esac
     SL_FP="$(tree_fingerprint "$SL")"; SL_OUTSIDE_FP="$(tree_fingerprint "$SL_OUTSIDE")"
-    preview_link "$SL"
+    ${SL_RUN[@]+"${SL_RUN[@]}"} preview_link "$SL"
     assert_eq "the preview over $what exits 0 and writes nothing" "no" "$PREVIEW_WROTE"
     assert_contains "...saying why" "$LINK_OUT" "$why"
     assert_contains "...warning that the real run stops" "$LINK_OUT" "The real run stops there and writes nothing"
     assert_not_contains "...and listing no write" "$LINK_OUT" "Would write:"
-    link_install "$SL" --link --root "$ROOT" -y
+    ${SL_RUN[@]+"${SL_RUN[@]}"} link_install "$SL" --link --root "$ROOT" -y
     assert_eq "...and the run refuses it (exit 1)" "1" "$LINK_RC"
     assert_contains "...for the same reason" "$LINK_OUT" "$why"
     assert_eq "...changing nothing in the consumer" "$SL_FP" "$(tree_fingerprint "$SL")"
     assert_eq "...or outside it" "$SL_OUTSIDE_FP" "$(tree_fingerprint "$SL_OUTSIDE")"
 done
+# The path is used exactly as it is: without the newline that ends this directory's
+# name, it is the name of a link to another checkout's settings.
+SN="$SCRATCH/settings-newline"; new_target "$SN"; copy_install "$SN" -y
+SN_DIR="$SN/cfg"$'\n'; SN_OTHER="$SCRATCH/settings-newline-other"
+mkdir "$SN_DIR" "$SN_OTHER"; ln -s "$SN_OTHER" "$SN/cfg"; printf '%s' '{"model":"other"}' >"$SN_OTHER/settings.json"
+mv "$SN/.claude/settings.json" "$SN_DIR/settings.json"; ln -s "../cfg"$'\n'"/settings.json" "$SN/.claude/settings.json"
+SN_OTHER_FP="$(tree_fingerprint "$SN_OTHER")"
+preview_link "$SN"
+assert_eq "the preview over a settings directory whose name ends in a newline writes nothing" "no" "$PREVIEW_WROTE"
+assert_eq "...or in the directory of the shorter name" "$SN_OTHER_FP" "$(tree_fingerprint "$SN_OTHER")"
+link_install "$SN" --link --root "$ROOT" -y
+assert_eq "the switch wires the dispatchers into that directory, as previewed" "0/Bash startup resume/Bash startup resume" \
+    "$LINK_RC/$PREVIEWED/$(installed_dispatchers "$SN" "$ROOT/repo/stable/hooks/dispatch.sh")"
+if [[ -f "$SN_DIR/settings.json" && ! -L "$SN_DIR/settings.json" && "$SN_DIR/settings.json" -ef "$SN/.claude/settings.json" ]]; then
+    ok "...through the link, which it keeps"
+else
+    no "...through the link, which it keeps"
+fi
+assert_eq "...leaving no copied hook" "0" "$(wired_count "$SN" .claude/skills/repo/hooks/)"
+assert_eq "...and writing nothing in the directory of the shorter name" "$SN_OTHER_FP" "$(tree_fingerprint "$SN_OTHER")"
+
+# The same goes for the checkout itself, which is refused under such a name.
+SNC="$SCRATCH/checkout-newline"; new_target "$SNC"; new_target "$SNC"$'\n'
+for args in --dry-run -y; do
+    link_install "$SNC"$'\n' --link --root "$ROOT" "$args"
+    assert_eq "--link $args refuses a checkout whose name ends in a newline (exit 1)" "1" "$LINK_RC"
+    assert_contains "...saying why" "$LINK_OUT" "the target directory's name ends in a newline"
+done
+assert_eq "...writing nothing there, or in the checkout with the shorter name" "" \
+    "$(find "$SNC" "$SNC"$'\n' -mindepth 1 -maxdepth 1 ! -name .git)"
+
 # A .claude that is itself a link stays usable while it leads into the checkout.
 SLI="$SCRATCH/settings-link-inside"; new_target "$SLI"; mkdir -p "$SLI/config/claude"
 ln -s config/claude "$SLI/.claude"; printf '%s' '{"model":"kept"}' >"$SLI/config/claude/settings.json"

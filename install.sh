@@ -1132,65 +1132,92 @@ linked_warn_gitignored_links() {
   return 0
 }
 
-# linked_settings_copy_dir — print the copied directory this link removes that
-# settings.json is reached through, and fail when there is none. Comparing the
-# resolved file is not enough: a settings.json link can pass through such a
-# directory (a second link in it, or a `..` after it) on its way to a file that
-# survives, and dangles once the directory is gone. So walk the path one entry
-# at a time, following links as the kernel does.
-linked_settings_copy_dir() {
-  local cur="" rest="$SETTINGS_JSON" part link d hops=0
+# linked_walk <absolute-path> — set LINKED_WALKED to the physical path that a path
+# leads to, following links one entry at a time as the kernel does; entries at the
+# end may be missing. LINKED_WALKED_COPY names the first copied directory on the
+# way that this link removes: a path can pass through one (a second link in it, or
+# a `..` after it) to a file that survives, and dangles once it is gone. Fails when
+# a link cannot be read. The results are variables because $(...) drops a newline
+# that ends a name, and the shorter name can be another entry.
+LINKED_WALKED=""
+LINKED_WALKED_COPY=""
+linked_walk() {
+  local rest="$1" part link d hops=0
+  LINKED_WALKED=""
+  LINKED_WALKED_COPY=""
   while [[ -n "$rest" ]]; do
     part="${rest%%/*}"
     if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
     case "$part" in
       ''|.) continue ;;
-      ..) cur="${cur%/*}"; continue ;;
+      ..) LINKED_WALKED="${LINKED_WALKED%/*}"; continue ;;
     esac
+    part="$LINKED_WALKED/$part"
     for d in ${LINKED_COPY_DIRS[@]+"${LINKED_COPY_DIRS[@]}"}; do
-      if [[ "$cur/$part" -ef "$d" ]]; then printf '%s\n' "$d"; return 0; fi
+      if [[ -z "$LINKED_WALKED_COPY" && "$part" -ef "$d" ]]; then LINKED_WALKED_COPY="$d"; fi
     done
-    if [[ ! -L "$cur/$part" ]]; then cur="$cur/$part"; continue; fi
+    if [[ ! -L "$part" ]]; then LINKED_WALKED="$part"; continue; fi
     hops=$((hops + 1))
-    if [[ "$hops" -gt 40 ]] || ! link="$(readlink "$cur/$part")"; then return 1; fi
-    if [[ "$link" == /* ]]; then cur=""; fi
+    [[ "$hops" -le 40 ]] || return 1
+    link="$(readlink "$part" && echo .)" || return 1
+    link="${link%??}" # the newline readlink adds, and the dot that protects the link's own
+    if [[ "$link" == /* ]]; then LINKED_WALKED=""; fi
     rest="$link/$rest"
   done
-  return 1
 }
 
-# linked_settings_path — print the physical path of the file a link merges its
-# hooks into: settings.json, or the regular file in this checkout that a
-# settings.json symlink resolves to. The consumer owns that link (L8), so the
-# merge goes through it and never replaces it. Prints the reason instead, and
-# fails, where the merge could not last or is not ours to make: the path is not
-# a regular file, leaves the checkout (through .claude too), depends on a copied
-# directory this link removes, or is a file this link writes for itself.
+# linked_inside_target <physical-path> — whether it is $TARGET or below it.
+linked_inside_target() {
+  local path="$1"
+  until [[ "${path:-/}" -ef "$TARGET" ]]; do
+    [[ -n "$path" ]] || return 1
+    path="${path%/*}"
+  done
+}
+
+# linked_settings_path — set LINKED_SETTINGS to the physical path of the file a
+# link merges its hooks into: settings.json, or the regular file in this checkout
+# that a settings.json symlink resolves to. The consumer owns that link (L8), so
+# the merge goes through it and never replaces it. Fails, with the reason in
+# LINKED_SETTINGS_PROBLEM, where the merge could not last or is not ours to make:
+# .claude is outside the checkout, wherever settings.json leads from there; the
+# file is outside it, or not a regular file; the way there cannot be read, or
+# depends on a copied directory this link removes; or the file is one this link
+# writes for itself, even if neither exists yet.
+LINKED_SETTINGS=""
+LINKED_SETTINGS_PROBLEM=""
 linked_settings_path() {
-  local path dir rel
-  if ! path="$(copy_hook_settings_path 2>/dev/null)"; then
-    printf '%s\n' "$SETTINGS_JSON is not a regular file or a link to one inside $TARGET, so its hooks cannot be merged. Point it at a file in this checkout, or replace it with a regular file."
+  local parent="${SETTINGS_JSON%/*}" path rel
+  LINKED_SETTINGS=""
+  LINKED_SETTINGS_PROBLEM="a link on the way to $SETTINGS_JSON cannot be read, so its hooks cannot be merged. Repair that link, or replace it with a regular file or directory."
+  linked_walk "$parent" || return 1
+  if ! linked_inside_target "$LINKED_WALKED" ||
+     { [[ -e "$parent" || -L "$parent" ]] && [[ ! -d "$parent" || ! "$LINKED_WALKED" -ef "$parent" ]]; }; then
+    LINKED_SETTINGS_PROBLEM="$SETTINGS_JSON is not in a directory inside $TARGET, so its hooks cannot be merged. Make $parent a directory in this checkout, or a link to one."
     return 1
   fi
-  dir="${path%/*}"
-  if [[ -e "$dir" || -L "$dir" ]]; then
-    if ! dir="$(cd "$dir" 2>/dev/null && pwd -P)" || [[ "$dir/" != "${TARGET%/}/"* ]]; then
-      printf '%s\n' "$SETTINGS_JSON is not in a directory inside $TARGET, so its hooks cannot be merged. Make ${SETTINGS_JSON%/*} a directory in this checkout, or a link to one."
-      return 1
-    fi
+  linked_walk "$SETTINGS_JSON" || return 1
+  path="$LINKED_WALKED"
+  if [[ -e "$SETTINGS_JSON" || -L "$SETTINGS_JSON" ]] &&
+     { [[ ! -f "$path" || ! "$path" -ef "$SETTINGS_JSON" ]] || ! linked_inside_target "$path"; }; then
+    LINKED_SETTINGS_PROBLEM="$SETTINGS_JSON is not a regular file or a link to one inside $TARGET, so its hooks cannot be merged. Point it at a file in this checkout, or replace it with a regular file."
+    return 1
   fi
-  path="$dir/${path##*/}"
-  if dir="$(linked_settings_copy_dir)"; then
-    printf '%s\n' "$SETTINGS_JSON is reached through the copied ${dir#"$TARGET"/} that linking removes. Point it at a file outside that directory, and move the file there first if it is inside."
+  if [[ -n "$LINKED_WALKED_COPY" ]]; then
+    LINKED_SETTINGS_PROBLEM="$SETTINGS_JSON is reached through the copied ${LINKED_WALKED_COPY#"$TARGET"/} that linking removes. Point it at a file outside that directory, and move the file there first if it is inside."
     return 1
   fi
   for rel in .repo/install-metadata.json "$LINKED_AGENTS_MANIFEST_REL" .agents/hooks.json CLAUDE.md AGENTS.md; do
-    if [[ "$path" -ef "$TARGET/$rel" ]]; then
-      printf '%s\n' "$SETTINGS_JSON resolves to $rel, which linking writes for its own use. Keep the settings in a file of their own."
+    if ! linked_walk "$TARGET/$rel"; then
+      LINKED_SETTINGS_PROBLEM="$rel is, or is reached through, a link that cannot be read, so it might share a file with $SETTINGS_JSON. Repair that link."
+      return 1
+    fi
+    if [[ "$LINKED_WALKED" == "$path" || "$path" -ef "$TARGET/$rel" ]]; then
+      LINKED_SETTINGS_PROBLEM="$SETTINGS_JSON shares its file with $rel, which linking writes for its own use. Keep the settings in a file of their own."
       return 1
     fi
   done
-  printf '%s\n' "$path"
+  LINKED_SETTINGS="$path"
 }
 
 # linked_publish_settings <staged> <settings> <original> — publish the prepared
@@ -1210,7 +1237,7 @@ linked_publish_settings() {
   else
     unmerged+="Re-run install.sh --link."
   fi
-  [[ "$(linked_settings_path)" == "$settings" ]] ||
+  { linked_settings_path && [[ "$LINKED_SETTINGS" == "$settings" ]]; } ||
     error "$SETTINGS_JSON stopped resolving to $settings while the links were written, so $unmerged"
   if [[ -f "$original" ]]; then
     [[ -f "$settings" ]] && cmp -s "$original" "$settings"
@@ -1369,22 +1396,22 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     error "both copy and linked config paths exist. Merge the two by hand at .repo/config.json before linking."
   fi
 
-  local stage_parent="${TMPDIR:-/tmp}" stage_dir staged original guard_matchers linked_settings
+  local stage_parent="${TMPDIR:-/tmp}" stage_dir staged original guard_matchers
   if [[ "$DRY_RUN" != true ]]; then
     confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
   fi
   # The hooks are merged into the file settings.json resolves to. Where that
   # cannot be one, the run stops before it changes anything and a preview says
   # so.
-  if ! linked_settings="$(linked_settings_path)"; then
-    [[ "$DRY_RUN" == true ]] || error "$linked_settings Nothing was changed."
-    warning "$linked_settings The real run stops there and writes nothing. Fix the file, then preview again."
+  if ! linked_settings_path; then
+    [[ "$DRY_RUN" == true ]] || error "$LINKED_SETTINGS_PROBLEM Nothing was changed."
+    warning "$LINKED_SETTINGS_PROBLEM The real run stops there and writes nothing. Fix the file, then preview again."
     exit 0
   fi
   # A preview stages outside the consumer. A real link stages beside the file
   # it replaces, so publishing the settings takes a single rename.
   if [[ "$DRY_RUN" != true ]]; then
-    stage_parent="${linked_settings%/*}"
+    stage_parent="${LINKED_SETTINGS%/*}"
     mkdir -p "$stage_parent"
   fi
   stage_dir="$(mktemp -d "$stage_parent/.settings.XXXXXX")" || error "could not create a scratch directory for linked settings"
@@ -1394,14 +1421,14 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
 
   if [[ "$DRY_RUN" == true ]]; then
     local dry_plan
-    if ! dry_plan="$(linked_stage_settings "$staged" "$previous_dispatch" "$linked_settings" "$original" >/dev/null 2>&1 &&
+    if ! dry_plan="$(linked_stage_settings "$staged" "$previous_dispatch" "$LINKED_SETTINGS" "$original" >/dev/null 2>&1 &&
                      printf '%s\n' "$LINKED_UNWIRED" "$LINKED_ADDITIONS")"; then
       warning "The hooks cannot be merged into $SETTINGS_JSON: it must be a regular file holding one JSON object whose hooks are lists of matcher blocks, each with a list of hook objects. The real run stops there and writes nothing. Fix the file, then preview again."
       exit 0
     fi
     { IFS= read -r LINKED_UNWIRED; IFS= read -r LINKED_ADDITIONS; } <<<"$dry_plan"
   else
-    linked_stage_settings "$staged" "$previous_dispatch" "$linked_settings" "$original"
+    linked_stage_settings "$staged" "$previous_dispatch" "$LINKED_SETTINGS" "$original"
   fi
   # Only a successful empty lookup lets us drop the Antigravity guard.
   guard_matchers="$(linked_additions_matchers "$LINKED_ADDITIONS" PreToolUse)" || error "could not determine the linked PreToolUse matchers"
@@ -1461,7 +1488,7 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     exit 0
   fi
 
-  linked_apply "$staged" "$guard_matchers" "$linked_settings" "$original"
+  linked_apply "$staged" "$guard_matchers" "$LINKED_SETTINGS" "$original"
   echo ""
   success "Repo Skills linked: $TARGET -> $LINK_ROOT/repo/$LINK_CHANNEL (v$LINKED_MIN_VERSION). Commit the symlinks and .repo/install-metadata.json. Try /repo:help in Claude Code."
   exit 0
@@ -1610,7 +1637,10 @@ if [[ "$HOST" == true ]]; then
 fi
 
 [[ -n "$TARGET" ]] || TARGET="."
+_given_target="$TARGET"
 TARGET="$(cd "$TARGET" 2>/dev/null && pwd)" || error "Target directory does not exist"
+# $(...) drops a newline that ends the name, and what is left can be another checkout.
+[[ "$TARGET" -ef "$_given_target" ]] || error "the target directory's name ends in a newline, which this installer cannot handle. Nothing was changed. Rename the directory and re-run."
 
 if [[ "$TARGET" == "$SOURCE_ROOT" && "$DEV" != true ]]; then
   error "Refusing to install into the repo-skills source repo itself (use --dev to dogfood via symlinks)"
