@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.31.21 (2027-01-01)
+
+- When Loom or another tool already guards Bash commands, `install.sh --dry-run`
+  no longer reports that it will add a second `PreToolUse` guard. The preview
+  still lists the `SessionStart` handoff hook (#1634).
+
 ## 0.31.20 (2027-01-01)
 
 - The Bash guard now reads and normalizes `guards.rmAllowDirs` at most once
