@@ -1096,6 +1096,93 @@ assert_eq "copy -> --link beside another guard exits 0" "0" "$LINK6_RC"
 assert_eq "...and the link defers as previewed" "$L3_PREVIEWED" "$(jq 'has("repo-skills-guard")' "$T_L3_OTHER/.agents/hooks.json")"
 if [[ -L "$T_L3/.claude/skills/repo" ]]; then ok "converted consumer links .claude/skills/repo"; else no "converted consumer links .claude/skills/repo" "$LINK6_OUT"; fi
 
+# The preview only reads settings.json, which can hold secrets, so a fault or a
+# cancellation has no copy to leave behind and no half-removed entries to decide
+# from. The shims put every untemplated mktemp file in $FAULT_TMP, a fresh
+# directory per run (BSD mktemp ignores TMPDIR), fail a rename out of it, and
+# fail or cancel at the guard lookup itself.
+FAULT_BIN="$SCRATCH/fault-bin"
+mkdir -p "$FAULT_BIN"
+cat >"$FAULT_BIN/mktemp" <<EOF
+#!/usr/bin/env bash
+if [[ \$# -eq 0 ]]; then exec "$(command -v mktemp)" "\$FAULT_TMP/tmp.XXXXXX"; fi
+exec "$(command -v mktemp)" "\$@"
+EOF
+cat >"$FAULT_BIN/mv" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+    if [[ "\$FAULT" == rename && "\$arg" == "\$FAULT_TMP"/tmp.* ]]; then exit 1; fi
+done
+exec "$(command -v mv)" "\$@"
+EOF
+cat >"$FAULT_BIN/jq" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+    if [[ "\$arg" == 'guard-destructive\\.sh' ]]; then
+        if [[ "\$FAULT" == lookup ]]; then exit 5; fi
+        if [[ "\$FAULT" == cancel ]]; then kill -TERM "\$(cat "$SCRATCH/fault-pid")"; fi
+    fi
+done
+exec "$(command -v jq)" "\$@"
+EOF
+chmod +x "$FAULT_BIN/mktemp" "$FAULT_BIN/mv" "$FAULT_BIN/jq"
+# SIGTERM only: a suite started in the background inherits SIGINT ignored, and
+# the installer could not trap it. Both handlers exit the same way.
+fault_link() {  # <rename|lookup|cancel> <target> [install.sh args...] — FAULT_RC / FAULT_OUT / FAULT_TMP
+    local fault="$1" t="$2"; shift 2
+    FAULT_TMP="$(mktemp -d "$SCRATCH/fault-tmp.XXXXXX")"
+    FAULT="$fault" FAULT_TMP="$FAULT_TMP" HOME="$FAKE_HOME" PATH="$FAULT_BIN:$PATH" \
+        bash "$SRC_REFS/install.sh" --link --root "$LINK_ROOT6" -y "$@" "$t" >"$SCRATCH/fault-out" 2>&1 </dev/null &
+    echo "$!" >"$SCRATCH/fault-pid"
+    wait "$!"
+    FAULT_RC=$?
+    FAULT_OUT="$(cat "$SCRATCH/fault-out")"
+}
+consumer_state() {  # <target> — every path with its checksum or link target
+    (cd "$1" && find . -path ./.git -prune -o \( -type f -o -type l \) -print | LC_ALL=C sort |
+        while IFS= read -r f; do
+            if [[ -L "$f" ]]; then echo "$f -> $(readlink "$f")"; else echo "$f $(cksum <"$f")"; fi
+        done)
+}
+T_FAULT="$(new_target agy-link-fault)"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_FAULT" >/dev/null 2>&1 </dev/null
+FAULT_STATE="$(consumer_state "$T_FAULT")"
+assert_contains "fixture: the copy install wired settings.json" "$FAULT_STATE" "./.claude/settings.json"
+
+fault_link rename "$T_FAULT" --dry-run
+assert_eq "a preview whose scratch renames would fail exits 0" "0" "$FAULT_RC"
+assert_eq "...and names the guard decision the link makes" "true" "$(previewed_guard "$FAULT_OUT")"
+assert_eq "...and leaves no scratch file" "" "$(ls -A "$FAULT_TMP")"
+fault_link cancel "$T_FAULT" --dry-run
+assert_eq "a preview cancelled at the guard lookup exits 143" "143" "$FAULT_RC"
+assert_eq "...and leaves no scratch file" "" "$(ls -A "$FAULT_TMP")"
+fault_link lookup "$T_FAULT" --dry-run
+assert_eq "a preview whose guard lookup fails exits 0" "0" "$FAULT_RC"
+assert_contains "...and says why there is no plan" "$FAULT_OUT" "Cannot read the hooks in"
+assert_eq "...and announces no guard decision for .agents/hooks.json" "none" "$(previewed_guard "$FAULT_OUT")"
+assert_not_contains "...nor one for settings.json" "$FAULT_OUT" "PreToolUse"
+assert_eq "...and leaves no scratch file" "" "$(ls -A "$FAULT_TMP")"
+assert_eq "the faulted previews leave the consumer untouched" "$FAULT_STATE" "$(consumer_state "$T_FAULT")"
+for fault in rename lookup; do
+    fault_link "$fault" "$T_FAULT"
+    assert_eq "a link under the $fault fault exits 1" "1" "$FAULT_RC"
+    assert_eq "...and leaves no scratch file" "" "$(ls -A "$FAULT_TMP")"
+    assert_eq "...and leaves the copy install untouched" "$FAULT_STATE" "$(consumer_state "$T_FAULT")"
+done
+
+# Settings the link refuses are refused in the preview too, guard or no guard.
+printf '%s\n' '{"env":{}}' '{"hooks":{}}' >"$T_FAULT/.claude/settings.json"
+FAULT_STATE="$(consumer_state "$T_FAULT")"
+for policy in --yes --no-guard; do
+    link_into "$T_FAULT" "$policy" --dry-run
+    assert_eq "--link $policy --dry-run exits 0 over invalid settings.json" "0" "$LINK6_RC"
+    assert_contains "...and diagnoses the file" "$LINK6_OUT" "Cannot read the hooks in"
+    assert_not_contains "...and promises no write" "$LINK6_OUT" "Would write:"
+    link_into "$T_FAULT" "$policy"
+    assert_eq "--link $policy refuses the same settings.json" "1" "$LINK6_RC"
+    assert_eq "...and changes nothing" "$FAULT_STATE" "$(consumer_state "$T_FAULT")"
+done
+
 T_L4="$(new_target agy-link-foreign)"
 HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_L4" >/dev/null 2>&1 </dev/null
 printf 'mine\n' > "$T_L4/.claude/skills/repo/references/mine.md"

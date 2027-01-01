@@ -731,18 +731,51 @@ linked_cmd() {
     "$quoted_path" "$1" "$(jq -nr --arg msg "$message" '$msg | @sh')"
 }
 
-# linked_hook_other_wired <settings> <hook-key> <regex> <matcher> — a DIFFERENT hook
-# matching <regex> is wired under that key (another tool's guard, a hand-wired
-# handoff hook): coexistence, so we defer rather than double up.
+# linked_hook_other_wired <settings> <hook-key> <regex> <matcher> [<dispatch-path> <cmd> <abs-spelling>] —
+# a DIFFERENT hook matching <regex> is wired under that key (another tool's
+# guard, a hand-wired handoff hook): coexistence, so we defer rather than double
+# up. The optional arguments name our own entries, recognized by the predicates
+# that remove them, so settings can be asked before the removal. Returns 1 when
+# there is no such hook and more than 1 when the lookup itself failed.
 linked_hook_other_wired() {
   local settings="$1" key="$2" re="$3" matcher="$4"
   [[ -f "$settings" ]] || return 1
-  jq -e --arg key "$key" --arg re "$re" --arg matcher "$matcher" '
-        (.hooks[$key] // []) | any(.[]?;
+  jq -e --arg key "$key" --arg re "$re" --arg matcher "$matcher" \
+     --arg l "${5:-}" --arg c "${6:-}" --arg abs "${7:-}" "$LINKED_HOOK_JQ"'
+        def others: objects | .hooks = [.hooks[]? |
+          select((.command? | type) == "string" and ((is_ours($c; $l) or is_ours($abs)) | not))];
+        (.hooks[$key] // []) | any(.[]? | others;
           (.matcher // "") as $pattern |
           ($pattern == "" or $pattern == "*" or ($matcher | try test("^(" + $pattern + ")$") catch false))
           and ((.hooks // []) | any(.[]?; ((.command // "") | test($re)))))
       ' "$settings" >/dev/null 2>&1
+}
+
+# linked_guard_plan <previous-dispatch> — print the one guard decision a link
+# makes for settings.json and the Antigravity keys: "disabled" (policy), "other"
+# (another tool's guard already covers Bash) or "own" (wire the dispatcher).
+# linked_apply acts on it and --dry-run reports it, so the two cannot disagree.
+# It only reads the consumer's file and stages no copy: settings.json can hold
+# secrets, and a preview must leave nothing behind even when it is cancelled.
+# Fails when the settings are not one JSON object or the lookup failed; no
+# decision is known then, so neither caller may go on.
+linked_guard_plan() {
+  local cmd="" abs="" rc=0
+  if [[ -e "$SETTINGS_JSON" || -L "$SETTINGS_JSON" ]]; then
+    [[ -f "$SETTINGS_JSON" ]] || return 1
+    jq -se 'length == 1 and (.[0] | type == "object")' "$SETTINGS_JSON" >/dev/null 2>&1 || return 1
+  fi
+  if [[ "$GUARD_POLICY" == disabled ]]; then echo disabled; return 0; fi
+  if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
+    cmd="$HOOK_CMD"
+    abs="$TARGET/$HOOK_INSTALL_REL"
+  fi
+  linked_hook_other_wired "$SETTINGS_JSON" PreToolUse 'guard-destructive\.sh' Bash "$1" "$cmd" "$abs" || rc=$?
+  case "$rc" in
+    0) echo other ;;
+    1) echo own ;;
+    *) return 1 ;;
+  esac
 }
 
 # linked_add_hook <settings> <hook-key> <matcher> <cmd> — the same
@@ -762,7 +795,7 @@ linked_add_hook() {
         else .hooks[$key] += [{matcher: $m, hooks: [{type: "command", command: $c}]}]
         end
       ' "$settings" >"$tmp"; then
-    mv "$tmp" "$settings" || return 1
+    mv "$tmp" "$settings" || { rm -f "$tmp"; return 1; }
     return 0
   fi
   rm -f "$tmp"
@@ -796,7 +829,7 @@ linked_unwire_settings() {
         | if ((.hooks.SessionStart // []) | length) == 0 then .hooks |= del(.SessionStart) else . end
         | if (.hooks | length) == 0 then del(.hooks) else . end
       ' "$settings" >"$tmp"; then
-    mv "$tmp" "$settings" || return 1
+    mv "$tmp" "$settings" || { rm -f "$tmp"; return 1; }
     success "Removed the linked Repo Skills dispatcher entries from .claude/settings.json"
   else
     rm -f "$tmp"
@@ -828,7 +861,7 @@ settings_strip_copy_hook() {
         | if ((.hooks[$key] // []) | length) == 0 then .hooks |= del(.[$key]) else . end
         | if (.hooks | length) == 0 then del(.hooks) else . end
       ' "$settings" >"$tmp"; then
-    mv "$tmp" "$settings" || return 1
+    mv "$tmp" "$settings" || { rm -f "$tmp"; return 1; }
     info "Removed the copy-mode $label from .claude/settings.json"
   else
     rm -f "$tmp"
@@ -836,19 +869,6 @@ settings_strip_copy_hook() {
     return 1
   fi
   return 0
-}
-
-# linked_strip_replaced_hooks <settings> <previous-dispatch> — remove the entries
-# a link replaces from a staged copy of settings.json: the previous channel's
-# dispatchers and, when converting a copy install, its copied hooks. What is
-# still wired afterwards is somebody else's, so linked_hook_other_wired is asked
-# only after this, by linked_apply and by the --dry-run preview alike.
-linked_strip_replaced_hooks() {
-  linked_unwire_settings "$1" "$2"
-  if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
-    settings_strip_copy_hook "$1" PreToolUse "$HOOK_CMD" "$TARGET/$HOOK_INSTALL_REL" "PreToolUse guard entry"
-    settings_strip_copy_hook "$1" SessionStart "$SESSIONSTART_HOOK_CMD" "$TARGET/$SESSIONSTART_HOOK_INSTALL_REL" "SessionStart handoff entry"
-  fi
 }
 
 # linked_foreign_files <abs-dir> <consumer-rel> — print every file under a
@@ -1059,8 +1079,9 @@ linked_warn_gitignored_links() {
 
 # Prepare settings before replacing any payload. Publish them once the links exist.
 linked_apply() {
-  local previous_dispatch="$1" rel sub p d m guard_cmd handoff_cmd meta_tmp staged
+  local previous_dispatch="$1" rel sub p d m guard_plan guard_cmd handoff_cmd meta_tmp staged
   local agy_guard=false agy_discovery=false LINKED_MANIFEST_OWNED=false
+  guard_plan="$(linked_guard_plan "$previous_dispatch")" || error "invalid settings in $SETTINGS_JSON"
   if [[ "$CODEX" == true ]] && linked_agents_manifest_owned "$TARGET"; then
     LINKED_MANIFEST_OWNED=true
   fi
@@ -1073,16 +1094,18 @@ linked_apply() {
     echo '{}' >"$staged"
   fi
   jq -se 'length == 1 and (.[0] | type == "object")' "$staged" >/dev/null || error "invalid settings in $SETTINGS_JSON"
-  linked_strip_replaced_hooks "$staged" "$previous_dispatch"
+  linked_unwire_settings "$staged" "$previous_dispatch"
+  if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
+    settings_strip_copy_hook "$staged" PreToolUse "$HOOK_CMD" "$TARGET/$HOOK_INSTALL_REL" "PreToolUse guard entry"
+    settings_strip_copy_hook "$staged" SessionStart "$SESSIONSTART_HOOK_CMD" "$TARGET/$SESSIONSTART_HOOK_INSTALL_REL" "SessionStart handoff entry"
+  fi
   guard_cmd="$(linked_cmd PreToolUse "the destructive-command guard")"
   handoff_cmd="$(linked_cmd SessionStart "the session-start handoff hook")"
-  if [[ "$GUARD_POLICY" != disabled ]]; then
-    if linked_hook_other_wired "$staged" PreToolUse 'guard-destructive\.sh' Bash; then
-      info "A destructive-command guard is already wired — deferring to it"
-    else
-      agy_guard=true
-      linked_add_hook "$staged" PreToolUse Bash "$guard_cmd" || error "could not prepare the PreToolUse hook in $SETTINGS_JSON"
-    fi
+  if [[ "$guard_plan" == other ]]; then
+    info "A destructive-command guard is already wired — deferring to it"
+  elif [[ "$guard_plan" == own ]]; then
+    agy_guard=true
+    linked_add_hook "$staged" PreToolUse Bash "$guard_cmd" || error "could not prepare the PreToolUse hook in $SETTINGS_JSON"
   fi
   for m in "${SESSIONSTART_SOURCES[@]}"; do
     if ! linked_hook_other_wired "$staged" SessionStart 'session-start-handoff\.sh' "$m"; then
@@ -1226,26 +1249,20 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
   fi
 
   if [[ "$DRY_RUN" == true ]]; then
+    local guard_plan agy_guard=false
+    if ! guard_plan="$(linked_guard_plan "$previous_dispatch")"; then
+      warning "Cannot read the hooks in $SETTINGS_JSON: expected a regular file holding one JSON object. The link would stop here and change nothing, so there is no plan to show. Fix the file, then preview again."
+      exit 0
+    fi
     echo "Would write:"
     while IFS=$'\t' read -r rel sub; do
       if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]]; then continue; fi
       echo "  $TARGET/$rel -> $LINK_ROOT/repo/$LINK_CHANNEL/$sub"
     done < <(linked_link_specs)
     echo "  $TARGET/.repo/install-metadata.json (mode: linked, channel: $LINK_CHANNEL, min_version: $LINKED_MIN_VERSION)"
-    # linked_apply makes one guard decision for settings.json and the
-    # Antigravity keys, after removing the entries it replaces. Make the same
-    # one here on a scratch copy outside the consumer; otherwise a copy
-    # install's own guard would pass for another tool's.
-    local agy_guard=false other_guard=false staged
-    if [[ "$GUARD_POLICY" != disabled && -f "$SETTINGS_JSON" ]]; then
-      staged="$(mktemp)"
-      (cat "$SETTINGS_JSON" >"$staged" && linked_strip_replaced_hooks "$staged" "$previous_dispatch") >/dev/null 2>&1 || true
-      if linked_hook_other_wired "$staged" PreToolUse 'guard-destructive\.sh' Bash; then other_guard=true; fi
-      rm -f -- "$staged"
-    fi
-    if [[ "$GUARD_POLICY" == disabled ]]; then
+    if [[ "$guard_plan" == disabled ]]; then
       echo "  (guard policy: disabled via $GUARD_POLICY_REASON — no PreToolUse dispatcher; install-metadata.json records \"guardHook\": \"disabled\")"
-    elif [[ "$other_guard" == true ]]; then
+    elif [[ "$guard_plan" == other ]]; then
       echo "  (guard policy: auto — another destructive-command guard is already wired; no linked dispatcher added)"
     else
       agy_guard=true
