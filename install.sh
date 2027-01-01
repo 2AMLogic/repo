@@ -731,43 +731,76 @@ linked_cmd() {
     "$quoted_path" "$1" "$(jq -nr --arg msg "$message" '$msg | @sh')"
 }
 
-# linked_hook_other_wired <settings> <hook-key> <regex> <matcher> — a DIFFERENT hook
-# matching <regex> is wired under that key (another tool's guard, a hand-wired
-# handoff hook): coexistence, so we defer rather than double up.
-linked_hook_other_wired() {
-  local settings="$1" key="$2" re="$3" matcher="$4"
-  [[ -f "$settings" ]] || return 1
-  jq -e --arg key "$key" --arg re "$re" --arg matcher "$matcher" '
-        (.hooks[$key] // []) | any(.[]?;
-          (.matcher // "") as $pattern |
-          ($pattern == "" or $pattern == "*" or ($matcher | try test("^(" + $pattern + ")$") catch false))
-          and ((.hooks // []) | any(.[]?; ((.command // "") | test($re)))))
-      ' "$settings" >/dev/null 2>&1
+# linked_settings_text <settings> — the file as it stands, or {} when there is none.
+linked_settings_text() {
+  if [[ -e "$1" || -L "$1" ]]; then cat -- "$1"; else echo '{}'; fi
 }
 
-# linked_add_hook <settings> <hook-key> <matcher> <cmd> — the same
-# temp-file-and-mv JSON merge the copy-mode wiring uses: append to an existing
-# matcher block, else create one; never clobber anything else in the file.
-# Returns 1 (having warned) when the file could not be updated.
-linked_add_hook() {
-  local settings="$1" key="$2" matcher="$3" cmd="$4" tmp
-  tmp="$(mktemp)"
-  if jq --arg key "$key" --arg m "$matcher" --arg c "$cmd" '
-        .hooks //= {} | .hooks[$key] //= [] |
-        if (.hooks[$key] | any(.[]?; .matcher == $m))
-        then .hooks[$key] |= map(
-          if .matcher == $m
-          then .hooks = ((.hooks // []) + [{type: "command", command: $c}])
-          else . end)
-        else .hooks[$key] += [{matcher: $m, hooks: [{type: "command", command: $c}]}]
-        end
-      ' "$settings" >"$tmp"; then
-    mv "$tmp" "$settings" || return 1
-    return 0
+# linked_hook_additions <settings> <previous-dispatch> — print the dispatchers a
+# link adds to <settings>, in wiring order, as one JSON array of {key, matcher,
+# command}. --dry-run lists it and linked_apply merges it, so the preview and
+# the install cannot disagree. Fails when the file does not hold exactly one
+# JSON object.
+#
+# Coexistence: a matcher is left to a DIFFERENT hook already wired for it
+# (another tool's guard, a hand-wired handoff hook). An entry the link itself
+# replaces is not a different hook: the previous channel's dispatcher and, when
+# a copy install is being converted, the copied hook in any of its spellings.
+# linked_apply removes exactly those entries before it merges, so the list is
+# the same whether it is read from the consumer's file or from the cleaned one.
+linked_hook_additions() {
+  local settings="$1" previous="$2" guard=false copy='{}'
+  if [[ "$GUARD_POLICY" != disabled ]]; then guard=true; fi
+  if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
+    copy="$(jq -nc '{PreToolUse: $ARGS.positional[0:2], SessionStart: $ARGS.positional[2:4]}' --args \
+      "$HOOK_CMD" "$TARGET/$HOOK_INSTALL_REL" "$SESSIONSTART_HOOK_CMD" "$TARGET/$SESSIONSTART_HOOK_INSTALL_REL")"
   fi
-  rm -f "$tmp"
-  warning "Failed to update $settings — left unchanged"
-  return 1
+  linked_settings_text "$settings" |
+    jq -sc --arg previous "$previous" --argjson guard "$guard" --argjson copy "$copy" \
+       --arg guard_cmd "$(linked_cmd PreToolUse "the destructive-command guard")" \
+       --arg handoff_cmd "$(linked_cmd SessionStart "the session-start handoff hook")" \
+       "$LINKED_HOOK_JQ"'
+        def covers($m): (.matcher // "") as $pattern |
+          ($pattern == "" or $pattern == "*" or ($m | try test("^(" + $pattern + ")$") catch false));
+        def foreign($re): (.hooks // []) | any(.[]?; ((.command // "") | test($re)));
+        def replaced($key): . as $hook |
+          linked_dispatch($previous) or any(($copy[$key] // [])[]; . as $c | $hook | is_ours($c));
+        def kept($key): if (.hooks | type) == "array"
+          then .hooks |= map(select((try replaced($key) catch false) | not)) else . end;
+        if length == 1 and (.[0] | type == "object") then .[0] else error("not one JSON object") end
+        | . as $settings
+        | [ (if $guard then {key: "PreToolUse", matcher: "Bash", re: "guard-destructive\\.sh", command: $guard_cmd} else empty end),
+            ($ARGS.positional[] | {key: "SessionStart", matcher: ., re: "session-start-handoff\\.sh", command: $handoff_cmd}) ]
+        | map(. as $want
+            | select((try (($settings.hooks[$want.key] // [])
+                           | any(.[]?; covers($want.matcher) and (kept($want.key) | foreign($want.re))))
+                      catch false) | not)
+            | del(.re))
+      ' --args "${SESSIONSTART_SOURCES[@]}"
+}
+
+# linked_additions_matchers <additions> <hook-key> — the matchers the list wires
+# under that key, space-separated; empty when it wires none.
+linked_additions_matchers() {
+  jq -r --arg key "$2" '[.[] | select(.key == $key) | .matcher] | join(" ")' <<<"$1"
+}
+
+# linked_merge_hooks <additions> — settings on stdin, the same settings with the
+# whole list merged on stdout: each command is appended to its existing matcher
+# block, else the block is created; nothing else in the file is touched. Fails
+# on settings whose hooks are not matcher lists.
+linked_merge_hooks() {
+  jq --argjson additions "$1" '
+        reduce $additions[] as $add (.;
+          .hooks //= {} | .hooks[$add.key] //= [] |
+          if (.hooks[$add.key] | any(.[]?; .matcher == $add.matcher))
+          then .hooks[$add.key] |= map(
+            if .matcher == $add.matcher
+            then .hooks = ((.hooks // []) + [{type: "command", command: $add.command}])
+            else . end)
+          else .hooks[$add.key] += [{matcher: $add.matcher, hooks: [{type: "command", command: $add.command}]}]
+          end)
+      '
 }
 
 # linked_unwire_settings <settings> <dispatch-path> — remove every entry that
@@ -1046,7 +1079,7 @@ linked_warn_gitignored_links() {
 
 # Prepare settings before replacing any payload. Publish them once the links exist.
 linked_apply() {
-  local previous_dispatch="$1" rel sub p d m guard_cmd handoff_cmd meta_tmp staged
+  local previous_dispatch="$1" rel sub p d additions merged meta_tmp staged
   local agy_guard=false agy_discovery=false LINKED_MANIFEST_OWNED=false
   if [[ "$CODEX" == true ]] && linked_agents_manifest_owned "$TARGET"; then
     LINKED_MANIFEST_OWNED=true
@@ -1065,21 +1098,19 @@ linked_apply() {
     settings_strip_copy_hook "$staged" PreToolUse "$HOOK_CMD" "$TARGET/$HOOK_INSTALL_REL" "PreToolUse guard entry"
     settings_strip_copy_hook "$staged" SessionStart "$SESSIONSTART_HOOK_CMD" "$TARGET/$SESSIONSTART_HOOK_INSTALL_REL" "SessionStart handoff entry"
   fi
-  guard_cmd="$(linked_cmd PreToolUse "the destructive-command guard")"
-  handoff_cmd="$(linked_cmd SessionStart "the session-start handoff hook")"
-  if [[ "$GUARD_POLICY" != disabled ]]; then
-    if linked_hook_other_wired "$staged" PreToolUse 'guard-destructive\.sh' Bash; then
-      info "A destructive-command guard is already wired — deferring to it"
-    else
-      agy_guard=true
-      linked_add_hook "$staged" PreToolUse Bash "$guard_cmd" || error "could not prepare the PreToolUse hook in $SETTINGS_JSON"
+  additions="$(linked_hook_additions "$staged" "$previous_dispatch")" || error "could not prepare the hooks in $SETTINGS_JSON"
+  if [[ -n "$(linked_additions_matchers "$additions" PreToolUse)" ]]; then
+    agy_guard=true
+  elif [[ "$GUARD_POLICY" != disabled ]]; then
+    info "A destructive-command guard is already wired — deferring to it"
+  fi
+  if [[ "$additions" != '[]' ]]; then
+    merged="$(mktemp)"
+    if ! linked_merge_hooks "$additions" <"$staged" >"$merged" || ! mv "$merged" "$staged"; then
+      rm -f "$merged"
+      error "could not prepare the hooks in $SETTINGS_JSON"
     fi
   fi
-  for m in "${SESSIONSTART_SOURCES[@]}"; do
-    if ! linked_hook_other_wired "$staged" SessionStart 'session-start-handoff\.sh' "$m"; then
-      linked_add_hook "$staged" SessionStart "$m" "$handoff_cmd" || error "could not prepare the SessionStart hook in $SETTINGS_JSON"
-    fi
-  done
   if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then linked_migrate_copy_state; fi
   for d in ${LINKED_COPY_DIRS[@]+"${LINKED_COPY_DIRS[@]}"}; do
     rm -rf -- "$d"
@@ -1217,6 +1248,15 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
   fi
 
   if [[ "$DRY_RUN" == true ]]; then
+    # The list the real run merges, and that merge, before anything is listed.
+    local dry_additions dry_guard dry_handoff dry_source
+    if ! dry_additions="$(linked_hook_additions "$SETTINGS_JSON" "$previous_dispatch" 2>/dev/null)" ||
+       ! linked_settings_text "$SETTINGS_JSON" | linked_merge_hooks "$dry_additions" >/dev/null 2>&1; then
+      warning "The hooks cannot be merged into $SETTINGS_JSON: it must hold one JSON object whose hooks are lists of matcher blocks. The real run stops there and writes nothing. Fix the file, then preview again."
+      exit 0
+    fi
+    dry_guard="$(linked_additions_matchers "$dry_additions" PreToolUse)"
+    dry_handoff="$(linked_additions_matchers "$dry_additions" SessionStart)"
     echo "Would write:"
     while IFS=$'\t' read -r rel sub; do
       if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]]; then continue; fi
@@ -1225,12 +1265,19 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     echo "  $TARGET/.repo/install-metadata.json (mode: linked, channel: $LINK_CHANNEL, min_version: $LINKED_MIN_VERSION)"
     if [[ "$GUARD_POLICY" == disabled ]]; then
       echo "  (guard policy: disabled via $GUARD_POLICY_REASON — no PreToolUse dispatcher; install-metadata.json records \"guardHook\": \"disabled\")"
-    elif linked_hook_other_wired "$SETTINGS_JSON" PreToolUse 'guard-destructive\.sh' Bash; then
+    elif [[ -z "$dry_guard" ]]; then
       echo "  (guard policy: auto — another destructive-command guard is already wired; no linked dispatcher added)"
     else
-      echo "  $TARGET/.claude/settings.json (merge PreToolUse→Bash fail-closed dispatcher; idempotent, coexistence-aware)"
+      echo "  $TARGET/.claude/settings.json (merge PreToolUse→$dry_guard fail-closed dispatcher; idempotent, coexistence-aware)"
     fi
-    echo "  $TARGET/.claude/settings.json (merge SessionStart→${SESSIONSTART_SOURCES[*]} fail-closed dispatcher; idempotent, coexistence-aware)"
+    if [[ -n "$dry_handoff" ]]; then
+      echo "  $TARGET/.claude/settings.json (merge SessionStart→$dry_handoff fail-closed dispatcher; idempotent, coexistence-aware)"
+    fi
+    for dry_source in "${SESSIONSTART_SOURCES[@]}"; do
+      if [[ " $dry_handoff " != *" $dry_source "* ]]; then
+        echo "  (SessionStart→$dry_source: another session-start handoff hook is already wired; no linked dispatcher added)"
+      fi
+    done
     if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
       echo "  (switching copy → linked: removes the copied .claude/commands/repo/, .claude/skills/repo/, $CODEX_SKILL_REL/ and the managed $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ directories and their copy-mode settings.json entries; moves config.json and logs/ to .repo/)"
     fi
@@ -1243,7 +1290,7 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
       linked_agents_manifest "$TARGET" true true || true
       remove_agents_local_ignore "$TARGET" true
       if ! agents_hooks_skip_symlink "$TARGET/.agents/hooks.json"; then
-        echo "  $TARGET/.agents/hooks.json (merge repo-skills-handoff$([[ "$GUARD_POLICY" != disabled ]] && echo " + repo-skills-guard unless another guard is wired" || echo "; drop repo-skills-guard"); idempotent)"
+        echo "  $TARGET/.agents/hooks.json (merge repo-skills-handoff$([[ -n "$dry_guard" ]] && echo " + repo-skills-guard" || echo "; drop repo-skills-guard"); idempotent)"
       fi
       if agents_pointer_visible "$CODEX_SKILL_REL"; then
         echo "  $TARGET/AGENTS.md (marker-bounded REPO-SKILLS block; states no version)"

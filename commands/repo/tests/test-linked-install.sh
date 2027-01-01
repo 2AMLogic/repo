@@ -143,6 +143,41 @@ wired_count() {
         | select(contains($n))' "$1/.claude/settings.json" 2>/dev/null | grep -c .
 }
 
+# previewed_dispatchers <--link --dry-run output> — the matchers the preview says
+# the run will wire a dispatcher under: PreToolUse first, then SessionStart.
+previewed_dispatchers() {
+    local line out=""
+    while IFS= read -r line; do
+        case "$line" in
+            *"(merge PreToolUse→"*" fail-closed dispatcher;"*|*"(merge SessionStart→"*" fail-closed dispatcher;"*)
+                line="${line#*→}"; out+="${out:+ }${line%% fail-closed dispatcher;*}" ;;
+        esac
+    done <<<"$1"
+    printf '%s\n' "$out"
+}
+# installed_dispatchers <consumer> <dispatch-path> — the matchers that carry
+# that channel's dispatcher once the run is done, in the same order.
+installed_dispatchers() {
+    jq -r --arg d "$2" '[ ("PreToolUse", "SessionStart") as $k | (.hooks[$k] // [])[]
+        | select(any(.hooks[]?; (.command // "") | startswith("d=" + ($d | @sh) + ";"))) | .matcher ]
+        | join(" ")' "$1/.claude/settings.json" 2>/dev/null
+}
+# preview_link <consumer> [install.sh args...] — `--link --dry-run` with those
+# arguments. PREVIEWED holds the dispatchers it names; PREVIEW_WROTE is "no"
+# when it exits 0 and leaves the consumer byte-identical (C4).
+PREVIEWED=""; PREVIEW_WROTE=""
+preview_link() {
+    local tgt="$1" before; shift
+    before="$(tree_fingerprint "$tgt")"
+    link_install "$tgt" --link --root "$ROOT" --dry-run "$@"
+    PREVIEWED="$(previewed_dispatchers "$LINK_OUT")"
+    if [[ "$LINK_RC" == 0 && "$before" == "$(tree_fingerprint "$tgt")" ]]; then
+        PREVIEW_WROTE=no
+    else
+        PREVIEW_WROTE="yes (exit $LINK_RC)"
+    fi
+}
+
 # The deny probe for the guard: assembled at runtime so this file's own text
 # never has to carry a bare catastrophic command outside a quoted JSON string.
 DENY_CMD='rm -rf /'
@@ -877,11 +912,20 @@ host_install "$ROOT" --activate "$VER" --channel stable
 
 # --no-guard: persisted, honored on a plain re-link, SessionStart still wired.
 CG="$SCRATCH/consumer-noguard"; new_target "$CG"
+preview_link "$CG" --no-guard
+assert_eq "the --no-guard preview names the SessionStart dispatchers only (repo#1642)" "startup resume" "$PREVIEWED"
+assert_eq "...and writes nothing" "no" "$PREVIEW_WROTE"
 link_install "$CG" --link --root "$ROOT" -y --no-guard
 assert_eq "--link --no-guard exits 0" "0" "$LINK_RC"
 assert_eq "--no-guard wires no PreToolUse dispatcher" "" "$(wired_cmd "$CG" PreToolUse Bash)"
 assert_eq "--no-guard is persisted in the linked metadata" "disabled" "$(jq -r .guardHook "$CG/.repo/install-metadata.json" 2>/dev/null)"
 assert_eq "the SessionStart dispatcher is still wired under --no-guard" "2" "$(wired_count "$CG" "dispatch.sh")"
+assert_eq "...exactly the dispatchers the preview named" "$PREVIEWED" "$(installed_dispatchers "$CG" "$ROOT/repo/stable/hooks/dispatch.sh")"
+preview_link "$CG"
+assert_eq "a plain re-link preview honors the saved opt-out" "startup resume" "$PREVIEWED"
+assert_contains "...and names where it is saved" "$LINK_OUT" "guard policy: disabled via saved in .repo/install-metadata.json"
+assert_contains "...for Antigravity too" "$LINK_OUT" ".agents/hooks.json (merge repo-skills-handoff; drop repo-skills-guard; idempotent)"
+assert_eq "...and writes nothing" "no" "$PREVIEW_WROTE"
 link_install "$CG" --link --root "$ROOT" -y
 assert_eq "a plain re-link keeps the saved opt-out" "disabled" "$(jq -r .guardHook "$CG/.repo/install-metadata.json" 2>/dev/null)"
 assert_contains "a plain re-link reports the saved policy from .repo/install-metadata.json" "$LINK_OUT" "saved in .repo/install-metadata.json"
@@ -891,8 +935,15 @@ assert_eq "...and still wires no PreToolUse dispatcher" "" "$(wired_cmd "$CG" Pr
 CO="$SCRATCH/consumer-coexist"; new_target "$CO"
 mkdir -p "$CO/.claude"
 jq -n '{hooks:{PreToolUse:[{matcher:"Bash",hooks:[{type:"command",command:"${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh"}]}]}}' >"$CO/.claude/settings.json"
+preview_link "$CO"
+assert_eq "the preview beside another tool's guard names no PreToolUse dispatcher (repo#1642)" "startup resume" "$PREVIEWED"
+assert_contains "...and says the other guard keeps the matcher" "$LINK_OUT" "another destructive-command guard is already wired; no linked dispatcher added"
+assert_contains "...and applies that decision to the Antigravity guard" "$LINK_OUT" ".agents/hooks.json (merge repo-skills-handoff; drop repo-skills-guard; idempotent)"
+assert_eq "...and writes nothing" "no" "$PREVIEW_WROTE"
 link_install "$CO" --link --root "$ROOT" -y
 assert_eq "--link over a consumer with another guard wired exits 0" "0" "$LINK_RC"
+assert_eq "the run wires exactly the dispatchers the preview named" "$PREVIEWED" "$(installed_dispatchers "$CO" "$ROOT/repo/stable/hooks/dispatch.sh")"
+assert_eq "...and leaves Antigravity without a guard entry, as previewed" "repo-skills-handoff" "$(jq -r 'keys | join(" ")' "$CO/.agents/hooks.json" 2>/dev/null)"
 assert_contains "--link says it defers to the other guard" "$LINK_OUT" "deferring to it"
 assert_eq "no linked PreToolUse dispatcher is added beside another tool's guard" "" "$(wired_cmd "$CO" PreToolUse Bash)"
 assert_eq "the other guard's entry is kept" '${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh' "$(jq -r '.hooks.PreToolUse[] | select(.matcher=="Bash") | .hooks[0].command' "$CO/.claude/settings.json")"
@@ -905,11 +956,17 @@ settings="$REWIRE/.claude/settings.json"
 foreign_cmd="echo $ROOT/repo/stable/hooks/dispatch.sh"
 jq --arg cmd "$foreign_cmd" '.hooks.PreToolUse[0].hooks += [{type:"command",command:$cmd}]' "$settings" >"$settings.tmp"
 mv "$settings.tmp" "$settings"
+preview_link "$REWIRE" --channel canary
+assert_eq "the preview of a channel change names all three dispatchers and writes nothing (repo#1642)" "Bash startup resume/no" "$PREVIEWED/$PREVIEW_WROTE"
 link_install "$REWIRE" --link=canary --root "$ROOT" -y
 assert_eq "all three matchers move to canary" "3" "$(wired_count "$REWIRE" '/canary/hooks/dispatch.sh')"
+assert_eq "...the dispatchers the preview named" "$PREVIEWED" "$(installed_dispatchers "$REWIRE" "$ROOT/repo/canary/hooks/dispatch.sh")"
 assert_eq "only the third-party reference to stable survives" "1" "$(wired_count "$REWIRE" '/stable/hooks/dispatch.sh')"
+preview_link "$REWIRE" --channel canary --no-guard
+assert_eq "the preview of an opt-out on a working link drops the Bash dispatcher and writes nothing" "startup resume/no" "$PREVIEWED/$PREVIEW_WROTE"
 link_install "$REWIRE" --link=canary --root "$ROOT" --no-guard -y
 assert_eq "disabling an existing guard removes only the managed Bash hook" "$foreign_cmd" "$(wired_cmd "$REWIRE" PreToolUse Bash)"
+assert_eq "...leaving the dispatchers the preview named" "$PREVIEWED" "$(installed_dispatchers "$REWIRE" "$ROOT/repo/canary/hooks/dispatch.sh")"
 assert_eq "both SessionStart hooks stay on canary" "2" "$(wired_count "$REWIRE" '/canary/hooks/dispatch.sh')"
 HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$REWIRE" >/dev/null
 assert_eq "uninstall preserves the foreign command and removes both channels' wiring" "$foreign_cmd" "$(jq -r '.hooks[][] | .hooks[].command' "$settings")"
@@ -1041,8 +1098,13 @@ false" "$out"
     printf '#!/bin/sh\nexit 0\n' >"$PF_MIX/.claude/hooks/session-start-handoff.sh"; chmod +x "$PF_MIX/.claude/hooks/session-start-handoff.sh"
     PF_FOREIGN='"${CLAUDE_PROJECT_DIR}/.claude/hooks/session-start-handoff.sh"'
     jq -n --arg c "$PF_FOREIGN" '{hooks:{SessionStart:[{matcher:"startup",hooks:[{type:"command",command:$c}]}]}}' >"$PF_MIX/.claude/settings.json"
+    preview_link "$PF_MIX"
+    assert_eq "the preview leaves startup to the foreign handoff hook (repo#1642)" "Bash resume" "$PREVIEWED"
+    assert_contains "...and says so" "$LINK_OUT" "(SessionStart→startup: another session-start handoff hook is already wired; no linked dispatcher added)"
+    assert_eq "...and writes nothing" "no" "$PREVIEW_WROTE"
     link_install "$PF_MIX" --link --root "$ROOT" -y
     assert_eq "--link over a consumer with a foreign handoff hook on one matcher exits 0" "0" "$LINK_RC"
+    assert_eq "the run wires exactly the dispatchers the preview named" "$PREVIEWED" "$(installed_dispatchers "$PF_MIX" "$DS")"
     out="$(pf_2l "$DS" "$PF_MIX")"; rc=$?
     assert_eq "2L passes on the installer-supported mix of a foreign hook and a dispatcher" "0" "$rc"
     assert_eq "2L names the reader each matcher actually uses" "startup${TAB}foreign${TAB}$PF_FOREIGN
@@ -1063,8 +1125,13 @@ true" "$out"
     mkdir -p "$PF_ALL/.claude/hooks"
     printf '#!/bin/sh\nexit 0\n' >"$PF_ALL/.claude/hooks/session-start-handoff.sh"; chmod +x "$PF_ALL/.claude/hooks/session-start-handoff.sh"
     jq -n --arg c "$PF_FOREIGN" '{hooks:{SessionStart:[{matcher:"startup|resume",hooks:[{type:"command",command:$c}]}]}}' >"$PF_ALL/.claude/settings.json"
+    preview_link "$PF_ALL"
+    assert_eq "the preview leaves both events to a foreign hook under startup|resume (repo#1642)" "Bash" "$PREVIEWED"
+    assert_not_contains "...and promises no SessionStart dispatcher" "$LINK_OUT" "merge SessionStart"
+    assert_eq "...and writes nothing" "no" "$PREVIEW_WROTE"
     link_install "$PF_ALL" --link --root "$ROOT" -y
     assert_eq "a foreign hook under startup|resume takes both events: no SessionStart dispatcher is wired" "0" "$(pf_ss_count "$PF_ALL" "dispatch.sh")"
+    assert_eq "the run wires exactly the dispatcher the preview named" "$PREVIEWED" "$(installed_dispatchers "$PF_ALL" "$DS")"
     out="$(pf_2l "$DS" "$PF_ALL")"; rc=$?
     assert_eq "2L passes with the foreign reader covering both matchers, by the installer's pattern rule" "0" "$rc"
     assert_eq "2L lists it for each matcher" "startup${TAB}foreign${TAB}$PF_FOREIGN
@@ -1234,8 +1301,20 @@ printf '%s' '{"guards":{"rmScope":"repo"}}' >"$CS/.claude/skills/repo/config.jso
 jq -nc --arg c "$DENY_CMD" --arg w "$CS" '{tool_input:{command:$c}, cwd:$w}' \
     | "${HOOK_ENV[@]}" REPO_GUARD_DECISION_LOG=1 bash "$CS/.claude/skills/repo/hooks/guard-destructive.sh" >/dev/null 2>&1
 if [[ -f "$CS/.claude/skills/repo/logs/guard-decisions.log" ]]; then ok "fixture: the copy install wrote a runtime log"; else no "fixture: the copy install wrote a runtime log"; fi
+CS_COPY_SETTINGS="$(cat "$CS/.claude/settings.json")"
+# The preview decides as the run does, after the copied entries are gone: the
+# copy install's own guard is not "another guard" (repo#1642).
+CS_ROOT_BEFORE="$(tree_fingerprint "$ROOT")"
+preview_link "$CS"
+assert_eq "the preview over a copy install names all three dispatchers" "Bash startup resume" "$PREVIEWED"
+assert_not_contains "...and does not defer to the copy install's own guard" "$LINK_OUT" "another destructive-command guard is already wired"
+assert_contains "...and keeps the Antigravity guard" "$LINK_OUT" ".agents/hooks.json (merge repo-skills-handoff + repo-skills-guard; idempotent)"
+assert_eq "...and writes nothing in the consumer" "no" "$PREVIEW_WROTE"
+assert_eq "...or in the link root" "$CS_ROOT_BEFORE" "$(tree_fingerprint "$ROOT")"
 link_install "$CS" --link --root "$ROOT" -y
 assert_eq "install.sh --link over a copy install exits 0" "0" "$LINK_RC"
+assert_eq "the switch wires exactly the dispatchers the preview named" "$PREVIEWED" "$(installed_dispatchers "$CS" "$ROOT/repo/stable/hooks/dispatch.sh")"
+assert_eq "...and the Antigravity guard with them" "repo-skills-guard repo-skills-handoff" "$(jq -r 'keys | join(" ")' "$CS/.agents/hooks.json" 2>/dev/null)"
 if [[ -L "$CS/.claude/skills/repo" && -L "$CS/.claude/commands/repo" && -L "$CS/.agents/skills/repo" ]]; then
     ok "the copied directories became links"
 else
@@ -1253,6 +1332,42 @@ else
     no "linked metadata is written by the switch"
 fi
 assert_eq "the switch leaves the consumer's .gitignore as it was" "$GITIGNORE_BEFORE" "$(cksum <"$CS/.gitignore" 2>/dev/null || echo none)"
+# The copied hooks wired by absolute path are the copy install's entries too.
+CSA="$SCRATCH/consumer-switch-abs"; new_target "$CSA"
+copy_install "$CSA" -y
+jq --arg t "$CSA" '(.hooks.PreToolUse[].hooks[].command) = $t + "/.claude/skills/repo/hooks/guard-destructive.sh"
+    | (.hooks.SessionStart[].hooks[].command) = $t + "/.claude/skills/repo/hooks/session-start-handoff.sh"' \
+    "$CSA/.claude/settings.json" >"$CSA/.claude/settings.json.tmp" && mv "$CSA/.claude/settings.json.tmp" "$CSA/.claude/settings.json"
+preview_link "$CSA"
+assert_eq "the preview over absolute copy-mode spellings names all three dispatchers and writes nothing" "Bash startup resume/no" "$PREVIEWED/$PREVIEW_WROTE"
+link_install "$CSA" --link --root "$ROOT" -y
+assert_eq "...and the switch wires exactly those" "$PREVIEWED" "$(installed_dispatchers "$CSA" "$ROOT/repo/stable/hooks/dispatch.sh")"
+assert_eq "...leaving no absolute copy-mode entry behind" "" "$(wired_count "$CSA" ".claude/skills/repo/hooks/" | sed 's/^0$//')"
+# With no copied directory to convert, a copy-mode entry is not the link's to
+# replace: the run keeps it and defers to it, and so does the preview.
+CSN="$SCRATCH/consumer-copy-entries-only"; new_target "$CSN"; mkdir -p "$CSN/.claude"
+printf '%s\n' "$CS_COPY_SETTINGS" >"$CSN/.claude/settings.json"
+preview_link "$CSN"
+assert_eq "the preview defers to copy-mode entries that no conversion removes, and writes nothing" "/no" "$PREVIEWED/$PREVIEW_WROTE"
+assert_contains "...for the guard" "$LINK_OUT" "another destructive-command guard is already wired; no linked dispatcher added"
+assert_contains "...and for each SessionStart source" "$LINK_OUT" "(SessionStart→resume: another session-start handoff hook is already wired; no linked dispatcher added)"
+link_install "$CSN" --link --root "$ROOT" -y
+assert_eq "...as the run does: no dispatcher is wired" "$PREVIEWED" "$(installed_dispatchers "$CSN" "$ROOT/repo/stable/hooks/dispatch.sh")"
+assert_eq "...and the three entries it deferred to are kept" "3" "$(wired_count "$CSN" ".claude/skills/repo/hooks/")"
+# A link root whose path mentions both hook scripts: the previous dispatcher's
+# own command matches the coexistence patterns, and a re-link still replaces it.
+NAMED_ROOT="$SCRATCH/root-guard-destructive.sh-session-start-handoff.sh"; new_root "$NAMED_ROOT"
+host_install "$NAMED_ROOT" --channel stable
+CNR="$SCRATCH/consumer-named-root"; new_target "$CNR"
+link_install "$CNR" --link --root "$NAMED_ROOT" -y
+assert_eq "fixture: a link into a root named after the hooks wires all three dispatchers" "Bash startup resume" \
+    "$(installed_dispatchers "$CNR" "$NAMED_ROOT/repo/stable/hooks/dispatch.sh")"
+CNR_BEFORE="$(tree_fingerprint "$CNR")"
+link_install "$CNR" --link --root "$NAMED_ROOT" --dry-run
+assert_eq "the re-link preview does not take the previous dispatcher for another tool's hook" "Bash startup resume" "$(previewed_dispatchers "$LINK_OUT")"
+assert_eq "...and writes nothing" "$CNR_BEFORE" "$(tree_fingerprint "$CNR")"
+link_install "$CNR" --link --root "$NAMED_ROOT" -y
+assert_eq "...and the re-link changes nothing: the same three dispatchers, once each" "$CNR_BEFORE" "$(tree_fingerprint "$CNR")"
 # Refuse when both config homes exist.
 CBOTH="$SCRATCH/consumer-bothcfg"; new_target "$CBOTH"
 copy_install "$CBOTH" -y
@@ -1267,8 +1382,12 @@ if [[ -d "$CBOTH/.claude/skills/repo" && ! -L "$CBOTH/.claude/skills/repo" ]]; t
 assert_eq "a config collision preserves the working settings byte-for-byte" "$cfg_settings_before" "$(cksum <"$CBOTH/.claude/settings.json")"
 
 BAD="$SCRATCH/bad-settings"; new_target "$BAD"; mkdir -p "$BAD/.claude"
-for invalid in '{' '{"hooks":{"SessionStart":"invalid"}}'; do
+for invalid in '{' '' '{} {}' '[]' '{"hooks":{"SessionStart":"invalid"}}'; do
     printf '%s' "$invalid" >"$BAD/.claude/settings.json"
+    preview_link "$BAD"
+    assert_eq "the preview of invalid hook settings exits 0 and writes nothing (repo#1642)" "no" "$PREVIEW_WROTE"
+    assert_contains "...warning that the real run stops at the file" "$LINK_OUT" "The real run stops there and writes nothing"
+    assert_not_contains "...and listing no write the run will not make" "$LINK_OUT" "Would write:"
     link_install "$BAD" --link --root "$ROOT" -y
     assert_eq "invalid hook settings refuse linking" "1" "$LINK_RC"
     assert_eq "failed wiring preserves the original settings" "$invalid" "$(cat "$BAD/.claude/settings.json")"
