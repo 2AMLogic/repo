@@ -127,16 +127,18 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
   # Each destination is kept byte for byte. A bare `$(readlink ...)` or
   # `$(dirname ...)` drops trailing newlines from the name, which can turn it
   # into the name of some other file, and that file would be rewritten instead
-  # (#1663). So readlink's own newline is removed behind a sentinel, and the
-  # directory comes from a parameter expansion, which needs a slash to cut at.
+  # (#1663). So readlink is asked for no newline of its own (BSD adds one only
+  # to a name that does not already end in one, so it cannot be stripped
+  # afterwards) and a sentinel guards the name's. The directory comes from a
+  # parameter expansion, which needs a slash to cut at.
   local link hops=0
   [[ "$file" == */* ]] || file="./$file"
   while [[ -L "$file" ]]; do
-    if ! link="$(readlink "$file" && printf 'X')"; then
+    if ! link="$(readlink -n "$file" && printf 'X')"; then
       CLAUDE_MD_BLOCK_ERROR="could not read the symlink $file"
       return 1
     fi
-    link="${link%$'\n'X}"
+    link="${link%X}"
     case "$link" in
       /*) file="$link" ;;
       *)  file="${file%/*}/$link" ;;
