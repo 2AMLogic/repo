@@ -568,36 +568,51 @@ assert_eq "the dry run writes nothing in the consumer" "$DRY_C_BEFORE" "$(tree_f
 link_install "$C_DRY" --link --root "$ROOT" --dry-run -y --no-codex
 assert_not_contains "the dry run honors --no-codex" "$LINK_OUT" "codex-skills"
 
-# C4 also covers the intermediate settings files. Fail a removal's rename,
-# or interrupt a fresh merge once jq has written its output but before mv.
+# Model macOS: bare mktemp can ignore TMPDIR. Keep its fallback inside the
+# test's scratch space but outside the installer's private staging directory.
 FAIL_MV="$SCRATCH/fail-mv"; mkdir "$FAIL_MV"
+cat >"$FAIL_MV/mktemp" <<'SH'
+#!/usr/bin/env bash
+if [[ $# == 0 ]]; then set -- "$FALLBACK_TMP/tmp.XXXXXX"; fi
+exec "$REAL_MKTEMP" "$@"
+SH
+# Fail the rename after jq writes, even if the source escaped staging.
 cat >"$FAIL_MV/mv" <<'SH'
 #!/usr/bin/env bash
-if [[ "$1" == "$TMPDIR/"* && "$2" == "$TMPDIR/"* ]]; then
+if [[ "$2" == */.settings.*/settings.* ]]; then
     if [[ -n "${PREVIEW_GROUP:-}" ]]; then kill -INT -- "-$PREVIEW_GROUP"; fi
     exit 1
 fi
 exec "$REAL_MV" "$@"
 SH
-chmod +x "$FAIL_MV/mv"
-check_failed_preview() {
-    local tgt="$1" scratch="$SCRATCH/failed preview ${1##*/}" before
-    mkdir "$scratch"
+chmod +x "$FAIL_MV/mv" "$FAIL_MV/mktemp"
+check_failed_rename() {
+    local tgt="$1" before mode scratch
     before="$(tree_fingerprint "$tgt")"
-    REAL_MV="$(command -v mv)" PATH="$FAIL_MV:$PATH" TMPDIR="$scratch" PREVIEW_GROUP="" \
-        link_install "$tgt" --link --root "$ROOT" --dry-run
-    assert_eq "${tgt##*/}: the preview handles a failed settings rename" "0" "$LINK_RC"
-    assert_contains "...and warns that the real run stops" "$LINK_OUT" "The real run stops there and writes nothing"
-    assert_eq "...without changing the consumer" "$before" "$(tree_fingerprint "$tgt")"
-    assert_eq "...or leaving any settings in scratch storage" "" "$(find "$scratch" -mindepth 1)"
+    for mode in --dry-run -y; do
+        scratch="$SCRATCH/failed rename ${tgt##*/} $mode"; mkdir "$scratch"
+        REAL_MV="$(command -v mv)" REAL_MKTEMP="$(command -v mktemp)" PATH="$FAIL_MV:$PATH" \
+            TMPDIR="$scratch" FALLBACK_TMP="$scratch" PREVIEW_GROUP="" \
+            link_install "$tgt" --link --root "$ROOT" "$mode"
+        if [[ "$mode" == --dry-run ]]; then
+            assert_eq "${tgt##*/}: the preview handles a failed settings rename" "0" "$LINK_RC"
+            assert_contains "...and warns that the real run stops" "$LINK_OUT" "The real run stops there and writes nothing"
+        else
+            assert_eq "${tgt##*/}: a failed settings rename stops the link" "1" "$LINK_RC"
+        fi
+        assert_eq "...without changing the consumer" "$before" "$(tree_fingerprint "$tgt")"
+        assert_eq "...or leaving any settings in scratch storage" "" "$(find "$scratch" -mindepth 1)"
+    done
 }
-check_failed_preview "$C_DEFAULT"
+check_failed_rename "$C_DEFAULT"
+mkdir -p "$C_DRY/.claude"; echo '{"model":"kept"}' >"$C_DRY/.claude/settings.json"
+check_failed_rename "$C_DRY"
 
 # Send SIGINT to the preview and its children only, as Ctrl-C would.
 INT_SCRATCH="$SCRATCH/interrupted preview"; mkdir "$INT_SCRATCH"
-mkdir -p "$C_DRY/.claude"; echo '{"model":"kept"}' >"$C_DRY/.claude/settings.json"
 DRY_C_BEFORE="$(tree_fingerprint "$C_DRY")"
-LINK_OUT="$(cd "$C_DRY" && HOME="$FAKE_HOME" REAL_MV="$(command -v mv)" PATH="$FAIL_MV:$PATH" TMPDIR="$INT_SCRATCH" \
+LINK_OUT="$(cd "$C_DRY" && HOME="$FAKE_HOME" REAL_MV="$(command -v mv)" REAL_MKTEMP="$(command -v mktemp)" \
+    PATH="$FAIL_MV:$PATH" TMPDIR="$INT_SCRATCH" FALLBACK_TMP="$INT_SCRATCH" \
     python3 - bash "$INSTALL_SH" --link --root "$ROOT" --dry-run "$C_DRY" 2>&1 <<'PY'
 import os, signal, sys
 os.setsid()
@@ -1405,7 +1420,7 @@ CS_COPY_SETTINGS="$(cat "$CS/.claude/settings.json")"
 # The preview decides as the run does, after the copied entries are gone: the
 # copy install's own guard is not "another guard" (repo#1642).
 CS_ROOT_BEFORE="$(tree_fingerprint "$ROOT")"
-check_failed_preview "$CS"
+check_failed_rename "$CS"
 preview_link "$CS"
 assert_eq "the preview over a copy install names all three dispatchers" "Bash startup resume" "$PREVIEWED"
 assert_not_contains "...and does not defer to the copy install's own guard" "$LINK_OUT" "another destructive-command guard is already wired"

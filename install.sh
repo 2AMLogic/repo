@@ -796,6 +796,12 @@ linked_merge_hooks() {
       '
 }
 
+# linked_stage_settings points TMPDIR at the directory its caller cleans up.
+# Give mktemp the full template because bare mktemp can ignore TMPDIR on macOS.
+linked_settings_tmp() {
+  mktemp "${TMPDIR:-/tmp}/repo-settings.XXXXXX"
+}
+
 # linked_unwire_settings <settings> <dispatch-path> — remove every entry that
 # names the dispatcher (PreToolUse and SessionStart), pruning containers that
 # become empty. Also the linked -> copy switch's cleanup.
@@ -809,7 +815,7 @@ linked_unwire_settings() {
       ' "$settings" >/dev/null 2>&1; then
     return 0
   fi
-  tmp="$(mktemp)"
+  tmp="$(linked_settings_tmp)" || return 1
   if jq --arg l "$l" "$LINKED_HOOK_JQ"'
         def ours: linked_dispatch($l);
         def strip: [ .[] | if ((.hooks // []) | any(.[]?; ours))
@@ -844,7 +850,7 @@ settings_strip_copy_hook() {
       ' "$settings" >/dev/null 2>&1; then
     return 0
   fi
-  tmp="$(mktemp)"
+  tmp="$(linked_settings_tmp)" || return 1
   if jq --arg key "$key" --arg c "$c" --arg abs "$abs" "$GUARD_IS_OURS_JQ"'
         .hooks[$key] |= [ .[]
           | if ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs)))
@@ -899,7 +905,7 @@ linked_stage_settings() {
   if [[ -f "$SETTINGS_JSON" ]] && ! cmp -s "$staged" "$SETTINGS_JSON"; then LINKED_UNWIRED=true; fi
   LINKED_ADDITIONS="$(linked_hook_additions "$staged" "$previous")" || error "$unusable"
   [[ "$LINKED_ADDITIONS" != '[]' ]] || return 0
-  merged="$(mktemp)" || error "could not stage $SETTINGS_JSON"
+  merged="$(linked_settings_tmp)" || error "could not stage $SETTINGS_JSON"
   linked_merge_hooks "$LINKED_ADDITIONS" <"$staged" >"$merged" || error "$unusable"
   mv "$merged" "$staged" || error "$unusable"
 }
