@@ -699,6 +699,12 @@ fi
 assert_contains "resync's re-stamped metadata still records guardHookInstalled:false" \
     "$(cat "$GMETA")" '"guardHookInstalled": false'
 
+PATH="$UR_NOJQ_BIN" run_resync "$GTGT"
+assert_eq "resync without jq succeeds with a deferred guard" "0" "$RS_RC"
+assert_eq "resync without jq keeps guardHookInstalled false" "false" "$(jq .guardHookInstalled "$GMETA")"
+[[ ! -e "$GTGT/.claude/skills/repo/hooks/guard-destructive.sh" ]]
+assert_eq "resync without jq leaves the deferred guard absent" "0" "$?"
+
 # An unfiltered, non-deferred install (TGT, established above) must record
 # guardHookInstalled:true and keep refreshing a hand-deleted guard script — the
 # deferral is selective, not a blanket "resync never touches this file".
@@ -847,7 +853,11 @@ jq -c '.installed_at = "2025-01-02T03:04:05Z"' "$DATE_META" >"$DATE_META.new" &&
 PATH="$UR_NOJQ_BIN" run_resync "$DATE_TGT"
 assert_eq "resync with conflicting timestamps succeeds" "0" "$RS_RC"
 assert_eq "the sidecar timestamp wins over the inline value" "$INLINE_TIME" "$(jq -r .installed_at "$DATE_SIDE")"
-assert_contains "rendering also uses the sidecar date" "$RS_OUT" "Already in sync"
+assert_eq "rendering also uses the sidecar date" "2026-07-17" "$(cat "$DATE_TGT/.claude/commands/repo/help.md")"
+assert_eq "resync without jq keeps filtered true" "true" "$(jq .filtered "$DATE_META")"
+assert_eq "resync without jq preserves the selected commands" '["help"]' "$(jq -c .commands "$DATE_META")"
+assert_eq "resync without jq installs no extra commands" "help.md" "$(ur_list_commands "$DATE_TGT")"
+assert_contains "resync without jq reports no drift" "$RS_OUT" "Already in sync"
 
 # ---------------------------------------------------------------------------
 echo ""

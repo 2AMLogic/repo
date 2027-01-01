@@ -195,7 +195,7 @@ json_bool() {  # <file> <key> -> true|false, or empty
   if have_jq; then
     jq -r --arg k "$2" 'if (.[$k]? | type) == "boolean" then (.[$k] | tostring) else empty end' "$1" 2>/dev/null
   else
-    sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p" "$1" | head -n1
+    sed -nE "s/.*\"$2\"[[:space:]]*:[[:space:]]*(true|false).*/\1/p" "$1" | head -n1
   fi
 }
 
