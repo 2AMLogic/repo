@@ -985,7 +985,7 @@ if [[ -f "$LINKED_LIB" ]]; then
         no "foreign predicate extractable from both files" "installer=[${INS_FOREIGN:0:80}] doc=[${DOC_FOREIGN:0:80}]"
     fi
     assert_contains "...and the installer's decision is those two predicates, per wanted matcher" "$INS_ADDITIONS" \
-        'covers($want.matcher) and (kept($want.key) | foreign($want.re))'
+        'covers($want.matcher) and foreign($want.re)'
 else
     no "lib/linked-install.sh exists" "not found at $LINKED_LIB"
 fi

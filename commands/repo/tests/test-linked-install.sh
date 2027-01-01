@@ -159,7 +159,7 @@ previewed_dispatchers() {
 # that channel's dispatcher once the run is done, in the same order.
 installed_dispatchers() {
     jq -r --arg d "$2" '[ ("PreToolUse", "SessionStart") as $k | (.hooks[$k] // [])[]
-        | select(any(.hooks[]?; (.command // "") | startswith("d=" + ($d | @sh) + ";"))) | .matcher ]
+        | select(any(.hooks[]?; (.command? // "") | startswith("d=" + ($d | @sh) + ";"))) | .matcher ]
         | join(" ")' "$1/.claude/settings.json" 2>/dev/null
 }
 # preview_link <consumer> [install.sh args...] — `--link --dry-run` with those
@@ -176,6 +176,29 @@ preview_link() {
     else
         PREVIEW_WROTE="yes (exit $LINK_RC)"
     fi
+}
+
+# hook_commands <consumer> — every command wired under the two events a link
+# manages, one per line in file order. Counting dispatchers alone would miss a
+# copied hook left beside one.
+hook_commands() {
+    jq -r '(.hooks.PreToolUse, .hooks.SessionStart) | .[]? | .hooks? | .[]? | objects | .command // empty' \
+        "$1/.claude/settings.json" 2>/dev/null
+}
+# bounded_link <fifo> <target> [install.sh args...] — link_install for a run that
+# could block on <fifo>: one still alive after a minute is released by opening
+# the FIFO, and reported as status 124. (macOS has no timeout(1).)
+bounded_link() {
+    local fifo="$1" tgt="$2" out="$SCRATCH/bounded.out" pid tick=0 late=false; shift 2
+    (cd "$tgt" && HOME="$FAKE_HOME" exec bash "$INSTALL_SH" "$@" "$tgt" >"$out" 2>&1 </dev/null) &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if (( tick >= 300 )); then late=true; exec 9<>"$fifo"; exec 9>&-; fi
+        sleep 0.2; tick=$((tick + 1))
+    done
+    wait "$pid"; LINK_RC=$?
+    if [[ "$late" == true ]]; then LINK_RC=124; fi
+    LINK_OUT="$(cat "$out")"
 }
 
 # The deny probe for the guard: assembled at runtime so this file's own text
@@ -1395,6 +1418,106 @@ for invalid in '{' '' '{} {}' '[]' '{"hooks":{"SessionStart":"invalid"}}'; do
         ok "failed wiring publishes neither metadata nor links"
     else no "failed wiring published an incomplete install"; fi
 done
+
+# A re-link that only REMOVES dispatchers still writes settings.json, so the
+# preview lists it; beside foreign hooks alone there is nothing to write.
+UNWIRES="settings.json (remove the hook entries of the previous Repo Skills install"
+FOREIGN_GUARD='${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh'
+FOREIGN_HANDOFF='${CLAUDE_PROJECT_DIR}/.loom/hooks/session-start-handoff.sh'
+CRM="$SCRATCH/consumer-relink-removes"; new_target "$CRM"
+preview_link "$CRM"
+assert_not_contains "a fresh link preview lists no removal" "$LINK_OUT" "$UNWIRES"
+link_install "$CRM" --link --root "$ROOT" -y
+preview_link "$CRM"
+assert_contains "a re-link preview lists the removal of the previous dispatchers" "$LINK_OUT" "$UNWIRES"
+cp -R "$CRM" "$CRM-noguard"
+jq --arg g "$FOREIGN_GUARD" --arg h "$FOREIGN_HANDOFF" '.hooks.PreToolUse += [{matcher:"Bash",hooks:[{type:"command",command:$g}]}]
+    | .hooks.SessionStart += [{matcher:"startup|resume",hooks:[{type:"command",command:$h}]}]' \
+    "$CRM/.claude/settings.json" >"$CRM/.claude/settings.json.tmp" && mv "$CRM/.claude/settings.json.tmp" "$CRM/.claude/settings.json"
+preview_link "$CRM"
+assert_eq "with every matcher taken by a foreign hook the preview adds no dispatcher, and writes nothing" "/no" "$PREVIEWED/$PREVIEW_WROTE"
+assert_contains "...but lists settings.json for the dispatchers it removes" "$LINK_OUT" "$UNWIRES"
+link_install "$CRM" --link --root "$ROOT" -y
+assert_eq "...as the run does, leaving the two foreign commands" "$FOREIGN_GUARD
+$FOREIGN_HANDOFF" "$(hook_commands "$CRM")"
+CRM_BEFORE="$(cksum <"$CRM/.claude/settings.json")"
+preview_link "$CRM"
+assert_not_contains "a consumer with only foreign hooks gets no settings.json line" "$LINK_OUT" "$CRM/.claude/settings.json"
+link_install "$CRM" --link --root "$ROOT" -y
+assert_eq "...and the run leaves that file alone" "$CRM_BEFORE" "$(cksum <"$CRM/.claude/settings.json")"
+jq --arg h "$FOREIGN_HANDOFF" '.hooks.SessionStart += [{matcher:"startup|resume",hooks:[{type:"command",command:$h}]}]' \
+    "$CRM-noguard/.claude/settings.json" >"$CRM-noguard/.claude/settings.json.tmp" && mv "$CRM-noguard/.claude/settings.json.tmp" "$CRM-noguard/.claude/settings.json"
+preview_link "$CRM-noguard" --no-guard
+assert_eq "the same holds for a foreign handoff with --no-guard: no dispatcher named, nothing written" "/no" "$PREVIEWED/$PREVIEW_WROTE"
+assert_contains "...and the removal is listed" "$LINK_OUT" "$UNWIRES"
+link_install "$CRM-noguard" --link --root "$ROOT" --no-guard -y
+assert_eq "...leaving the foreign handoff alone" "$FOREIGN_HANDOFF" "$(hook_commands "$CRM-noguard")"
+
+# A malformed entry can defeat the removal of the entries a link replaces. The
+# run then stops before it publishes anything, rather than wire a dispatcher
+# beside the command it replaces, and the preview says so.
+MALCOPY="$SCRATCH/malformed-copy"; new_target "$MALCOPY"; copy_install "$MALCOPY" -y
+MALLINK="$SCRATCH/malformed-link"; new_target "$MALLINK"; link_install "$MALLINK" --link --root "$ROOT" -y
+for mal in "$MALCOPY" "$MALLINK"; do
+    cp "$mal/.claude/settings.json" "$SCRATCH/malformed-good.json"
+    for edit in '.hooks.PreToolUse |= [{matcher:"Read",hooks:["bad"]}] + .' \
+                '.hooks.SessionStart |= [{matcher:"clear",hooks:["bad"]}] + .' \
+                '.hooks.PreToolUse[0].hooks += ["bad"]'; do
+        jq "$edit" "$SCRATCH/malformed-good.json" >"$mal/.claude/settings.json"
+        MAL_BEFORE="$(tree_fingerprint "$mal")"
+        preview_link "$mal"
+        assert_eq "${mal##*/}: the preview with $edit exits 0 and writes nothing" "no" "$PREVIEW_WROTE"
+        assert_contains "...and warns that the real run stops" "$LINK_OUT" "The real run stops there and writes nothing"
+        assert_not_contains "...listing no write" "$LINK_OUT" "Would write:"
+        link_install "$mal" --link --root "$ROOT" -y
+        assert_eq "...the run refuses" "1" "$LINK_RC"
+        assert_contains "...naming what the file must hold" "$LINK_OUT" "each with a list of hook objects"
+        assert_eq "...and changes nothing, so no command is wired twice" "$MAL_BEFORE" "$(tree_fingerprint "$mal")"
+    done
+    cp "$SCRATCH/malformed-good.json" "$mal/.claude/settings.json"
+    link_install "$mal" --link --root "$ROOT" -y
+    assert_eq "${mal##*/}: with the entry fixed the link wires three dispatchers and no other command" "0/3/3" \
+        "$LINK_RC/$(hook_commands "$mal" | grep -c .)/$(wired_count "$mal" "$ROOT/repo/stable/hooks/dispatch.sh")"
+done
+# With nothing to replace, the same entry is another author's and is left alone.
+MALFRESH="$SCRATCH/malformed-fresh"; new_target "$MALFRESH"; mkdir -p "$MALFRESH/.claude"
+echo '{"hooks":{"PreToolUse":[{"matcher":"Read","hooks":["bad"]}]}}' >"$MALFRESH/.claude/settings.json"
+preview_link "$MALFRESH"
+link_install "$MALFRESH" --link --root "$ROOT" -y
+assert_eq "a malformed entry that blocks no removal does not stop a fresh link" "0/Bash startup resume" "$LINK_RC/$(installed_dispatchers "$MALFRESH" "$ROOT/repo/stable/hooks/dispatch.sh")"
+assert_eq "...which wires what the preview named" "$PREVIEWED" "$(installed_dispatchers "$MALFRESH" "$ROOT/repo/stable/hooks/dispatch.sh")"
+
+# A settings path that is not a regular file is refused before it is opened: a
+# FIFO with no writer would block the reader forever.
+ODD="$SCRATCH/odd-settings"; new_target "$ODD"; mkdir -p "$ODD/.claude"
+mkfifo "$ODD/.claude/pipe"
+for kind in fifo link-to-fifo dangling-link directory; do
+    rm -rf "$ODD/.claude/settings.json"
+    case "$kind" in
+        fifo) mkfifo "$ODD/.claude/settings.json" ;;
+        link-to-fifo) ln -s pipe "$ODD/.claude/settings.json" ;;
+        dangling-link) ln -s missing "$ODD/.claude/settings.json" ;;
+        directory) mkdir "$ODD/.claude/settings.json" ;;
+    esac
+    ODD_FIFO="$ODD/.claude/pipe"; if [[ "$kind" == fifo ]]; then ODD_FIFO="$ODD/.claude/settings.json"; fi
+    bounded_link "$ODD_FIFO" "$ODD" --link --root "$ROOT" --dry-run
+    assert_eq "the preview over a $kind at settings.json returns with exit 0" "0" "$LINK_RC"
+    assert_contains "...warning that the real run stops" "$LINK_OUT" "The real run stops there and writes nothing"
+    assert_not_contains "...and listing no write" "$LINK_OUT" "Would write:"
+    bounded_link "$ODD_FIFO" "$ODD" --link --root "$ROOT" -y
+    assert_eq "...and the run refuses it" "1" "$LINK_RC"
+    assert_contains "...saying why" "$LINK_OUT" "is not a regular file or a link to one"
+    if [[ ! -e "$ODD/.repo/install-metadata.json" && ! -L "$ODD/.claude/skills/repo" ]]; then
+        ok "...publishing neither metadata nor links"
+    else no "...publishing neither metadata nor links"; fi
+done
+rm -rf "$ODD/.claude/settings.json"
+echo '{"model":"kept"}' >"$ODD/.claude/shared.json"; ln -s shared.json "$ODD/.claude/settings.json"
+preview_link "$ODD"
+assert_eq "a link to a regular file previews as usual and writes nothing" "Bash startup resume/no" "$PREVIEWED/$PREVIEW_WROTE"
+link_install "$ODD" --link --root "$ROOT" -y
+assert_eq "...and the run wires those dispatchers, keeping the other settings" "$PREVIEWED/kept" \
+    "$(installed_dispatchers "$ODD" "$ROOT/repo/stable/hooks/dispatch.sh")/$(jq -r .model "$ODD/.claude/settings.json")"
 
 COPY_EXTRAS="$SCRATCH/copy-extras"; new_target "$COPY_EXTRAS"; copy_install "$COPY_EXTRAS"
 mkdir -p "$COPY_EXTRAS/.agents/skills/repo/references"
