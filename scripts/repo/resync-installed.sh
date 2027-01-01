@@ -1130,9 +1130,15 @@ resync_ignore_warn_dead_pins
 # would otherwise mask.
 # ---------------------------------------------------------------------------
 if [[ "$GITIGNORE_CHECK_AVAILABLE" == true ]]; then
-  GITIGNORE_SWEEP_DIRS=("$SKILL_ROOT" "$TARGET/.claude/commands/repo")
-  [[ -n "$CODEX_ROOT" ]] && GITIGNORE_SWEEP_DIRS+=("$CODEX_ROOT")
-  warn_gitignored_payload "$TARGET" "${GITIGNORE_SWEEP_DIRS[@]}"
+  if [[ "$DEV_INSTALL" != true ]] && declare -F run_gitignore_sweep >/dev/null; then
+    run_gitignore_sweep "$TARGET" "$CODEX_MANAGED"
+  else
+    # Keep the original sweep for older sources and dev installs, where
+    # install.sh deliberately ignores the per-command skills.
+    GITIGNORE_SWEEP_DIRS=("$SKILL_ROOT" "$TARGET/.claude/commands/repo")
+    [[ -n "$CODEX_ROOT" ]] && GITIGNORE_SWEEP_DIRS+=("$CODEX_ROOT")
+    warn_gitignored_payload "$TARGET" "${GITIGNORE_SWEEP_DIRS[@]}"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

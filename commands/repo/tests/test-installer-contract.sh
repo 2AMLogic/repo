@@ -474,6 +474,36 @@ else
     C9_OK=false
 fi
 
+# A command skill shares its directory with local files. Only its generated
+# SKILL.md belongs to the package. The unmarked tidy skill belongs to the user.
+C9_COMMANDS="$SCRATCH/c9-commands"; new_target "$C9_COMMANDS"
+mkdir -p "$C9_COMMANDS/.agents/skills/repo-help" "$C9_COMMANDS/.agents/skills/repo-tidy"
+echo "local note" >"$C9_COMMANDS/.agents/skills/repo-help/note.md"
+echo "local skill" >"$C9_COMMANDS/.agents/skills/repo-tidy/SKILL.md"
+cat >"$C9_COMMANDS/.gitignore" <<'EOF'
+.agents/skills/repo-help/SKILL.md
+.agents/skills/repo-help/note.md
+.agents/skills/repo-tidy/SKILL.md
+EOF
+
+check_c9_command_sweep() {
+    local label="$1" out rc hits help=".agents/skills/repo-help/SKILL.md"
+    shift
+    out="$( cd "$C9_COMMANDS" && HOME="$FAKE_HOME" bash "$@" 2>&1 </dev/null )"
+    rc=$?
+    # Progress and ownership messages also name skills. Only count C9 lines.
+    hits="$(grep -F '  <- ' <<<"$out")"
+    if [[ "$rc" -eq 0 && "$hits" == *"$help  <- .gitignore:1:$help"* && "$hits" != *$'\n'* ]]; then
+        ok "$label warns only about the generated help skill and names its ignore rule"
+    else
+        no "$label should report just the help skill and its ignore rule" "exit $rc: $out"
+        C9_OK=false
+    fi
+}
+check_c9_command_sweep "install" "$REPO_ROOT/install.sh" -y --skills=help,tidy
+check_c9_command_sweep "resync preview" .claude/skills/repo/scripts/resync-installed.sh --dry-run
+check_c9_command_sweep "resync apply" .claude/skills/repo/scripts/resync-installed.sh
+
 # repo#425 — a gitignored *runtime* file under the tool root (guard-hook logs,
 # not installer payload) must never trigger the C9 warning. Unlike the C6
 # sidecar case above, this file is not written by the installer at all: it is
