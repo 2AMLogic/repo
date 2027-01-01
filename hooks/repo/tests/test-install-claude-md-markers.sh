@@ -494,6 +494,31 @@ assert_contains "guard uninstall: warning names the file" "$OUT11" "$T11/CLAUDE.
 assert_not_contains "guard uninstall: never claims removal" "$OUT11" "Removed REPO-SKILLS block from CLAUDE.md"
 assert_eq       "guard uninstall: CLAUDE.md untouched" "$BEFORE11" "$(slurp "$T11/CLAUDE.md")"
 
+# A NUL byte (repo#1698). Bash cannot hold one, and the library used to read
+# the file through `$(cat …)`, which drops them: an install wrote the file back
+# a byte short and reported success. `slurp` drops the byte the same way, so
+# every check here compares the files themselves.
+TN="$(new_target guard-nul)"
+printf 'Project notes.\n\n<!-- BEGIN REPO-SKILLS -->\nOLD body\n<!-- END REPO-SKILLS -->\n\nA\0B\n' > "$TN/CLAUDE.md"
+cp "$TN/CLAUDE.md" "$SCRATCH/expected-guard-nul"
+
+OUTN="$(bash "$INSTALL_SH" -y "$TN" 2>&1)"; RCN=$?
+assert_eq          "guard NUL: install exits non-zero" "1" "$RCN"
+assert_contains    "guard NUL: names the file and the byte" "$OUTN" "$TN/CLAUDE.md contains a NUL byte"
+assert_not_contains "guard NUL: never claims success" "$OUTN" "Updated REPO-SKILLS block in CLAUDE.md"
+assert_bytes       "guard NUL: CLAUDE.md byte-identical" "$TN/CLAUDE.md" "$SCRATCH/expected-guard-nul"
+
+TN2="$(new_target guard-nul-uninstall)"
+fake_installed "$TN2"
+printf 'Project notes.\n\n<!-- BEGIN REPO-SKILLS -->\nOLD body\0\n<!-- END REPO-SKILLS -->\n\nOutro.\n' > "$TN2/CLAUDE.md"
+cp "$TN2/CLAUDE.md" "$SCRATCH/expected-guard-nul-uninstall"
+
+OUTN2="$(bash "$UNINSTALL_SH" -y "$TN2" 2>&1)"; RCN2=$?
+assert_eq          "guard NUL uninstall: exits 0 (removal skipped, not fatal)" "0" "$RCN2"
+assert_contains    "guard NUL uninstall: warning names the file and the byte" "$OUTN2" "CLAUDE.md contains a NUL byte"
+assert_not_contains "guard NUL uninstall: never claims removal" "$OUTN2" "Removed REPO-SKILLS block from CLAUDE.md"
+assert_bytes       "guard NUL uninstall: CLAUDE.md byte-identical" "$TN2/CLAUDE.md" "$SCRATCH/expected-guard-nul-uninstall"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- install.sh update path: CLAUDE.md is a symlink to AGENTS.md (2AMLogic/2am#4508) --"
@@ -595,6 +620,61 @@ assert_eq "mode: removal from a plain file succeeds" "0|" "$RM2"
 assert_eq "mode: plain file keeps 0664" "-rw-rw-r--" "$(mode_of "$TM/PLAIN.md")"
 LEFT="$(find "$TM" -name '.*.md.*' -print)"
 assert_eq "mode: no temporary file is left next to the target" "" "$LEFT"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- claude_md_block_rewrite: a file it cannot hold intact is refused, never written short (repo#1698) --"
+
+# The NUL byte is refused wherever it sits, and the file is left byte-identical.
+TLN="$(new_target lib-nul)"
+printf 'A\0B\n\n<!-- BEGIN REPO-SKILLS -->\nOLD body\n<!-- END REPO-SKILLS -->\n' > "$TLN/before.md"
+printf '<!-- BEGIN REPO-SKILLS -->\nOLD\0body\n<!-- END REPO-SKILLS -->\n' > "$TLN/inside.md"
+printf '<!-- BEGIN REPO-SKILLS -->\nOLD body\n<!-- END REPO-SKILLS -->\nA\0B\n' > "$TLN/after.md"
+for where in before inside after; do
+    cp "$TLN/$where.md" "$SCRATCH/expected-lib-nul-$where"
+    RWN="$(lib_rewrite "$TLN/$where.md" "$BLOCKFILE")"
+    assert_eq       "lib NUL $where: rewrite refuses (rc 1)" "1" "${RWN%%|*}"
+    assert_contains "lib NUL $where: error names the byte" "${RWN#*|}" "contains a NUL byte"
+    assert_bytes    "lib NUL $where: the file is byte-identical" "$TLN/$where.md" "$SCRATCH/expected-lib-nul-$where"
+done
+
+# The replacement block is read the same way: a NUL there is an error, not an
+# empty body that quietly removes the block instead of replacing it.
+NULBLOCK="$SCRATCH/nul-block.md"
+printf '<!-- BEGIN REPO-SKILLS -->\nNEW\0body\n<!-- END REPO-SKILLS -->\n' > "$NULBLOCK"
+make_marked "$TLN/block.md"
+cp "$TLN/block.md" "$SCRATCH/expected-lib-nul-block"
+RWB="$(lib_rewrite "$TLN/block.md" "$NULBLOCK")"
+assert_eq       "lib NUL block file: rewrite refuses (rc 1)" "1" "${RWB%%|*}"
+assert_contains "lib NUL block file: error names the block file" "${RWB#*|}" "nul-block.md contains a NUL byte"
+assert_bytes    "lib NUL block file: the target is byte-identical" "$TLN/block.md" "$SCRATCH/expected-lib-nul-block"
+
+# The file is read once, with the `read` builtin, and the rewrite slices that
+# text. A second read through `cat` used to lose the notes around the block
+# whenever it failed. With a `cat` that refuses everything on PATH, both the
+# replacement and the removal still go through byte for byte.
+FAKEBIN="$SCRATCH/no-cat"
+mkdir -p "$FAKEBIN"
+printf '#!/usr/bin/env bash\necho "cat: refusing $*" >&2\nexit 1\n' > "$FAKEBIN/cat"
+chmod +x "$FAKEBIN/cat"
+make_marked "$TLN/replace.md"
+printf 'Intro.\n\n<!-- BEGIN REPO-SKILLS -->\nNEW body\n<!-- END REPO-SKILLS -->\n\nOutro.\n' > "$SCRATCH/expected-lib-replace"
+RWR="$(PATH="$FAKEBIN:$PATH" lib_rewrite "$TLN/replace.md" "$BLOCKFILE")"
+assert_eq    "no cat: replacement through a failing cat succeeds" "0|" "$RWR"
+assert_bytes "no cat: notes on both sides of the block survive" "$TLN/replace.md" "$SCRATCH/expected-lib-replace"
+make_marked "$TLN/remove.md"
+printf 'Intro.\n\n\nOutro.\n' > "$SCRATCH/expected-lib-remove"
+RWM="$(PATH="$FAKEBIN:$PATH" lib_rewrite "$TLN/remove.md")"
+assert_eq    "no cat: removal through a failing cat succeeds" "0|" "$RWM"
+assert_bytes "no cat: notes on both sides of the block survive" "$TLN/remove.md" "$SCRATCH/expected-lib-remove"
+
+# The count runs over the whole text now and still counts occurrences rather
+# than matching lines: two END markers sharing a line are two, as before.
+TDA="$(new_target lib-adjacent-count)"
+printf '<!-- BEGIN REPO-SKILLS --><!-- END REPO-SKILLS --><!-- END REPO-SKILLS -->\n' > "$TDA/one.md"
+RDA="$(lib_rewrite "$TDA/one.md" "$BLOCKFILE")"
+assert_eq       "adjacent count: two END markers on one line are refused" "1" "${RDA%%|*}"
+assert_contains "adjacent count: the count is two, not one matching line" "${RDA#*|}" "found 2 occurrences"
 
 # ---------------------------------------------------------------------------
 echo ""

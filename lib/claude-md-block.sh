@@ -28,7 +28,8 @@
 #
 # Contract:
 #   claude_md_block_validate <file> <begin> <end>
-#       0 -> the marker boundaries resolve unambiguously
+#       0 -> the marker boundaries resolve unambiguously; the file's exact
+#            bytes are left in _CLAUDE_MD_SLURPED
 #       1 -> CLAUDE_MD_BLOCK_ERROR holds a human-readable reason; do not rewrite
 #
 #   claude_md_block_rewrite <file> <begin> <end> [block-file]
@@ -38,6 +39,11 @@
 #       On failure returns 1 with CLAUDE_MD_BLOCK_ERROR set, having left <file>
 #       byte-for-byte untouched. Callers decide how to report and whether to
 #       abort (install.sh errors out; uninstall.sh warns and skips).
+#
+# The file is read exactly once, by claude_md_block_validate, and the rewrite
+# slices that same text. A file Bash cannot hold intact — one with a NUL byte
+# — is refused rather than written back a byte short, and so is a file that
+# could not be read in full (repo#1698).
 
 # Set by the functions below; read by callers after a non-zero return. (These
 # are the file's public output channel, so shellcheck's unused-variable warning
@@ -53,32 +59,44 @@ _CLAUDE_MD_LEGACY_OWNER="rjwalters"
 _CLAUDE_MD_LEGACY_LINK="[Repo Skills](https://github.com/${_CLAUDE_MD_LEGACY_OWNER}/repo)"
 _CLAUDE_MD_CURRENT_LINK="[Repo Skills](https://github.com/2AMLogic/repo)"
 
-# Count non-overlapping occurrences of a fixed substring in a file. Markers
-# cannot span lines, so counting per line is exact — and unlike `grep -c` this
-# counts occurrences rather than matching lines, which matters precisely in the
-# adjacency case where two markers share one line.
-_claude_md_count() {  # <file> <needle> -> count on stdout
-  awk -v needle="$2" '
-    {
-      s = $0
-      while ((i = index(s, needle)) > 0) {
-        n++
-        s = substr(s, i + length(needle))
-      }
-    }
-    END { print n + 0 }
-  ' "$1"
+# Count non-overlapping occurrences of a fixed substring in text already read,
+# so the count, the order check and the rewrite all see the same bytes. Markers
+# cannot span lines, so counting across the whole text is exact — and unlike
+# `grep -c` this counts occurrences rather than matching lines, which matters
+# precisely in the adjacency case where two markers share one line.
+#
+# Call it inside `$(...)`: it sets LC_ALL=C so the lengths are bytes (a UTF-8
+# locale makes bash's substitution scan much slower), and the subshell keeps
+# that setting off the caller.
+_claude_md_count() {  # <text> <needle> -> count on stdout
+  local LC_ALL=C text="$1" needle="$2" rest
+  if [[ -z "$needle" ]]; then printf '0'; return 0; fi
+  rest="${text//"$needle"/}"
+  printf '%s' "$(( (${#text} - ${#rest}) / ${#needle} ))"
 }
 
-# Read a whole file into the global _CLAUDE_MD_SLURPED, preserving trailing
-# newlines exactly. The sentinel byte defeats command substitution's
-# trailing-newline stripping; the result is returned via a variable rather than
-# stdout so a caller's own `$(...)` cannot strip it right back off.
+# Read a whole file into the global _CLAUDE_MD_SLURPED, trailing newlines
+# included. A Bash variable cannot hold a NUL, so NUL is the delimiter: a read
+# that stops there found one, and the file is refused instead of losing the
+# byte. Only a read that reached EOF (status 1) holds the whole file, and cmp
+# confirms those bytes — a read cut short would otherwise look exactly like a
+# shorter file — as lib/gitignore-rules.sh does. Command substitution is no
+# substitute: it drops NUL bytes, and a sentinel appended after a failed read
+# masks the failure (repo#1698).
 _CLAUDE_MD_SLURPED=""
-_claude_md_slurp() {  # <file> -> sets _CLAUDE_MD_SLURPED
-  local content
-  content="$(cat "$1"; printf 'X')"
-  _CLAUDE_MD_SLURPED="${content%X}"
+_claude_md_slurp() {  # <file> -> sets _CLAUDE_MD_SLURPED; 1 = CLAUDE_MD_BLOCK_ERROR set
+  local rc=0
+  _CLAUDE_MD_SLURPED=""
+  IFS= read -r -d '' _CLAUDE_MD_SLURPED <"$1" || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    CLAUDE_MD_BLOCK_ERROR="$1 contains a NUL byte, which a rewrite cannot preserve; remove it by hand and re-run"
+    return 1
+  fi
+  if [[ $rc -ne 1 ]] || ! cmp -s "$1" <(printf '%s' "$_CLAUDE_MD_SLURPED"); then
+    CLAUDE_MD_BLOCK_ERROR="could not read $1 in full"
+    return 1
+  fi
+  return 0
 }
 
 claude_md_block_validate() {  # <file> <begin> <end>
@@ -90,8 +108,15 @@ claude_md_block_validate() {  # <file> <begin> <end>
     return 1
   fi
 
-  n_begin="$(_claude_md_count "$file" "$begin")"
-  n_end="$(_claude_md_count "$file" "$end")"
+  # The one read of the file. claude_md_block_rewrite slices
+  # _CLAUDE_MD_SLURPED rather than reading again: a second read that failed
+  # used to pass for an empty file, and the rewrite then wrote back only the
+  # replacement block, dropping the consumer's notes on both sides of it.
+  _claude_md_slurp "$file" || return 1
+  content="$_CLAUDE_MD_SLURPED"
+
+  n_begin="$(_claude_md_count "$content" "$begin")"
+  n_end="$(_claude_md_count "$content" "$end")"
 
   if [[ "$n_begin" -ne 1 ]]; then
     CLAUDE_MD_BLOCK_ERROR="found $n_begin occurrences of '$begin' (expected exactly 1)"
@@ -102,8 +127,6 @@ claude_md_block_validate() {  # <file> <begin> <end>
     return 1
   fi
 
-  _claude_md_slurp "$file"
-  content="$_CLAUDE_MD_SLURPED"
   prefix="${content%%"$begin"*}"
   if [[ "$prefix" == *"$end"* ]]; then
     CLAUDE_MD_BLOCK_ERROR="'$end' appears before '$begin' (markers are out of order)"
@@ -141,11 +164,11 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
   done
   claude_md_block_validate "$file" "$begin" "$end" || return 1
 
-  _claude_md_slurp "$file"
-  content="$_CLAUDE_MD_SLURPED"
   # Everything before the begin marker, and everything after the end marker.
   # Anything sharing those physical lines with a marker lands in one of these
   # two halves and survives verbatim — that is the whole point of the fix.
+  # Both halves are cut from the text validate read, never from a second read.
+  content="$_CLAUDE_MD_SLURPED"
   prefix="${content%%"$begin"*}"
   suffix="${content#*"$end"}"
 
@@ -156,8 +179,9 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
     fi
     # The block file is newline-terminated; the span it replaces ends at the end
     # marker itself, so drop that one trailing newline to avoid inserting a line
-    # break the original layout did not have.
-    _claude_md_slurp "$block"
+    # break the original layout did not have. A block file that could not be
+    # read is an error, not an empty body that silently removes the block.
+    _claude_md_slurp "$block" || return 1
     body="${_CLAUDE_MD_SLURPED%$'\n'}"
     # A pre-move consumer script renders the block with its own embedded
     # owner (it updates itself only after this sourced file ran), so correct

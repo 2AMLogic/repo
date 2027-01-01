@@ -44,6 +44,9 @@ git_fixture_scrub_env
 # assert_file and listing_diff are specific to this suite (not part of the
 # shared set).
 assert_file() { if [[ -f "$2" ]]; then ok "$1"; else no "$1" "no such file: $2"; fi; }
+# assert_bytes <label> <actual-file> <expected-file> — byte-exact comparison:
+# `$(cat …)` strips trailing newlines and NUL bytes alike.
+assert_bytes() { if cmp -s "$2" "$3"; then ok "$1"; else no "$1" "$(diff -u "$3" "$2" 2>&1 | head -25)"; fi; }
 # listing_diff <names-a> <names-b> — the names A holds that B lacks, blank
 # lines dropped, sorted: the one-sided remainder of a failed set comparison.
 listing_diff() {
@@ -1159,6 +1162,28 @@ assert_eq "an unresolvable marker layout fails the whole run (loud, not partial)
 assert_contains "the failure names CLAUDE.md" "$RS_OUT" "CLAUDE.md"
 assert_contains "the failure explains the ambiguity rather than guessing" "$RS_OUT" "expected exactly 1"
 assert_eq "CLAUDE.md is left byte-identical on refusal" "$BADMARKER_BEFORE" "$(cat "$BADMARKER_TGT/CLAUDE.md")"
+
+# Edge case (b2): a NUL byte in CLAUDE.md (repo#1698). Bash cannot hold the
+# file intact, so resync refuses the restamp rather than write it back a byte
+# short. The version token is stale, so the only reason nothing changes is the
+# refusal — in preview and in apply alike.
+NUL_TGT="$SCRATCH/claude-md-nul"
+new_target "$NUL_TGT"
+do_install "$CSRC" "$NUL_TGT"
+printf 'consumer note\0\n' >>"$NUL_TGT/CLAUDE.md"
+cp "$NUL_TGT/CLAUDE.md" "$SCRATCH/claude-md-nul-expected"
+echo "6.0.0" >"$CSRC/VERSION"
+run_resync "$NUL_TGT" --dry-run
+assert_eq "a NUL byte in CLAUDE.md fails the preview (loud, not partial)" "1" "$RS_RC"
+assert_contains "the refused preview names CLAUDE.md" "$RS_OUT" "CLAUDE.md"
+assert_contains "the refused preview names the NUL byte rather than guessing" "$RS_OUT" "contains a NUL byte"
+assert_not_contains "the refused preview never offers to sync CLAUDE.md" "$RS_OUT" "would sync CLAUDE.md"
+assert_bytes "CLAUDE.md is byte-identical after the refused preview" "$NUL_TGT/CLAUDE.md" "$SCRATCH/claude-md-nul-expected"
+run_resync "$NUL_TGT"
+assert_eq "a NUL byte in CLAUDE.md fails apply" "1" "$RS_RC"
+assert_contains "the refused apply names the NUL byte" "$RS_OUT" "contains a NUL byte"
+assert_not_contains "the refused apply never claims a sync" "$RS_OUT" "synced    CLAUDE.md"
+assert_bytes "CLAUDE.md is byte-identical after the refused apply" "$NUL_TGT/CLAUDE.md" "$SCRATCH/claude-md-nul-expected"
 
 # Edge case (c): the commands destination is gitignored — mirrors install.sh's
 # own skip (a committed pointer to uncommitted command files is not wanted),
