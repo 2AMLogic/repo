@@ -18,26 +18,8 @@ SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 GUARD="$REPO_ROOT/hooks/repo/guard-destructive.sh"
 
-# Ambient guard-env neutralization (same hermeticity argument as
-# test-guard-destructive.sh's preamble): a dispatched agent's shell exports
-# these, and every no-env assertion here exercises the DEFAULT.
-for _guard_env_var in \
-    REPO_GUARD_READONLY_FASTPATH LOOM_GUARD_READONLY_FASTPATH \
-    REPO_GUARD_SQL LOOM_GUARD_SQL \
-    REPO_GUARD_CLOUD LOOM_GUARD_CLOUD \
-    REPO_GUARD_REVERSIBLE_GH LOOM_GUARD_REVERSIBLE_GH \
-    REPO_GUARD_DECISION_LOG LOOM_GUARD_DECISION_LOG \
-    REPO_GUARD_DECISION_LOG_FILE LOOM_GUARD_DECISION_LOG_FILE \
-    REPO_RM_SCOPE LOOM_RM_SCOPE \
-    REPO_FORCE_SCOPE LOOM_FORCE_SCOPE \
-    REPO_DEFAULT_BRANCH LOOM_DEFAULT_BRANCH \
-    REPO_GUARD_WORKTREE_ISOLATION LOOM_GUARD_WORKTREE_ISOLATION \
-    REPO_GUARD_PRIMARY_CHECKOUT_MUTATION LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION \
-    REPO_GUARD_GIT_READ_TREE LOOM_GUARD_GIT_READ_TREE \
-    LOOM_WORKTREE_ROOT LOOM_WORKTREE_PATH LOOM_WORKSPACE LOOM_ROLE LOOM_SWEEP_ID; do
-    unset "$_guard_env_var"
-done
-unset _guard_env_var
+# shellcheck source=lib/guard-destructive-env.sh
+. "$SCRIPT_DIR/lib/guard-destructive-env.sh"
 
 # Hermetic default cwd: a throwaway git repo with no config file, so every
 # toggle sits at its shipped default whatever this checkout's own config says.
