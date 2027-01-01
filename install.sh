@@ -2033,6 +2033,12 @@ done <<<"$_retired_output"
 # once, because it is the first install" would make the pin mean something
 # different on install than it means on resync, and a pin whose meaning depends
 # on which writer ran is the bug this list exists to fix (repo#511).
+#
+# The MODE of a pinned destination is the consumer's too (repo#1646): a payload
+# that must be executable passes `=rwx`, and install_file() sets the execute bit
+# itself, below the pin check, so no caller can chmod a path it just reported as
+# left alone. render+copy drops that bit, hence the re-set; on a dev symlink the
+# chmod follows the link to a source that already carries it.
 INSTALL_FILE_SKIPPED=false
 INSTALL_FILE_LINK_NOTED=false
 # Keep the old link usable until its replacement has been fully prepared.
@@ -2051,7 +2057,7 @@ replace_payload_link() (  # <source-abs> <dest-abs> <label> [mode]
   esac || error "could not replace the symlink $3 with a rendered copy"
 )
 
-install_file() {  # <source-abs> <dest-abs> <label> [mode for a staged replacement]
+install_file() {  # <source-abs> <dest-abs> <label> [=rwx for an executable payload]
   local rel="${2#"$TARGET"/}" _d
   INSTALL_FILE_SKIPPED=false
   # Copy mode must never write THROUGH a link: a symlinked parent between the
@@ -2085,6 +2091,9 @@ install_file() {  # <source-abs> <dest-abs> <label> [mode for a staged replaceme
   else
     render <"$1" >"$2"
     assert_no_placeholders "$2" "$3"
+  fi
+  if [[ "${4:-}" == "=rwx" ]]; then
+    chmod +x "$2" 2>/dev/null || true
   fi
 }
 
@@ -2448,9 +2457,8 @@ fi
 # 3b. Destructive-command guard hook + settings.json wiring.
 # Colocated under the skill's own directory so uninstall's `rm -rf
 # .claude/skills/repo` removes the script for free; only the settings.json entry
-# needs explicit removal. render+copy drops the exec bit (the hook has no
-# template placeholders, so assert_no_placeholders passes), so re-set it; in dev
-# mode install_file symlinks and the chmod is a harmless no-op on the source.
+# needs explicit removal. `=rwx` has install_file() leave the copy executable
+# (the hook has no template placeholders, so assert_no_placeholders passes).
 #
 # Copying is gated on GUARD_HOOK_INSTALLED (computed above, before the metadata
 # write): when another guard is already wired, nothing in the target would ever
@@ -2461,7 +2469,6 @@ mkdir -p "$TARGET/.claude/skills/repo/hooks"
 if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
   install_file "$SOURCE_ROOT/hooks/repo/guard-destructive.sh" \
     "$TARGET/.claude/skills/repo/hooks/guard-destructive.sh" "hooks/repo/guard-destructive.sh" =rwx
-  chmod +x "$TARGET/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null || true
   success_installed ".claude/skills/repo/hooks/guard-destructive.sh"
   merge_settings_hook
   if [[ "$GUARD_ENGINE_BIN" == true ]]; then
@@ -2497,54 +2504,47 @@ else
 fi
 
 # 3c. SessionStart handoff hook + settings.json wiring. Same colocation and
-# chmod rationale as the guard above. Wired unconditionally, like the guard:
+# `=rwx` rationale as the guard above. Wired unconditionally, like the guard:
 # both the script and its settings entry live entirely inside the target repo,
 # so there is nothing to gate behind a confirm and behaviour is identical with
 # and without --yes.
 for hook_rel in "$SESSIONSTART_HOOK_INSTALL_REL" "$AGY_BRIDGE_INSTALL_REL" "$AGY_HANDOFF_INSTALL_REL"; do
   hook_src="hooks/repo/${hook_rel##*/}"
   install_file "$SOURCE_ROOT/$hook_src" "$TARGET/$hook_rel" "$hook_src" =rwx
-  if [[ "$INSTALL_FILE_SKIPPED" != true ]]; then
-    chmod +x "$TARGET/$hook_rel" 2>/dev/null || true
-    success_installed "$hook_rel"
-  fi
+  success_installed "$hook_rel"
 done
 merge_settings_sessionstart_hook
 
 mkdir -p "$TARGET/.claude/skills/repo/scripts"
 
 # 3d-2. Fork-network sweep script for /repo:scrub --forks. Same colocation +
-# chmod rationale as the hooks above: SKILL.md, README.md, and
+# `=rwx` rationale as the hooks above: SKILL.md, README.md, and
 # commands/repo/scrub.md all document it as installed to
 # .claude/skills/repo/scripts/, so it must actually ship there (repo#298).
 install_file "$SOURCE_ROOT/scripts/repo/repo-scrub-forks.sh" \
   "$TARGET/.claude/skills/repo/scripts/repo-scrub-forks.sh" "scripts/repo/repo-scrub-forks.sh" =rwx
-chmod +x "$TARGET/.claude/skills/repo/scripts/repo-scrub-forks.sh" 2>/dev/null || true
 success_installed ".claude/skills/repo/scripts/repo-scrub-forks.sh"
 
 # Organization-policy deployment runs from a client without a source checkout.
 install_file "$SOURCE_ROOT/scripts/repo/repo-org-policy.py" \
   "$TARGET/.claude/skills/repo/scripts/repo-org-policy.py" "scripts/repo/repo-org-policy.py" =rwx
-chmod +x "$TARGET/.claude/skills/repo/scripts/repo-org-policy.py" 2>/dev/null || true
 success_installed ".claude/skills/repo/scripts/repo-org-policy.py"
 
 # /repo:optimize-ci's deterministic half (workflow parsing, required-check
-# lookup, run-history evidence). Same colocation + chmod rationale as the
+# lookup, run-history evidence). Same colocation + `=rwx` rationale as the
 # helpers above: the command file invokes it from .claude/skills/repo/scripts/.
 install_file "$SOURCE_ROOT/scripts/repo/repo-optimize-ci.py" \
   "$TARGET/.claude/skills/repo/scripts/repo-optimize-ci.py" "scripts/repo/repo-optimize-ci.py" =rwx
-chmod +x "$TARGET/.claude/skills/repo/scripts/repo-optimize-ci.py" 2>/dev/null || true
 success_installed ".claude/skills/repo/scripts/repo-optimize-ci.py"
 
 # 3e. Consumer-side resync script — requirement C7 of INSTALLER-CONTRACT.md.
-# Same colocation + chmod rationale as the scripts above. This is what lets a
+# Same colocation + `=rwx` rationale as the scripts above. This is what lets a
 # consumer repo (or a fleet-wide driver such as 2am/scripts/fleet-resync.sh)
 # refresh the copied surfaces non-destructively without a full installer
 # invocation driven from outside. Installing it is what makes the consumer
 # self-sufficient, so it ships on every install, dev mode included.
 install_file "$SOURCE_ROOT/scripts/repo/resync-installed.sh" \
   "$TARGET/.claude/skills/repo/scripts/resync-installed.sh" "scripts/repo/resync-installed.sh" =rwx
-chmod +x "$TARGET/.claude/skills/repo/scripts/resync-installed.sh" 2>/dev/null || true
 success_installed ".claude/skills/repo/scripts/resync-installed.sh"
 
 # 3f. Codex-side skill surface (.agents/skills/repo/). Codex CLI discovers

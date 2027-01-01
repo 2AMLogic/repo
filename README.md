@@ -289,6 +289,9 @@ uninstall, so it still removes pinned paths — it just names them in the
 pre-removal preview first, so the operator can copy anything they want to keep.
 Every honored pin is reported; an entry that
 matches nothing is reported as a dead pin rather than silently doing nothing.
+A pin covers a file's permissions as well as its contents: neither writer sets
+a mode on a pinned path, so a pinned hook or helper script has to keep its own
+execute bit.
 Install bookkeeping (`install-metadata.json`, `.install-local.json`) is
 deliberately not pinnable — freezing the version stamp would make the consumer
 repo lie about what it has installed.
