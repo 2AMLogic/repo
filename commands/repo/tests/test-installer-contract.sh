@@ -312,6 +312,17 @@ assert_contains "clean-filter: staging runs the filter" "$(cat "$C4_FILTER/.git/
 touch -t 202401010000 "$C4_FILTER/$C4_SIDECAR_REL"
 check_ignore_preview "$C4_FILTER" --no-codex
 
+# Even check-ignore in a fresh repo can launch an external file monitor.
+# Keep the caller's Git config so the preview sees its global ignore rule.
+C4_MONITOR="$SCRATCH/file-monitor"; new_target "$C4_MONITOR"
+echo 'echo called >>.git/monitor.log' >"$C4_MONITOR/.git/monitor.sh"
+git -C "$C4_MONITOR" config core.fsmonitor 'sh .git/monitor.sh'
+echo '*.json' >"$SCRATCH/excludes"
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.excludesFile GIT_CONFIG_VALUE_0="$SCRATCH/excludes" \
+    check_ignore_preview "$C4_MONITOR"
+git -C "$C4_MONITOR" status --short >/dev/null 2>&1
+assert_contains "file-monitor: Git can run the monitor" "$(cat "$C4_MONITOR/.git/monitor.log")" "called"
+
 # The glob covers the sidecar only if Git can lock the real index and
 # untrack it. The installer still appends the literal rule on failure.
 for restriction in locked symlink-locked read-only; do

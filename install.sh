@@ -1871,7 +1871,7 @@ ROOT_IGNORE_UNRESOLVED=false
 # it will during apply. Ignore probes still need the target's working files.
 target_git() {
   if [[ -n "$PREVIEW_DIR" ]]; then
-    GIT_INDEX_FILE="$PREVIEW_DIR/index" git -C "$TARGET" -c core.fsmonitor=false "$@"
+    GIT_INDEX_FILE="$PREVIEW_DIR/index" git -C "$TARGET" "$@"
   else
     git -C "$TARGET" "$@"
   fi
@@ -2024,6 +2024,15 @@ fi
 echo ""
 
 if [[ "$DRY_RUN" == true ]]; then
+  # Even check-ignore can launch the consumer's filesystem monitor before
+  # an index exists. Disable it for every probe in this plan, appending to
+  # any Git config the caller supplied (for example, core.excludesFile).
+  _git_config_count="${GIT_CONFIG_COUNT:-0}"
+  if [[ "$_git_config_count" =~ ^[0-9]+$ ]]; then
+    _slot=$((10#$_git_config_count))
+    export "GIT_CONFIG_KEY_$_slot=core.fsmonitor" "GIT_CONFIG_VALUE_$_slot=false"
+    export GIT_CONFIG_COUNT=$((_slot + 1))
+  fi
   [[ "$DEV" == true ]] && echo "Dev mode: files below are symlinks into $SOURCE_ROOT"
   echo "Template identity: {{REPO_OWNER}}=$REPO_OWNER {{REPO_NAME}}=$REPO_NAME"
   echo "Would write:"
