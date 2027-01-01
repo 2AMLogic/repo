@@ -767,6 +767,54 @@ assert_bytes    "nocasematch: uninstall leaves CLAUDE.md byte-identical" "$TNC/C
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- claude_md_block_rewrite: a marker count that fails is refused, never read as zero --"
+
+# The counter runs in a subshell, which can die (out of memory, no process left
+# to fork) before it prints. Nothing printed used to compare equal to zero, so
+# the order check passed on reversed markers and the rewrite wrote the text
+# between them twice. Each case fails one of the three counts; `order-silent`
+# prints nothing but reports success.
+TCF="$(new_target count-fails)"
+REVERSED="$SCRATCH/expected-count-fails"
+printf 'Intro\n<!-- END REPO-SKILLS -->\nMIDDLE NOTE\n<!-- BEGIN REPO-SKILLS -->\nOutro\n' > "$REVERSED"
+rewrite_with_failing_count() {  # <begin|end|order|order-silent> <file> [block-file]
+    (
+        # shellcheck source=/dev/null
+        source "$REPO_ROOT/lib/claude-md-block.sh"
+        eval "real$(declare -f _claude_md_count)"
+        FAILING="$1"
+        # shellcheck disable=SC2317  # called by the sourced library
+        _claude_md_count() {
+            local which=order
+            if [[ "$2" == *BEGIN* ]]; then which=begin
+            elif [[ "$1" == *"<!-- BEGIN REPO-SKILLS -->"* ]]; then which=end; fi
+            [[ "$FAILING" == "$which-silent" ]] && return 0
+            [[ "$FAILING" == "$which" ]] && return 1
+            real_claude_md_count "$@"
+        }
+        claude_md_block_rewrite "$2" "<!-- BEGIN REPO-SKILLS -->" "<!-- END REPO-SKILLS -->" "${3:-}"
+        printf '%s|%s' "$?" "$CLAUDE_MD_BLOCK_ERROR"
+    )
+}
+for which in begin end order order-silent; do
+    for op in replace remove; do
+        cp "$REVERSED" "$TCF/$which-$op.md"
+        blk=""; [[ "$op" == replace ]] && blk="$BLOCKFILE"
+        RCF="$(rewrite_with_failing_count "$which" "$TCF/$which-$op.md" "$blk")"
+        assert_eq    "failed $which count, $op: rewrite refuses (rc 1)" "1" "${RCF%%|*}"
+        assert_bytes "failed $which count, $op: the file is byte-identical" "$TCF/$which-$op.md" "$REVERSED"
+        [[ "$which" == order-silent ]] && continue
+        assert_contains "failed $which count, $op: error says the count failed" "${RCF#*|}" "could not count the markers"
+    done
+done
+# With no count failing, the same wrapper reports the real problem, so the cases
+# above are refused for the failure and not by the wrapper itself.
+cp "$REVERSED" "$TCF/none.md"
+RCF="$(rewrite_with_failing_count none "$TCF/none.md" "$BLOCKFILE")"
+assert_contains "no failed count: reversed markers are named as such" "$RCF" "markers are out of order"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "-- claude_md_block_rewrite: legacy Repo Skills link in the block body (#870) --"
 
 # A pre-move consumer script renders the replacement block with the old owner

@@ -107,7 +107,7 @@ _claude_md_slurp() {  # <file> -> sets _CLAUDE_MD_SLURPED; 1 = CLAUDE_MD_BLOCK_E
 }
 
 claude_md_block_validate() {  # <file> <begin> <end>
-  local file="$1" begin="$2" end="$3" n_begin n_end content prefix
+  local file="$1" begin="$2" end="$3" n_begin n_end n_early content prefix
   CLAUDE_MD_BLOCK_ERROR=""
 
   if [[ ! -f "$file" ]]; then
@@ -122,20 +122,27 @@ claude_md_block_validate() {  # <file> <begin> <end>
   _claude_md_slurp "$file" || return 1
   content="$_CLAUDE_MD_SLURPED"
 
-  n_begin="$(_claude_md_count "$content" "$begin")"
-  n_end="$(_claude_md_count "$content" "$end")"
+  # A count whose subshell failed prints nothing, and a numeric test reads
+  # nothing as zero, which is the answer the order check wants: reversed markers
+  # then passed, and the overlapping slices wrote the text between them twice.
+  # So every count must succeed, and is compared as a string.
+  prefix="${content%%"$begin"*}"
+  if ! n_begin="$(_claude_md_count "$content" "$begin")" ||
+     ! n_end="$(_claude_md_count "$content" "$end")" ||
+     ! n_early="$(_claude_md_count "$prefix" "$end")"; then
+    CLAUDE_MD_BLOCK_ERROR="could not count the markers in $file"
+    return 1
+  fi
 
-  if [[ "$n_begin" -ne 1 ]]; then
+  if [[ "$n_begin" != 1 ]]; then
     CLAUDE_MD_BLOCK_ERROR="found $n_begin occurrences of '$begin' (expected exactly 1)"
     return 1
   fi
-  if [[ "$n_end" -ne 1 ]]; then
+  if [[ "$n_end" != 1 ]]; then
     CLAUDE_MD_BLOCK_ERROR="found $n_end occurrences of '$end' (expected exactly 1)"
     return 1
   fi
-
-  prefix="${content%%"$begin"*}"
-  if [[ "$(_claude_md_count "$prefix" "$end")" -ne 0 ]]; then
+  if [[ "$n_early" != 0 ]]; then
     CLAUDE_MD_BLOCK_ERROR="'$end' appears before '$begin' (markers are out of order)"
     return 1
   fi
