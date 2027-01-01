@@ -422,6 +422,40 @@ assert_contains "no guide is counted as written through the directory link" \
     "$INSTALL_OUT" "Installed 0 reference guides into $CODEX_REFS/"
 assert_eq "nothing was written through the directory link (all pinned)" "" "$(ls -A "$OUTSIDE_ALL")"
 
+# A link ABOVE the skill directory is the consumer's own layout, not a linked
+# install: every other Codex file is written through it, so the guides must be
+# too. Refusing there stopped the install between SKILL.md and the metadata.
+for link_rel in .agents .agents/skills; do
+    for pinned in no yes; do
+        case_label="$link_rel linked, references pinned: $pinned"
+        ABOVE="$SCRATCH/codex-above-${link_rel//\//-}-$pinned"
+        new_target "$ABOVE"
+        mkdir -p "$ABOVE/shared-agents" "$(dirname "$ABOVE/$link_rel")"
+        ln -s "$ABOVE/shared-agents" "$ABOVE/$link_rel"
+        want_guides="$N_REFS"
+        if [[ "$pinned" == yes ]]; then
+            mkdir -p "$ABOVE/.repo"
+            printf '%s\n' "$CODEX_REFS/" >"$ABOVE/.repo/resync-ignore"
+            want_guides=0
+        fi
+        # Twice: the first run creates the files the second one writes over.
+        for run in first second; do
+            run_install "$SRC3" "$ABOVE"
+            assert_eq "the $run install exits 0 ($case_label)" "0" "$INSTALL_RC"
+            assert_contains "the $run install writes $want_guides guides ($case_label)" \
+                "$INSTALL_OUT" "Installed $want_guides reference guides into $CODEX_REFS/"
+        done
+        assert_eq "the guides on disk match the count ($case_label)" "$want_guides" \
+            "$(ls "$ABOVE/$CODEX_REFS" | wc -l | tr -d ' ')"
+        assert_eq "the link is left alone ($case_label)" "$ABOVE/shared-agents" "$(readlink "$ABOVE/$link_rel")"
+        if [[ -f "$ABOVE/.agents/skills/repo/install-metadata.json" && -f "$ABOVE/.agents/skills/repo-help/SKILL.md" ]]; then
+            ok "the rest of the Codex surface is installed ($case_label)"
+        else
+            no "the rest of the Codex surface is installed ($case_label)"
+        fi
+    done
+done
+
 # An ordinary pin on the Codex surface: the helper handles it, and the pinned
 # guide is not counted as written.
 PIN_ORD="$SCRATCH/codex-pin-ordinary"

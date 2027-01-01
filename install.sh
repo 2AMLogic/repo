@@ -2035,6 +2035,10 @@ done <<<"$_retired_output"
 # on which writer ran is the bug this list exists to fix (repo#511).
 INSTALL_FILE_SKIPPED=false
 INSTALL_FILE_LINK_NOTED=false
+# Where install_file() stops looking for a symlinked parent. A caller whose
+# payload sits in a directory the consumer may reach through a link of its own
+# narrows this for that call.
+INSTALL_FILE_ROOT="$TARGET"
 # Keep the old link usable until its replacement has been fully prepared.
 replace_payload_link() (  # <source-abs> <dest-abs> <label> [mode]
   local staged
@@ -2055,9 +2059,9 @@ install_file() {  # <source-abs> <dest-abs> <label> [mode for a staged replaceme
   local rel="${2#"$TARGET"/}" _d
   INSTALL_FILE_SKIPPED=false
   # Copy mode must never write THROUGH a link: a symlinked parent between the
-  # target and the destination leads into a shared version tree (L1, L4).
+  # root and the destination leads into a shared version tree (L1, L4).
   _d="$(dirname "$2")"
-  while [[ "$_d" != "$TARGET" && "$_d" == "$TARGET"/* ]]; do
+  while [[ "$_d" != "$INSTALL_FILE_ROOT" && "$_d" == "$TARGET"/* ]]; do
     if [[ -L "$_d" ]]; then
       error "refusing to write $rel: ${_d#"$TARGET"/} is a symlink (a linked install?). Writing through it would modify the shared link-root tree. Remove the link or re-run so the linked-to-copy switch can."
     fi
@@ -2611,7 +2615,10 @@ else
   # symlinked: the Codex copy is generated like SKILL.md). Written through the
   # same install_file() as the Claude surface so copy mode never writes THROUGH
   # a link at a guide's destination (repo#1660): DEV is scoped to the call, so
-  # the metadata below still records the install's own mode.
+  # the metadata below still records the install's own mode. The parent check
+  # stops at the shared skills root: a consumer may link .agents or
+  # .agents/skills to a directory of its own, and everything else on this
+  # surface is written there.
   _ref_count=0
   for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
     [[ -f "$_ref" ]] || continue
@@ -2624,7 +2631,8 @@ else
       info "Pinned (repo-owned, left alone): $_guide"
       continue
     fi
-    DEV=false install_file "$_ref" "$TARGET/$_guide" "$_guide"
+    DEV=false INSTALL_FILE_ROOT="$TARGET/$CODEX_SKILLS_ROOT_REL" \
+      install_file "$_ref" "$TARGET/$_guide" "$_guide"
     [[ "$INSTALL_FILE_SKIPPED" == true ]] || _ref_count=$((_ref_count + 1))
   done
   success "Installed $_ref_count reference guides into $CODEX_REFERENCES_REL/"
