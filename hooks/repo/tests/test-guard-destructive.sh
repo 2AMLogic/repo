@@ -327,57 +327,11 @@ assert_ask() {
     fi
 }
 
-# print_labeled <label> <text>: one `       <label>: <text>` line, with each
-# further line of a multi-line <text> indented under it: run.sh's
-# print_failures drops the rest of a FAIL block at its first column-0 line.
-print_labeled() {
-    printf '       %s: %s\n' "$1" "$2" | sed '1!s/^/                /'
-}
-
-# print_raw <what> <text>: the captured bytes, escaped onto one indented line.
-# The length is a real byte count: ${#var} counts characters in a UTF-8 locale
-# (repo#1198), and wc -c reads to EOF, so this pipe has no early-exit reader.
-print_raw() {
-    printf '       Raw %s (%s bytes): %q\n' "$1" "$(printf %s "$2" | wc -c | tr -d ' ')" "$2"
-}
-
-# Assert the guard asks AND the ask reason matches an extended regex.
-assert_ask_reason_matches() {
-    local description="$1"
-    local cmd="$2"
-    local pattern="$3"
-    local cwd="${4:-$REPO_ROOT}"
-    TOTAL=$((TOTAL + 1))
-
-    local output reason decision decision_ok=0
-    output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
-    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$output"; then
-        decision_ok=1
-    fi
-
-    if [[ "$decision_ok" -eq 1 ]] && grep -qE "$pattern" <<<"$reason"; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $description"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $description"
-        print_labeled Command "$cmd"
-        print_labeled Expected "ask with reason matching /$pattern/"
-        if [[ -z "$output" ]]; then
-            echo "       Failed condition: the guard printed no output"
-        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
-            echo "       Failed condition: the captured output is not parseable JSON"
-        elif [[ "$decision_ok" -eq 0 ]]; then
-            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
-            echo "       Failed condition: permissionDecision is not \"ask\" (got: $decision)"
-        else
-            echo "       Failed condition: the reason does not match the pattern"
-        fi
-        print_raw reason "$reason"
-        print_raw output "$output"
-    fi
-}
+# assert_ask_reason_matches, and the print_labeled and print_raw helpers that
+# every reason assertion's FAIL block is built from, are shared with the
+# force-scope harness (repo#1673).
+# shellcheck source=lib/guard-destructive-reason-assert.sh
+. "$SCRIPT_DIR/lib/guard-destructive-reason-assert.sh"
 
 # Assert the guard denies AND the deny reason matches an extended regex.
 assert_deny_reason_matches() {
