@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+## 0.31.26 (2027-01-01)
+
+- `/repo:scrub --forks` now finds detached copies with backslashes in their
+  descriptions or non-ASCII text in a description or README fingerprint.
+  JSON reports preserve control characters in paths, and failed fork listings
+  show the error from `gh`. `warn-before-private` exits 2 if it cannot save the
+  fork list before a visibility change (#1711).
+
+## 0.31.25 (2027-01-01)
+
+- `install.sh --link --dry-run` now lists what the run will do to the settings
+  file. Both prepare the file with the same code. Over a copy install the
+  preview used to take that install's own guard for another tool's and leave
+  the Bash dispatcher out. It also promised a `SessionStart` dispatcher for a
+  source that a foreign handoff hook keeps, and did not say when a re-link only
+  removes dispatchers. The `.agents/hooks.json` line now follows the same Bash
+  decision. When the run would refuse the settings file, the preview says so
+  instead of listing writes. The preview and the install keep their temporary
+  copies private, clean them up on failure or cancellation, and no longer
+  prompt when staging read-only settings (#1642).
+- `install.sh --link` now stops before it changes anything when a malformed
+  hook entry keeps it from removing the entries it replaces. It used to finish
+  with the old entries still wired. It also refuses a settings path that is not
+  a regular file, such as a FIFO, instead of waiting on it. If the installer
+  cannot determine which guard to wire, it stops before replacing the
+  existing hooks (#1642).
+
 ## 0.31.24 (2027-01-01)
 
 - **A reinstall leaves the permissions of a pinned hook or helper alone (#1646).** `install.sh` reported a pinned `guard-destructive.sh`, `repo-scrub-forks.sh`, `repo-org-policy.py`, `repo-optimize-ci.py` or `resync-installed.sh` as left alone and then ran `chmod +x` on it. Under umask `022` a pinned `0700` file came back `0711` and a pinned `0644` file came back `0755`, which Git records as a mode change, and through a pinned symlink the `chmod` reached the file the link points at. `install_file()` now sets the execute bit itself, after the pin check, so a pin covers a file's mode as well as its bytes in both writers (the resync since #1460) and for all eight hooks and helpers. An unpinned hook or helper still gets its execute bit on every install. A pinned one keeps whatever mode the consumer gave it: a reinstall no longer restores a missing execute bit there, so a pinned guard or hook has to stay executable to run.
