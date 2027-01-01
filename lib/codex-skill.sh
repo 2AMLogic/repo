@@ -189,9 +189,24 @@ codex_skill_render() {
   fi
 }
 
+# _codex_remove_owned <root> <path> <command...>
+# Run <command> on <path> from inside the directory that holds it, once that
+# directory is known to be part of <root>'s own managed Codex surface. The
+# command gets a relative name, so if a link replaces the directory, or one above
+# it, after the check, the command still acts on the directory checked (repo#1692).
+# Status 1, with nothing run, when the directory is not <root>'s.
+_codex_remove_owned() (
+  local root="$1" dir="${2%/*}" name="${2##*/}"
+  shift 2
+  cd -P -- "$dir" 2>/dev/null || return 1
+  codex_skill_is_managed "$root/$CODEX_SKILL_REL/SKILL.md" && [[ ! -L "$dir" && . -ef "$dir" ]] || return 1
+  "$@" "./$name"
+)
+
 # Migrate flat command procedures from the old umbrella. Run the reporter
 # (<pinned|removed> <target-relative-path>) in the caller's shell so pin hits
-# and counts survive. Only remove the parent if all its children can go.
+# and counts survive. Only remove the parent if all its children can go. Each
+# removal asks again whose directory it is in; a refusal fails the migration.
 codex_migrate_unpinned_references() {
   local root="$1" dry="$2" report_path="$3" keep="${4:-}"
   local references="${root:?}/$CODEX_REFERENCES_REL" entry rel retained=false failed=0
@@ -222,7 +237,7 @@ codex_migrate_unpinned_references() {
       fi
       [[ "$dry" == true ]] && continue
     fi
-    if [[ "$dry" == true ]] || rm -f -- "$entry"; then
+    if [[ "$dry" == true ]] || _codex_remove_owned "$root" "$entry" rm -f --; then
       "$report_path" removed "$rel"
     else
       retained=true
@@ -233,7 +248,7 @@ codex_migrate_unpinned_references() {
     rel="$CODEX_REFERENCES_REL/"
     if [[ -n "${RESYNC_IGNORE_FILE:-}" ]] && resync_ignore_is_pinned "$rel"; then
       "$report_path" pinned "$rel"
-    elif [[ "$dry" == true ]] || rmdir -- "$references"; then
+    elif [[ "$dry" == true ]] || _codex_remove_owned "$root" "$references" rmdir --; then
       "$report_path" removed "$rel"
     else
       failed=1
@@ -308,12 +323,54 @@ codex_command_skill_render() {
 # True when <dir>/SKILL.md carries the ownership marker.
 codex_command_skill_is_managed() { codex_skill_is_managed "$1/SKILL.md" --include-pinned; }
 
+# codex_skill_linked_parent <skill-md-path>
+# An installed skill is `<root>/.agents/skills/<name>/SKILL.md`. Print the first
+# of `<root>/.agents`, `<root>/.agents/skills` and, for the router skill only,
+# the skill directory that is a symlink, and return 0. Return 1 when none is,
+# and for a path of any other shape. Such a link leads out of the repository:
+# what sits behind it belongs to wherever it points, and a second checkout that
+# links its `.agents/skills` at this one's must not be able to delete from it
+# (repo#1692).
+#
+# A `repo-<verb>` directory that is itself a link is not reported. Its callers
+# each decide: retirement removes such a link as a link, the uninstaller and the
+# stale-skill sweep leave it.
+codex_skill_linked_parent() {
+  local path="$1" dir skills
+  # A doubled slash would hide the shape, and with it the link.
+  while [[ "$path" == *//* ]]; do path="${path//\/\///}"; done
+  dir="${path%/SKILL.md}"
+  skills="${dir%/*}"
+  [[ "$dir" != "$path" && "$skills" != "$dir" && "/$skills" == */"$CODEX_SKILLS_ROOT_REL" ]] || return 1
+  if [[ -L "${skills%/*}" ]]; then
+    printf '%s\n' "${skills%/*}"
+  elif [[ -L "$skills" ]]; then
+    printf '%s\n' "$skills"
+  elif [[ "${dir##*/}" == "$CODEX_SKILL_SLUG" && -L "$dir" ]]; then
+    printf '%s\n' "$dir"
+  else
+    return 1
+  fi
+}
+
 # codex_skill_is_managed <skill-md-path> [--include-pinned]
-# Older installed updaters use this predicate as their sole permission to
-# delete a stale command skill. A pin takes precedence over its managed marker.
-# Callers that handle pins separately can request the marker check alone.
+# True when <skill-md-path> is a regular file that carries the ownership marker
+# and is not reached through one of the links above. Nothing else is opened:
+# reading a FIFO would block until something wrote to it. Every writer and
+# remover asks this one question: the installer, the uninstaller, the resync and
+# retirement. The link rule is here, not in those callers, so that an installed
+# updater from an older release applies it too. That updater sources this file
+# from the clone, and uses this predicate as its sole permission to delete a
+# stale command skill and to stamp the Codex metadata.
+#
+# A path of another shape is judged on its marker alone, such as the
+# `./SKILL.md` a remover reads after `cd -P` into the directory it verified.
+#
+# A pin takes precedence over its managed marker. Callers that handle pins
+# separately can request the marker check alone.
 codex_skill_is_managed() {
   [[ -f "$1" ]] && grep -qF "$CODEX_MANAGED_MARKER" "$1" || return 1
+  ! codex_skill_linked_parent "$1" >/dev/null || return 1
   [[ "${2:-}" != --include-pinned && -n "${RESYNC_IGNORE_FILE:-}" ]] || return 0
   local root="${RESYNC_IGNORE_FILE%/"$RESYNC_IGNORE_REL"}"
   case "$1" in

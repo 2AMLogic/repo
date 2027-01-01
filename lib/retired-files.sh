@@ -313,11 +313,12 @@ clear_retirement_backup() {
 retire_managed_skill_dir() (
   local dir="$1" rel="$2" marker_backup="$3" entry
   if [[ -L "$dir" ]]; then
-    rm -f -- "$dir"
+    _codex_remove_owned "${dir%"/$rel"}" "$dir" rm -f --
     return
   fi
   cd -P -- "$dir" || return 1
-  [[ . -ef "$dir" && ! -L "$dir" ]] && codex_skill_is_managed ./SKILL.md || return 1
+  codex_skill_is_managed ./SKILL.md && ! codex_skill_linked_parent "$dir/SKILL.md" >/dev/null &&
+    [[ . -ef "$dir" && ! -L "$dir" ]] || return 1
 
   # Reserve the exact target's private staging path before changing the skill.
   # A retry can identify an unfinished operation without assuming a replacement
@@ -370,26 +371,35 @@ retire_managed_skill_dir() (
 # When <codex-managed> is omitted (e.g. an older installed resync-installed.sh
 # sourcing this file), infer it from whether the umbrella Codex skill carries
 # our managed marker.
+#
+# Either way the answer predates the caller's own work, and `.agents/skills` can
+# have become a link to another checkout's skills since. The link is asked about
+# again at each Codex path, and each removal there runs from inside the directory
+# it checked, so that an older installed updater does the same (repo#1692).
 retire_owned_installed_files() {
   local target="$1" dry="$2" codex_managed="${3:-}" source_root="${4:-${SOURCE_ROOT:-}}"
+  local umbrella="$1/${CODEX_SKILL_REL:-.agents/skills/repo}/SKILL.md"
   local rel dir backup failed=0
+  local -a remove
   if [[ -z "$codex_managed" ]]; then
-    if codex_skill_is_managed "$target/${CODEX_SKILL_REL:-.agents/skills/repo}/SKILL.md"; then
+    if codex_skill_is_managed "$umbrella"; then
       codex_managed=true
     else
       codex_managed=false
     fi
   fi
   for rel in "${RETIRED_INSTALLED_FILES[@]}"; do
-    if retired_path_is_codex "$rel" && [[ "$codex_managed" != true ]]; then
-      continue
+    remove=(rm -f -- "$target/$rel")
+    if retired_path_is_codex "$rel"; then
+      [[ "$codex_managed" == true ]] && ! codex_skill_linked_parent "$umbrella" >/dev/null || continue
+      remove=(_codex_remove_owned "$target" "$target/$rel" rm -f --)
     fi
     [[ -e "$target/$rel" || -L "$target/$rel" ]] || continue
     resync_ignore_is_pinned "$rel" && continue
     retired_file_is_owned "$target" "$rel" "$source_root" || continue
     if [[ "$dry" == true ]]; then
       printf 'would drop\t%s\n' "$rel"
-    elif rm -f -- "$target/$rel"; then
+    elif "${remove[@]}"; then
       printf 'removed\t%s\n' "$rel"
     else
       printf 'failed\t%s\n' "$rel"
@@ -398,6 +408,7 @@ retire_owned_installed_files() {
   done
   if [[ "$codex_managed" == true ]]; then
     for rel in "${RETIRED_CODEX_SKILL_DIRS[@]}"; do
+      ! codex_skill_linked_parent "$umbrella" >/dev/null || continue
       dir="$target/$rel"
       backup="${dir%/*}/.repo-skills-retirement.${dir##*/}"
       if report_pending_retirement "$backup" "$rel"; then
