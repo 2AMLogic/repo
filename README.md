@@ -132,7 +132,14 @@ Codex CLI scans `.agents/skills` in every directory from your working directory 
 
 **`$repo` is a router.** The umbrella skill keeps the canonical help body and a list of the `$repo-<verb>` skills; it no longer carries per-verb procedure copies.
 
-**Migration from per-command copies.** Older installs kept command procedures in `.agents/skills/repo/references/`. If `.agents/skills/repo/SKILL.md` carries the Repo Skills marker, reinstall and resync remove the old copies and refresh the shared guides from `skills/repo/references/`. [Check for local notes before refreshing](#updating-an-existing-install). If you pinned an old command copy, move that pin to `.agents/skills/repo-<verb>/SKILL.md`.
+**Migration from per-command copies.** Older installs kept command procedures in `.agents/skills/repo/references/`. If `.agents/skills/repo/SKILL.md` carries the Repo Skills marker, reinstall and resync remove the old copies and refresh the shared guides from `skills/repo/references/`. [Check for local notes before refreshing](#updating-an-existing-install).
+
+If you customized and pinned an old command copy, move your edits before the pin. A pin protects a file but does not copy its content. Changing the pin first lets the migration delete your edited copy.
+
+1. Keep `.agents/skills/repo/references/<verb>.md` pinned and reinstall with `install.sh`. From a version without per-command skills, the first resync can leave the new skill missing.
+2. Copy only your edits into the generated `.agents/skills/repo-<verb>/SKILL.md`. Keep the generated frontmatter and `repo-skills:codex-managed` marker.
+3. Check that the new file contains all your edits, then replace the old pin with `.agents/skills/repo-<verb>/SKILL.md`.
+4. Run `.claude/skills/repo/scripts/resync-installed.sh --dry-run`. It should list the new path as `pinned` and the old one as `would drop`. Rerun without `--dry-run` to apply.
 
 **Ownership.** Unlike `.claude/skills/repo/`, the `.agents/skills/` namespace is *shared* — Codex loads every skill any tool or person puts there. So the installer writes only `.agents/skills/repo/` and its own `.agents/skills/repo-<verb>/` directories, marks what it wrote, and refuses to overwrite a same-named skill it did not write; `uninstall.sh` applies the same test before removing anything, prunes the shared parent directories only when it emptied them, and leaves sibling skills alone. `.claude/skills/repo/scripts/resync-installed.sh` refreshes the Codex surface too and reports drift in it — but only when it is already installed, so a repo that declined it never has it added behind the operator's back.
 
@@ -265,9 +272,11 @@ resyncing, move those notes outside the managed directory or pin their paths
 as described below.
 
 To apply the changes, rerun the command without `--dry-run`.
-Resync is idempotent, reports per-file outcomes and skips symlinked (`--dev`)
-destinations. It exits with `0` when in sync, `2` when `--dry-run` finds drift
-and `1` on error. Add `--quiet` for a one-line summary.
+Resync is idempotent and reports per-file outcomes. It does not write through
+symlinked (`--dev`) destinations, but the Codex migration can remove an unpinned
+Markdown symlink in `.agents/skills/repo/references/`. The link's target is kept.
+Resync exits with `0` when in sync, `2` when `--dry-run` finds drift and `1` on
+error. Add `--quiet` for a one-line summary.
 
 ### Keeping a local customization (`resync-ignore`)
 
