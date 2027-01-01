@@ -124,6 +124,9 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
   # drift apart (2AMLogic/2am#4508). Follow the chain to the real file, and
   # refuse a dangling or looping one rather than guess.
   local link hops=0
+  # Keep a directory component even for a bare name. Using $(dirname ...)
+  # below would strip trailing newlines from the checkout path (repo#1676).
+  [[ "$file" == */* ]] || file="./$file"
   while [[ -L "$file" ]]; do
     if ! link="$(readlink "$file")"; then
       CLAUDE_MD_BLOCK_ERROR="could not read the symlink $file"
@@ -131,7 +134,7 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
     fi
     case "$link" in
       /*) file="$link" ;;
-      *)  file="$(dirname "$file")/$link" ;;
+      *)  file="${file%/*}/$link" ;;
     esac
     hops=$((hops + 1))
     if [[ $hops -gt 8 ]]; then
@@ -188,7 +191,7 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
   # Defense in depth: snapshot before touching the file, so even a botched
   # rewrite is recoverable without git (CLAUDE.md may be gitignored, or the
   # repo may have no commit yet).
-  if ! backup="$(mktemp "${TMPDIR:-/tmp}/$(basename "$file").backup.XXXXXX")"; then
+  if ! backup="$(mktemp "${TMPDIR:-/tmp}/${file##*/}.backup.XXXXXX")"; then
     CLAUDE_MD_BLOCK_ERROR="could not create a backup snapshot"
     return 1
   fi
@@ -203,7 +206,7 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
   # target's mode: a bare mktemp file is 0600, and the rename would otherwise
   # leave CLAUDE.md (or the file it links to) readable by its owner only.
   # Writing the new content truncates the copy, keeping that mode.
-  if ! tmp="$(mktemp "$(dirname "$file")/.$(basename "$file").XXXXXX")"; then
+  if ! tmp="$(mktemp "${file%/*}/.${file##*/}.XXXXXX")"; then
     CLAUDE_MD_BLOCK_ERROR="could not create a temporary file next to $file"
     return 1
   fi

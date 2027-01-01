@@ -163,7 +163,10 @@ if [[ "$GLOBAL" == true ]]; then
 fi
 
 [[ -n "$TARGET" ]] || TARGET="."
-TARGET="$(cd "$TARGET" 2>/dev/null && pwd)" || error "Target directory does not exist"
+# Command substitution strips trailing newlines, which can select a different
+# checkout. Append a dot to protect the path, then remove just that dot.
+TARGET="$(cd -- "$TARGET" 2>/dev/null && printf '%s.' "$PWD")" || error "Target directory does not exist"
+TARGET="${TARGET%.}"
 
 CODEX_SKILL_DIR="$TARGET/$CODEX_SKILL_REL"
 CODEX_SKILL_MD="$CODEX_SKILL_DIR/SKILL.md"

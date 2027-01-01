@@ -451,6 +451,36 @@ assert_eq       "newline path: the directory symlink still points at its target"
 assert_eq       "newline path: nothing outside the target was removed" \
                 "$NL_OUTSIDE_FP" "$(newline_outside_fp)"
 
+# Both checkouts have a managed command. Dropping the final newline would
+# select the neighbour and delete its locally edited copy.
+T6N_NEIGHBOUR="$SCRATCH/"$'consumer\nexample'
+T6N_TRAILING="$T6N_NEIGHBOUR"$'\n'
+mkdir -p "$T6N_NEIGHBOUR/.agents/skills"
+cp -R "$T6N_SRC/.agents/skills/repo-help" "$T6N_NEIGHBOUR/.agents/skills/"
+# The helpers that follow relative symlinks must keep the same parent too.
+printf 'Local notes\n<!-- BEGIN REPO-SKILLS -->\ninstalled\n<!-- END REPO-SKILLS -->\n' > "$T6N_NEIGHBOUR/notes"
+ln -s notes "$T6N_NEIGHBOUR/CLAUDE.md"
+printf 'local/\n\n' > "$T6N_NEIGHBOUR/ignore"
+cat "$T6N_SRC/.gitignore" >> "$T6N_NEIGHBOUR/ignore"
+ln -s ignore "$T6N_NEIGHBOUR/.gitignore"
+cp -R "$T6N_NEIGHBOUR" "$T6N_TRAILING"
+printf '\nLocal edit\n' >> "$T6N_NEIGHBOUR/.agents/skills/repo-help/SKILL.md"
+TRAILING_FP="$(fingerprint "$T6N_TRAILING")"
+NEIGHBOUR_FP="$(fingerprint "$T6N_NEIGHBOUR")"
+
+OUT6T="$(cd "$SCRATCH" && printf 'n\n' | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$T6N_TRAILING" 2>&1)"
+assert_eq       "trailing newline: declining exits 0" "0" "$?"
+assert_contains "trailing newline: preview names the requested checkout" "$OUT6T" "Will remove from $T6N_TRAILING:"
+assert_eq       "trailing newline: declining preserves the target" "$TRAILING_FP" "$(fingerprint "$T6N_TRAILING")"
+assert_eq       "trailing newline: declining preserves the neighbour" "$NEIGHBOUR_FP" "$(fingerprint "$T6N_NEIGHBOUR")"
+
+(cd "$SCRATCH" && printf 'y\n' | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$T6N_TRAILING" >/dev/null 2>&1)
+assert_eq       "trailing newline: confirming exits 0" "0" "$?"
+assert_absent   "trailing newline: confirming removes the requested command" "$T6N_TRAILING/.agents/skills/repo-help"
+assert_eq       "trailing newline: cleans the target's linked instructions" "Local notes" "$(cat "$T6N_TRAILING/notes")"
+assert_eq       "trailing newline: cleans the target's linked ignore file" "local/" "$(cat "$T6N_TRAILING/ignore")"
+assert_eq       "trailing newline: confirming preserves the edited neighbour" "$NEIGHBOUR_FP" "$(fingerprint "$T6N_NEIGHBOUR")"
+
 T7="$(new_target uninstall-prunes)"
 install_into "$T7" >/dev/null
 HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T7" >/dev/null 2>&1
