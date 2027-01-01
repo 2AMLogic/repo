@@ -459,6 +459,120 @@ assert_file     "resync left that file in place" "$T9/$CODEX_REL/NOTES.md"
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- a failed read of the router's body is a failed render (repo#1684) --"
+
+# The read is failed in isolation. This stand-in is `awk` for every call but
+# one read of one file, where it prints a single line and exits 27 — what an
+# awk that dies partway looks like to the pipeline. The router's command list
+# is written after its body, so the list's status used to stand for the whole
+# render: a resync, a reinstall and a hosted install each published a router
+# holding the frontmatter, that one line and the list, and exited 0.
+#   FAIL_READ_OF  the file whose read fails (unset: nothing fails)
+#   FAIL_READ     `body` — codex_skill_body's call, the only one that passes a
+#                 program and a file and nothing else — or `key=<name>`, the
+#                 codex_skill_frontmatter_value read of that key
+FAIL_AWK_DIR="$SCRATCH/failing-read"
+mkdir -p "$FAIL_AWK_DIR"
+{
+    printf '%s\n' '#!/usr/bin/env bash'
+    printf 'real_awk=%q\n' "$(command -v awk)"
+    cat <<'EOF'
+want="${FAIL_READ:-body}"
+if [[ "${!#}" -ef "${FAIL_READ_OF:-/nonexistent}" ]] &&
+   { [[ "$want" == body && $# -eq 2 ]] || [[ "${2:-}" == "$want" ]]; }; then
+    printf '%s\n' 'one line, then the read fails'
+    exit 27
+fi
+exec "$real_awk" "$@"
+EOF
+} > "$FAIL_AWK_DIR/awk"
+chmod +x "$FAIL_AWK_DIR/awk"
+
+printf '%s\n' 'drifted' >> "$T9/$CODEX_REL/SKILL.md"
+ROUTER_BEFORE="$(cksum <"$T9/$CODEX_REL/SKILL.md")"
+ROUTER_FAILED="FAILED    $CODEX_REL/SKILL.md  (render failed)"
+
+FAIL_OUT="$(FAIL_READ_OF="$SRC_SKILL" PATH="$FAIL_AWK_DIR:$PATH" bash "$RESYNC" --dry-run --target "$T9" 2>&1)"; FAIL_RC=$?
+assert_eq           "failed read: --dry-run exits 1, not the 2 of pending drift" "1" "$FAIL_RC"
+assert_contains     "failed read: --dry-run reports the router as a render failure" "$FAIL_OUT" "$ROUTER_FAILED"
+assert_not_contains "failed read: --dry-run does not offer to sync the router" "$FAIL_OUT" "would sync $CODEX_REL/SKILL.md"
+
+FAIL_OUT="$(FAIL_READ_OF="$SRC_SKILL" PATH="$FAIL_AWK_DIR:$PATH" bash "$RESYNC" --target "$T9" 2>&1)"; FAIL_RC=$?
+assert_eq       "failed read: the resync exits 1" "1" "$FAIL_RC"
+assert_contains "failed read: the resync reports the router as a render failure" "$FAIL_OUT" "$ROUTER_FAILED"
+assert_eq       "failed read: the resync leaves the existing router as it was" \
+                "$ROUTER_BEFORE" "$(cksum <"$T9/$CODEX_REL/SKILL.md")"
+assert_eq       "failed read: the resync leaves no staged file beside the router" \
+                "" "$(find "$T9/$CODEX_REL" -name '.resync-installed.*')"
+
+FAIL_OUT="$(FAIL_READ_OF="$SRC_SKILL" PATH="$FAIL_AWK_DIR:$PATH" HOME="$FAKE_HOME" bash "$INSTALL_SH" -y "$T9" 2>&1)"; FAIL_RC=$?
+assert_eq           "failed read: a reinstall exits 1" "1" "$FAIL_RC"
+assert_contains     "failed read: the reinstall names the router and the failed read" \
+                    "$FAIL_OUT" "Could not render $CODEX_REL/SKILL.md: skills/repo/SKILL.md could not be read"
+assert_not_contains "failed read: the reinstall does not blame a missing description" "$FAIL_OUT" "has no 'description'"
+assert_eq           "failed read: the reinstall leaves the existing router as it was" \
+                    "$ROUTER_BEFORE" "$(cksum <"$T9/$CODEX_REL/SKILL.md")"
+
+FAIL_ROOT="$SCRATCH/failing-read-root"
+mkdir -p "$FAIL_ROOT"
+FAIL_OUT="$(FAIL_READ_OF="$SRC_SKILL" PATH="$FAIL_AWK_DIR:$PATH" HOME="$FAKE_HOME" bash "$INSTALL_SH" --host --root "$FAIL_ROOT" 2>&1 </dev/null)"; FAIL_RC=$?
+assert_eq       "failed read: --host exits 1" "1" "$FAIL_RC"
+assert_contains "failed read: --host names the router and the failed read" \
+                "$FAIL_OUT" "Could not render codex-skills/repo/SKILL.md: skills/repo/SKILL.md could not be read"
+assert_eq       "failed read: --host publishes no version tree" "" "$(ls "$FAIL_ROOT/repo/versions" 2>/dev/null)"
+assert_eq       "failed read: --host leaves no staging directory" "" "$(find "$FAIL_ROOT" -name '.staging-*')"
+# A published tree is read-only. Should the check above ever fail, hand the tree
+# back to the EXIT trap, which cannot remove it otherwise.
+find "$FAIL_ROOT" -type d ! -perm -0200 -exec chmod u+w {} +
+
+# The same target repairs as soon as the read works, so the failures above were
+# the read and not the fixture.
+FAIL_OUT="$(bash "$RESYNC" --target "$T9" 2>&1)"; FAIL_RC=$?
+assert_eq           "once the read works the resync exits 0" "0" "$FAIL_RC"
+assert_contains     "once the read works the resync repairs the router" "$FAIL_OUT" "synced    $CODEX_REL/SKILL.md"
+assert_not_contains "once the read works the repaired router lost the drift" \
+                    "$(cat "$T9/$CODEX_REL/SKILL.md")" "drifted"
+assert_contains     "once the read works the repaired router carries its command list" \
+                    "$(cat "$T9/$CODEX_REL/SKILL.md")" "## Command skills"
+
+# install.sh and the resync both run under `pipefail`, so the runs above cannot
+# show whether the renderers need it from their caller. Call them the way a
+# caller that sets no shell option would, for both skill formats and for each
+# read, and check the call leaves the caller's `pipefail` as it found it.
+render_status() {  # <body|key=<name>|none> <renderer> <src> [<commands>] -> "<status> pipefail=<on|off>"
+    local fail="$1"; shift
+    ( set +o pipefail
+      . "$REPO_ROOT/lib/render.sh" && . "$REPO_ROOT/lib/codex-skill.sh" || exit
+      if [[ "$fail" != none ]]; then
+          export FAIL_READ="$fail" FAIL_READ_OF="$2"
+          PATH="$FAIL_AWK_DIR:$PATH"
+      fi
+      "$@" >"$SCRATCH/render-status.out" 2>/dev/null
+      rc=$?
+      if shopt -qo pipefail; then printf '%s pipefail=on' "$rc"; else printf '%s pipefail=off' "$rc"; fi
+    )
+}
+HELP_CMD="$REPO_ROOT/commands/repo/help.md"
+assert_eq "no pipefail: the router renders (status 0)" \
+          "0 pipefail=off" "$(render_status none codex_skill_render "$SRC_SKILL" help)"
+assert_eq "no pipefail: a failed body read fails the router (status 2)" \
+          "2 pipefail=off" "$(render_status body codex_skill_render "$SRC_SKILL" help)"
+assert_not_contains "no pipefail: the router stops before its command list" \
+          "$(cat "$SCRATCH/render-status.out")" "## Command skills"
+assert_eq "no pipefail: a failed body read fails a command skill (status 2)" \
+          "2 pipefail=off" "$(render_status body codex_command_skill_render "$HELP_CMD")"
+assert_eq "no pipefail: a failed description read is a failed read, not a missing description" \
+          "2 pipefail=off" "$(render_status key=description codex_skill_render "$SRC_SKILL" help)"
+assert_eq "no pipefail: a failed domain read is a failed render, not a skill without its metadata" \
+          "2 pipefail=off" "$(render_status key=domain codex_command_skill_render "$HELP_CMD")"
+mkdir -p "$SCRATCH/no-description"
+printf '%s\n' '---' 'name: "help"' 'domain: repo' '---' '' 'BODY' > "$SCRATCH/no-description/help.md"
+assert_eq "a source with no description is still status 1" \
+          "1 pipefail=off" "$(render_status none codex_command_skill_render "$SCRATCH/no-description/help.md")"
+assert_eq "and writes nothing" "0" "$(wc -c <"$SCRATCH/render-status.out" | tr -d ' ')"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "-- --dev: Codex skills are generated, never symlinked --"
 
 T11="$(new_target dev)"

@@ -258,6 +258,16 @@ assert_no_placeholders() {  # <file> <label> — fail if a known placeholder lea
     || error "Unsubstituted template placeholder(s) in $2: ${RENDER_LEAKED[*]}"
 }
 
+# codex_render_failed <status> <dest-rel> <source-rel> <what-the-source-lacks>
+# Exit with the reason a Codex skill did not render, read from the renderer's
+# status (lib/codex-skill.sh § "THE RENDER STATUS"). Only 1 means the source
+# itself lacks something; any other status is a read or a substitution that
+# failed, which no edit to the source's frontmatter repairs (repo#1684).
+codex_render_failed() {
+  [[ "$1" != 1 ]] || error "Could not render $2: $3 $4"
+  error "Could not render $2: $3 could not be read, or its body could not be rendered."
+}
+
 # ============================================================================
 # LINKED INSTALL MODE — INSTALLER-CONTRACT.md L1-L8 (repo#880).
 #
@@ -345,18 +355,18 @@ host_stage_tree() {
     [[ -n "$cmd" ]] || continue
     host_render_into "$SOURCE_ROOT/commands/repo/$cmd.md" "$dest/commands/repo/$cmd.md" 0
   done <<<"$commands"
-  if ! codex_skill_render "$SOURCE_ROOT/skills/repo/SKILL.md" "$commands" >"$dest/codex-skills/$CODEX_SKILL_SLUG/SKILL.md"; then
-    error "Could not render codex-skills/$CODEX_SKILL_SLUG/SKILL.md: skills/repo/SKILL.md has no 'description' in its frontmatter, which the Agent Skills format requires."
-  fi
+  codex_skill_render "$SOURCE_ROOT/skills/repo/SKILL.md" "$commands" >"$dest/codex-skills/$CODEX_SKILL_SLUG/SKILL.md" \
+    || codex_render_failed "$?" "codex-skills/$CODEX_SKILL_SLUG/SKILL.md" skills/repo/SKILL.md \
+         "has no 'description' in its frontmatter, which the Agent Skills format requires."
   render_assert_no_placeholders "$dest/codex-skills/$CODEX_SKILL_SLUG/SKILL.md" \
     || error "Unsubstituted template placeholder(s) in codex-skills/$CODEX_SKILL_SLUG/SKILL.md: ${RENDER_LEAKED[*]}"
   while IFS= read -r verb; do
     [[ -n "$verb" ]] || continue
     name="$(codex_command_skill_name "$verb")"
     mkdir -p "$dest/codex-skills/$name"
-    if ! codex_command_skill_render "$SOURCE_ROOT/commands/repo/$verb.md" >"$dest/codex-skills/$name/SKILL.md"; then
-      error "Could not render codex-skills/$name/SKILL.md: commands/repo/$verb.md needs a 'description' in its frontmatter and a valid skill name."
-    fi
+    codex_command_skill_render "$SOURCE_ROOT/commands/repo/$verb.md" >"$dest/codex-skills/$name/SKILL.md" \
+      || codex_render_failed "$?" "codex-skills/$name/SKILL.md" "commands/repo/$verb.md" \
+           "needs a 'description' in its frontmatter and a valid skill name."
     render_assert_no_placeholders "$dest/codex-skills/$name/SKILL.md" \
       || error "Unsubstituted template placeholder(s) in codex-skills/$name/SKILL.md: ${RENDER_LEAKED[*]}"
   done <<<"$commands"
@@ -2600,8 +2610,10 @@ else
       mv "$CODEX_SKILL_TMP" "$CODEX_SKILL_MD"
       success "Installed $CODEX_SKILL_REL/SKILL.md"
     else
+      CODEX_RENDER_RC=$?
       rm -f "$CODEX_SKILL_TMP"
-      error "Could not render $CODEX_SKILL_REL/SKILL.md: skills/repo/SKILL.md has no 'description' in its frontmatter, which the Agent Skills format requires."
+      codex_render_failed "$CODEX_RENDER_RC" "$CODEX_SKILL_REL/SKILL.md" skills/repo/SKILL.md \
+        "has no 'description' in its frontmatter, which the Agent Skills format requires."
     fi
   fi
 
@@ -2647,8 +2659,10 @@ else
         mv "$CODEX_CMD_TMP" "$cmd_md"
         CODEX_CMD_WRITTEN=$((CODEX_CMD_WRITTEN + 1))
       else
+        CODEX_RENDER_RC=$?
         rm -f "$CODEX_CMD_TMP"
-        error "Could not render $cmd_rel/SKILL.md: commands/repo/$cmd.md needs a 'description' in its frontmatter and a valid skill name."
+        codex_render_failed "$CODEX_RENDER_RC" "$cmd_rel/SKILL.md" "commands/repo/$cmd.md" \
+          "needs a 'description' in its frontmatter and a valid skill name."
       fi
     fi
   done <<<"$COMMANDS"
