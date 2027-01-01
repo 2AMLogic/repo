@@ -272,10 +272,18 @@ assert_eq "...leaving the previewed settings byte-identical" "$BEFORE" "$(cksum 
 assert_eq "...and the new settings byte-identical" "$BEFORE" "$(cksum <"$T/settings-b.json")"
 assert_eq "...and every installed file in place" "$PAYLOAD" "$(find "$T/.claude/skills/repo" "$T/.claude/commands/repo" -type f | LC_ALL=C sort)"
 
-# The settings are edited before the scripts go, so a failed write can be retried.
+# A failed read or write must leave the installed scripts in place for a retry.
 if [[ "$EUID" -eq 0 ]]; then
-    skip "failed settings write" "Run as an unprivileged user to exercise write permissions."
+    skip "failed settings read and write" "Run as an unprivileged user to exercise file permissions."
 else
+    chmod 000 "$T/settings-b.json"
+    OUT="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" -y "$T" 2>&1 </dev/null)"; RC=$?
+    chmod 0600 "$T/settings-b.json"
+    assert_eq "unreadable settings stop uninstall" "1" "$RC"
+    assert_contains "...and the error names the backing file" "$OUT" "$T/settings-b.json"
+    assert_eq "...with the hooks intact" "$BEFORE" "$(cksum <"$T/settings-b.json")"
+    assert_eq "...and every installed file in place" "$PAYLOAD" "$(find "$T/.claude/skills/repo" "$T/.claude/commands/repo" -type f | LC_ALL=C sort)"
+
     mkdir "$T/locked"; mv "$T/settings-b.json" "$T/locked/settings.json"
     ln -sfn ../locked/settings.json "$SETTINGS"; chmod a-w "$T/locked"
     OUT="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" -y "$T" 2>&1 </dev/null)"; RC=$?

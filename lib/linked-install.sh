@@ -135,6 +135,10 @@ hook_settings_path() {
   printf '%s\n' "$path"
 }
 
+hook_settings_mode() {
+  stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
+}
+
 # Stage jq output beside the resolved destination so publication is one rename.
 # Keep the copy writable during staging, even if the original is read-only.
 write_hook_settings() (
@@ -143,7 +147,7 @@ write_hook_settings() (
   tmp="$(mktemp "${settings%/*}/.settings.XXXXXX")" || return 1
   trap 'rm -f -- "$tmp"' EXIT
   cp -p "$settings" "$tmp" || return 1
-  mode="$(stat -c '%a' "$tmp" 2>/dev/null || stat -f '%Lp' "$tmp")" || return 1
+  mode="$(hook_settings_mode "$tmp")" || return 1
   chmod u+w "$tmp" || return 1
   jq -e "$@" "$settings" >"$tmp" || return 1
   chmod "$mode" "$tmp" || return 1

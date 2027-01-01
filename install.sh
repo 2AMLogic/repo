@@ -1216,44 +1216,67 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
 
 # Check the containers the copy writers need, including during a read-only
 # preview. Leave unrelated events and hook-specific options to their owners.
-copy_switch_settings_path() {
-  local settings
-  settings="$(hook_settings_path "$SETTINGS_JSON")" || return 1
-  if [[ -f "$settings" ]] && ! jq -se '
+valid_copy_switch_settings() {
+  [[ ! -f "$1" ]] || jq -se '
     def groups: . == null or (type == "array" and all(.[];
       type == "object" and (.hooks == null or (.hooks | type == "array"))));
     length == 1 and (.[0] | type == "object" and
       (.hooks == null or (.hooks | type == "object" and
         (.PreToolUse | groups) and (.SessionStart | groups))))
-  ' "$settings" >/dev/null; then
-    warning "Invalid hook settings in $SETTINGS_JSON" >&2
-    return 1
-  fi
-  printf '%s\n' "$settings"
+  ' "$1" >/dev/null
 }
 
-# Prepare both events with the ordinary copy writers. Only the final rename
-# touches the consumer's settings, and it precedes every linked payload change.
+# An identical file at a different destination is still a different choice.
+# A missing file is distinct from an existing file containing just {}.
+copy_switch_settings_unchanged() {
+  local settings="$1" snapshot="$2" current mode
+  current="$(hook_settings_path "$SETTINGS_JSON")" || return 1
+  [[ "$current" == "$settings" ]] || return 1
+  if [[ -z "$snapshot" ]]; then
+    [[ ! -e "$settings" && ! -L "$settings" ]]
+  else
+    mode="$(hook_settings_mode "$snapshot")" || return 1
+    [[ -f "$settings" && "$(hook_settings_mode "$settings")" == "$mode" ]] &&
+      cmp -s "$snapshot" "$settings"
+  fi
+}
+
+# Base validation, the guard decision and both hook merges on one snapshot.
+# Return the guard decision to the payload installer only after publication.
 replace_linked_settings() (
-  local settings="$1" staged
+  local settings="$1" staged snapshot=""
   mkdir -p "${settings%/*}" || return 1
   staged="$(mktemp "${settings%/*}/.settings.XXXXXX")" || return 1
-  trap 'rm -f -- "$staged"' EXIT
+  trap 'rm -f -- "$staged" ${snapshot:+"$snapshot"}' EXIT
   if [[ -f "$settings" ]]; then
-    cp -p -- "$settings" "$staged" || return 1
+    snapshot="$(mktemp "${settings%/*}/.settings.XXXXXX")" || return 1
+    cp -p -- "$settings" "$snapshot" || return 1
+    cp -p -- "$snapshot" "$staged" || return 1
   else
     echo '{}' >"$staged" || return 1
   fi
-  linked_unwire_settings "$staged" "$LINKED_DISPATCH_PATH" || return 1
-  merge_copy_settings "$staged" || return 1
-  mv -f -- "$staged" "$settings"
+  valid_copy_switch_settings "$staged" || return 1
+  decide_copy_guard "$staged"
+  linked_unwire_settings "$staged" "$LINKED_DISPATCH_PATH" >/dev/null || return 1
+  merge_copy_settings "$staged" >/dev/null || return 1
+  if ! copy_switch_settings_unchanged "$settings" "$snapshot"; then
+    warning "$SETTINGS_JSON changed while preparing the copy hooks. Retry the switch." >&2
+    return 1
+  fi
+  if [[ -n "$snapshot" ]]; then
+    mv -f -- "$staged" "$settings" || return 1
+  else
+    # Publish a new file only if the name is still free.
+    ln "$staged" "$settings" || return 1
+  fi
+  printf '%s\n' "$GUARD_HOOK_INSTALLED"
 )
 
 # L7: remove only the links, never the shared channel they point at.
 linked_to_copy_switch() {
   local rel sub settings
-  settings="$(copy_switch_settings_path)" || error "Cannot switch to copy mode. Fix $SETTINGS_JSON and re-run the installer."
-  replace_linked_settings "$settings" >/dev/null ||
+  settings="$(hook_settings_path "$SETTINGS_JSON")" || error "Cannot switch to copy mode. Fix $SETTINGS_JSON and re-run the installer."
+  GUARD_HOOK_INSTALLED="$(replace_linked_settings "$settings")" ||
     error "Could not prepare copy hooks in $SETTINGS_JSON. The linked install is unchanged."
   success "Switched .claude/settings.json from linked to copy hooks"
   linked_agents_manifest "$TARGET" false || true
@@ -1823,7 +1846,8 @@ fi
 echo ""
 
 if [[ "$DRY_RUN" == true ]]; then
-  if [[ "$TARGET_IS_LINKED" == true ]] && ! copy_switch_settings_path >/dev/null; then
+  if [[ "$TARGET_IS_LINKED" == true ]] &&
+     { ! settings="$(hook_settings_path "$SETTINGS_JSON")" || ! valid_copy_switch_settings "$settings"; }; then
     warning "Cannot switch to copy mode. Fix $SETTINGS_JSON and re-run the installer."
     exit 0
   fi
@@ -2216,17 +2240,19 @@ merge_copy_settings() {
 #
 # An explicit opt-out (GUARD_POLICY=disabled, repo#557) short-circuits this to
 # false before the coexistence check is even consulted.
-if [[ "$GUARD_POLICY" == disabled ]]; then
-  GUARD_HOOK_INSTALLED=false
-elif existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then
-  GUARD_HOOK_INSTALLED=false
-else
-  GUARD_HOOK_INSTALLED=true
-fi
+decide_copy_guard() {
+  if [[ "$GUARD_POLICY" == disabled ]] || existing_guard_wired "$1" "$HOOK_CMD"; then
+    GUARD_HOOK_INSTALLED=false
+  else
+    GUARD_HOOK_INSTALLED=true
+  fi
+}
 
 # Finish the settings switch before removing links or writing copied payload.
 if [[ "$TARGET_IS_LINKED" == true ]]; then
   linked_to_copy_switch
+else
+  decide_copy_guard "$SETTINGS_JSON"
 fi
 
 # Clear retired paths before replacing payload files or stamping the new version.

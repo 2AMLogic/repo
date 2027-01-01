@@ -8,24 +8,15 @@ user-invocable: true
 
 # /repo:handoff — Roll the Session Safely
 
-Rolling a CLI session — quitting the CLI and starting fresh — is the
-moment a session's most valuable output is most likely to be lost, because what
-is worth carrying forward is exactly what exists *only* in the session's
-context: in-flight state, settled decisions, and empirically-discovered traps.
-This command makes the roll a repeatable ritual instead of an ad-hoc scramble.
-
-It **composes** the existing commands rather than reimplementing them —
-[[followups]] to capture deferred work, [[reset]] to reach a clean git baseline
-— and adds only what does not exist yet: the CLI version check, the handoff
-note, and exact restart instructions.
+Before a restart or CLI upgrade, save work in progress, decisions and pitfalls
+for the next session. This command runs [[followups]] to record deferred work
+and [[reset]] to clean up the checkout, then checks the CLI version, writes a
+handoff note and gives restart instructions.
 
 **Runtime:** `ANTIGRAVITY_AGENT=1` means Antigravity CLI (`agy`); otherwise
 `CODEX_CI` or `CODEX_HOME` means Codex CLI; otherwise Claude Code.
 
-**Relationship to `/compact`:** compaction handles the *soft* boundary —
-context pressure within a continuous session. `/repo:handoff` handles the
-*hard* boundary: process restart, CLI upgrade, or a deliberate fresh start. If
-the only pressure is context size, a `/compact` may be all that's needed.
+If you only need more context space in the current session, try `/compact`.
 
 ## Usage
 
