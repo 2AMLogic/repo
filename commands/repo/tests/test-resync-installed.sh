@@ -795,6 +795,7 @@ assert_not_contains "legacy re-stamp does not invent a guardHook policy" "$(cat 
 echo ""
 echo "-- version stamping keeps the C5/C6 split --"
 echo "99.9.9" >"$SRC/VERSION"
+ORIGINAL_INSTALL="$(jq -r .installed_at "$TGT/.claude/skills/repo/.install-local.json")"
 run_resync "$TGT"
 assert_eq "apply after a source version bump exits 0" "0" "$RS_RC"
 META="$(cat "$TGT/.claude/skills/repo/install-metadata.json")"
@@ -804,13 +805,49 @@ assert_not_contains "tracked metadata carries NO machine-local resync stamp (C5)
 assert_not_contains "tracked metadata carries no source path (C5)" "$META" '"source"'
 assert_contains "the gitignored sidecar records last_resync (C6)" "$SIDE" "last_resync"
 assert_contains "the sidecar still records the source path" "$SIDE" '"source"'
-assert_contains "the sidecar preserves the original install timestamp" "$SIDE" "installed_at"
+assert_contains "the sidecar preserves the original install timestamp" "$SIDE" "\"installed_at\": \"$ORIGINAL_INSTALL\""
 
 # A dry run must never stamp anything either.
 echo "99.9.10" >"$SRC/VERSION"
 run_resync "$TGT" --dry-run
 assert_contains "a dry run does not re-stamp the version" \
     "$(cat "$TGT/.claude/skills/repo/install-metadata.json")" '"version": "99.9.9"'
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- resync migrates the legacy inline install timestamp to the sidecar --"
+DATE_SRC="$SCRATCH/date-src"; DATE_TGT="$SCRATCH/date-tgt"
+new_source "$DATE_SRC"
+new_target "$DATE_TGT"
+do_install "$DATE_SRC" "$DATE_TGT" --skills=help --no-codex
+DATE_META="$DATE_TGT/.claude/skills/repo/install-metadata.json"
+DATE_SIDE="$DATE_TGT/.claude/skills/repo/.install-local.json"
+INLINE_TIME="2026-07-17T14:23:45Z"
+jq -c --arg src "$DATE_SRC" --arg stamp "$INLINE_TIME" '. + {source: $src, installed_at: $stamp}' \
+    "$DATE_META" >"$DATE_META.new" && mv "$DATE_META.new" "$DATE_META"
+rm -f "$DATE_SIDE"
+printf '{{INSTALL_DATE}}\n' >"$DATE_SRC/commands/repo/help.md"
+
+BEFORE="$(tree_fingerprint "$DATE_TGT")"
+run_resync "$DATE_TGT" --dry-run
+assert_eq "legacy preview sees the new template" "2" "$RS_RC"
+assert_eq "legacy preview writes nothing" "$BEFORE" "$(tree_fingerprint "$DATE_TGT")"
+
+for pass in first second; do
+    run_resync "$DATE_TGT"
+    assert_eq "legacy $pass apply succeeds" "0" "$RS_RC"
+    assert_eq "legacy $pass apply preserves the full timestamp" "$INLINE_TIME" "$(jq -r .installed_at "$DATE_SIDE")"
+    assert_eq "legacy $pass apply removes both inline fields" "false" \
+        "$(jq 'has("installed_at") or has("source")' "$DATE_META")"
+    assert_eq "legacy $pass apply renders only the install date" "2026-07-17" "$(cat "$DATE_TGT/.claude/commands/repo/help.md")"
+done
+assert_contains "the migrated date causes no drift on the second apply" "$RS_OUT" "Already in sync"
+
+jq -c '.installed_at = "2025-01-02T03:04:05Z"' "$DATE_META" >"$DATE_META.new" && mv "$DATE_META.new" "$DATE_META"
+PATH="$UR_NOJQ_BIN" run_resync "$DATE_TGT"
+assert_eq "resync with conflicting timestamps succeeds" "0" "$RS_RC"
+assert_eq "the sidecar timestamp wins over the inline value" "$INLINE_TIME" "$(jq -r .installed_at "$DATE_SIDE")"
+assert_contains "rendering also uses the sidecar date" "$RS_OUT" "Already in sync"
 
 # ---------------------------------------------------------------------------
 echo ""
