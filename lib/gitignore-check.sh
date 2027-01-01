@@ -20,10 +20,19 @@
 # warn_gitignored_payload <target-abs> <path>...
 #
 # The given regular files and files under the given directories are checked in ONE
-# `git check-ignore --stdin -v` invocation (not one call per file). A match is
-# reported via whichever of `warning` (install.sh) or `warn`
-# (resync-installed.sh) the caller has defined — never via a hard failure, and
-# this function always returns 0 regardless of what it finds.
+# `git check-ignore --stdin -z -v` invocation (not one call per file), fed by
+# ONE `find` over every root. A match is reported via whichever of `warning`
+# (install.sh) or `warn` (resync-installed.sh) the caller has defined — never
+# via a hard failure, and this function always returns 0 regardless of what it
+# finds.
+#
+# Verbose mode names the rule that DECIDED each path, and that rule can be a
+# `!` exception which puts the file back under Git's control: `*.md` followed
+# by `!.claude/**/*.md` leaves every installed guide trackable. Such a record
+# is not a hit (repo#1718). Git reports the excluding rule instead when a
+# parent directory is ignored, since a `!` rule cannot restore a file there, so
+# the leading `!` is the whole test. A rule for a name that really starts with
+# `!` is written `\!name` and is reported like any other exclusion.
 #
 # Files the installer itself deliberately gitignores (the C6 machine-local
 # sidecar, `.install-local.json`) are excluded from the sweep: warning about a
@@ -51,7 +60,8 @@
 warn_gitignored_payload() {
   local target="$1"
   shift
-  local -a roots=("$@")
+  # With no starting point GNU find walks the current directory.
+  [[ $# -gt 0 ]] || return 0
 
   local emit
   if declare -f warning >/dev/null 2>&1; then
@@ -66,11 +76,45 @@ warn_gitignored_payload() {
   # error, so skip rather than print a confusing warning about git internals.
   git -C "$target" rev-parse --git-dir >/dev/null 2>&1 || return 0
 
-  local -a files=()
-  local root f rel
-  for root in "${roots[@]}"; do
-    [[ -e "$root" ]] || continue
-    while IFS= read -r f; do
+  # The paths stream from find to git and the records stream back, NUL
+  # separated, so a name is never split or quoted on the way. Nothing here
+  # reads an exit status: find fails on a root that is absent, and git exits 1
+  # when it matched nothing.
+  local source line pattern path record hidden=false
+  while IFS= read -r -d '' source && IFS= read -r -d '' line &&
+    IFS= read -r -d '' pattern && IFS= read -r -d '' path; do
+    [[ "$pattern" != '!'* ]] || continue
+    if [[ "$hidden" == false ]]; then
+      hidden=true
+      "$emit" "Installed file(s) are hidden by this repo's .gitignore (INSTALLER-CONTRACT.md C9)"
+      "$emit" "— they exist on disk but git will never track them:"
+    fi
+    # One line per file, even for a name that holds a line break.
+    record="  $path  <- $source:$line:$pattern"
+    "$emit" "${record//[[:cntrl:]]/?}"
+  done < <(gitignore_sweep_paths "$target" "$@" 2>/dev/null |
+    git -C "$target" check-ignore --stdin -z -v 2>/dev/null)
+  [[ "$hidden" == true ]] || return 0
+
+  "$emit" "If the path(s) above are meant to be tracked, fix the matching .gitignore rule"
+  "$emit" "(or relocate the file) so they get tracked. Everything under this sweep is"
+  "$emit" "installed payload, not runtime output — but double-check before un-ignoring:"
+  "$emit" "un-ignoring a path that legitimately belongs machine-local (e.g. one carrying"
+  "$emit" "absolute filesystem paths) would commit it instead of fixing anything."
+  return 0
+}
+
+# gitignore_sweep_paths <target-abs> <path>...
+#
+# The regular files among and under the given paths, relative to the target and
+# NUL separated, without the three kinds warn_gitignored_payload leaves out. A
+# function of its own so that the process substitution above holds no `case`:
+# bash 3.2 only counts parentheses there, and a pattern's `)` would close it.
+gitignore_sweep_paths() {
+  local target="$1" f rel
+  shift
+  find "$@" -type f -print0 |
+    while IFS= read -r -d '' f; do
       rel="${f#"$target"/}"
       case "$rel" in
         */.install-local.json | .install-local.json) continue ;;
@@ -79,33 +123,8 @@ warn_gitignored_payload() {
         # installer gitignores on purpose, like the sidecar above.
         */bin/loom-guard) continue ;;
       esac
-      files+=("$rel")
-    done < <(find "$root" -type f 2>/dev/null)
-  done
-  [[ ${#files[@]} -gt 0 ]] || return 0
-
-  # git check-ignore exits 1 when nothing is ignored (not an error condition
-  # here) and 0 when at least one path matched; `|| true` inside the
-  # substitution keeps that from tripping `set -e` in either caller.
-  local hits
-  hits="$(printf '%s\n' "${files[@]}" | git -C "$target" check-ignore --stdin -v 2>/dev/null || true)"
-  [[ -n "$hits" ]] || return 0
-
-  "$emit" "Installed file(s) are hidden by this repo's .gitignore (INSTALLER-CONTRACT.md C9)"
-  "$emit" "— they exist on disk but git will never track them:"
-  local line rule path
-  while IFS= read -r line; do
-    [[ -n "$line" ]] || continue
-    rule="${line%%$'\t'*}"
-    path="${line#*$'\t'}"
-    "$emit" "  $path  <- $rule"
-  done <<<"$hits"
-  "$emit" "If the path(s) above are meant to be tracked, fix the matching .gitignore rule"
-  "$emit" "(or relocate the file) so they get tracked. Everything under this sweep is"
-  "$emit" "installed payload, not runtime output — but double-check before un-ignoring:"
-  "$emit" "un-ignoring a path that legitimately belongs machine-local (e.g. one carrying"
-  "$emit" "absolute filesystem paths) would commit it instead of fixing anything."
-  return 0
+      printf '%s\0' "$rel"
+    done
 }
 
 # A fresh machine-local Antigravity install can keep both files out of Git
