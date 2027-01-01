@@ -165,8 +165,8 @@ uninstall_during_prompt() {
 
 # swap_after <tool> <suffix> <path> <replacement> <command...> — run <command>,
 # and move <replacement> to <path> as soon as <tool> has handled an argument list
-# ending in <suffix>. What was at <path> goes to <path>.aside. A shim on PATH does
-# it, so the change lands at an exact step rather than after a delay.
+# ending in <suffix>. What was at <path>, if anything, goes to <path>.aside. A shim
+# on PATH does it, so the change lands at an exact step rather than after a delay.
 swap_after() {
     local bin="$SCRATCH/swap-bin" tool="$1"
     rm -rf "$bin"; mkdir "$bin"
@@ -174,7 +174,7 @@ swap_after() {
 #!/usr/bin/env bash
 "$SWAP_REAL" "$@"; rc=$?
 if [[ "${!#}" == *"$SWAP_SUFFIX" && -e "$SWAP_IN" ]]; then
-    mv "$SWAP_PATH" "$SWAP_PATH.aside" && mv "$SWAP_IN" "$SWAP_PATH"
+    if [[ -e "$SWAP_PATH" || -L "$SWAP_PATH" ]]; then mv "$SWAP_PATH" "$SWAP_PATH.aside"; fi && mv "$SWAP_IN" "$SWAP_PATH"
 fi
 exit "$rc"
 SHIM
@@ -1952,33 +1952,71 @@ assert_eq "...and the run wires those dispatchers, keeping the other settings" "
     "$(installed_dispatchers "$ODD" "$ROOT/repo/stable/hooks/dispatch.sh")/$(jq -r .model "$ODD/.claude/settings.json")"
 assert_eq "...through the link, which it keeps (repo#1710)" "shared.json" "$(readlink "$ODD/.claude/settings.json" 2>/dev/null)"
 
-# A settings.json link is followed only to a regular file in this checkout
-# (repo#1710). One that leads outside is refused, and so is one whose file sits
-# in a copied directory the switch removes: the scan lets config.json through
-# as the tool's own, and the switch then moves it to .repo/.
-SL_OUTSIDE="$SCRATCH/settings-outside.json"; printf '%s' '{"model":"outside"}' >"$SL_OUTSIDE"
-for kind in outside removed; do
-    SL="$SCRATCH/settings-link-$kind"; new_target "$SL"; copy_install "$SL" -y
-    if [[ "$kind" == outside ]]; then
-        what="a settings.json link that leaves the checkout"; why="is not a regular file or a link to one inside $SL"
-        rm -f "$SL/.claude/settings.json"; ln -s "$SL_OUTSIDE" "$SL/.claude/settings.json"
-    else
-        what="a settings.json link into a copied directory"; why="inside the copied .claude/skills/repo that linking removes"
-        mv "$SL/.claude/settings.json" "$SL/.claude/skills/repo/config.json"
-        ln -s skills/repo/config.json "$SL/.claude/settings.json"
-    fi
+# settings.json is followed only to a regular file that is in this checkout and
+# stays put (repo#1710). Refused before anything changes: one that leads outside,
+# through its own link or through .claude; one reached through a copied directory
+# the switch removes, wherever the file itself is (the scan lets config.json
+# through as the tool's own); and one the run writes for its own use.
+SL_OUTSIDE="$SCRATCH/settings-outside"; mkdir "$SL_OUTSIDE"
+printf '%s' '{"model":"outside"}' >"$SL_OUTSIDE/shared.json"
+for kind in outside parent parent-empty removed through dotdot metadata agents-hooks; do
+    SL="$SCRATCH/settings-link-$kind"; new_target "$SL"
+    SL_SETTINGS="$SL/.claude/settings.json"
+    if [[ "$kind" != parent-empty ]]; then copy_install "$SL" -y; fi
+    case "$kind" in
+        outside)
+            what="a settings.json link that leaves the checkout"; why="is not a regular file or a link to one inside $SL"
+            rm -f "$SL_SETTINGS"; ln -s "$SL_OUTSIDE/shared.json" "$SL_SETTINGS" ;;
+        parent)
+            what="a settings.json in a .claude outside the checkout"; why="is not in a directory inside $SL"
+            mv "$SL/.claude" "$SL_OUTSIDE/claude"; ln -s "$SL_OUTSIDE/claude" "$SL/.claude" ;;
+        parent-empty)
+            what="a .claude outside the checkout with no settings.json yet"; why="is not in a directory inside $SL"
+            mkdir "$SL_OUTSIDE/claude-empty"; ln -s "$SL_OUTSIDE/claude-empty" "$SL/.claude" ;;
+        removed)
+            what="a settings.json link into a copied directory"; why="reached through the copied .claude/skills/repo that linking removes"
+            mv "$SL_SETTINGS" "$SL/.claude/skills/repo/config.json"
+            ln -s skills/repo/config.json "$SL_SETTINGS" ;;
+        through)
+            what="a settings.json link through a second link in a copied directory"; why="reached through the copied .claude/skills/repo that linking removes"
+            mv "$SL_SETTINGS" "$SL/backing.json"; ln -s "$SL/backing.json" "$SL/.claude/skills/repo/config.json"
+            ln -s skills/repo/config.json "$SL_SETTINGS" ;;
+        dotdot)
+            what="a settings.json link that climbs out of a copied directory"; why="reached through the copied .claude/skills/repo that linking removes"
+            mv "$SL_SETTINGS" "$SL/backing.json"; ln -s skills/repo/../../../backing.json "$SL_SETTINGS" ;;
+        metadata)
+            what="a settings.json link to the linked metadata file"; why="resolves to .repo/install-metadata.json, which linking writes for its own use"
+            mkdir -p "$SL/.repo"; mv "$SL_SETTINGS" "$SL/.repo/install-metadata.json"
+            ln -s ../.repo/install-metadata.json "$SL_SETTINGS" ;;
+        agents-hooks)
+            what="a settings.json link to the Antigravity hooks file"; why="resolves to .agents/hooks.json, which linking writes for its own use"
+            mv "$SL_SETTINGS" "$SL/.agents/hooks.json"; ln -s ../.agents/hooks.json "$SL_SETTINGS" ;;
+    esac
+    SL_FP="$(tree_fingerprint "$SL")"; SL_OUTSIDE_FP="$(tree_fingerprint "$SL_OUTSIDE")"
     preview_link "$SL"
     assert_eq "the preview over $what exits 0 and writes nothing" "no" "$PREVIEW_WROTE"
     assert_contains "...saying why" "$LINK_OUT" "$why"
     assert_contains "...warning that the real run stops" "$LINK_OUT" "The real run stops there and writes nothing"
     assert_not_contains "...and listing no write" "$LINK_OUT" "Would write:"
-    SL_FP="$(tree_fingerprint "$SL")"
     link_install "$SL" --link --root "$ROOT" -y
     assert_eq "...and the run refuses it (exit 1)" "1" "$LINK_RC"
     assert_contains "...for the same reason" "$LINK_OUT" "$why"
     assert_eq "...changing nothing in the consumer" "$SL_FP" "$(tree_fingerprint "$SL")"
+    assert_eq "...or outside it" "$SL_OUTSIDE_FP" "$(tree_fingerprint "$SL_OUTSIDE")"
 done
-assert_eq "...or in the file outside the checkout" '{"model":"outside"}' "$(cat "$SL_OUTSIDE")"
+# A .claude that is itself a link stays usable while it leads into the checkout.
+SLI="$SCRATCH/settings-link-inside"; new_target "$SLI"; mkdir -p "$SLI/config/claude"
+ln -s config/claude "$SLI/.claude"; printf '%s' '{"model":"kept"}' >"$SLI/config/claude/settings.json"
+preview_link "$SLI"
+link_install "$SLI" --link --root "$ROOT" -y
+assert_eq "a .claude linked to a directory in the checkout still links, as previewed" "0/Bash startup resume/kept" \
+    "$LINK_RC/$PREVIEWED/$(jq -r .model "$SLI/config/claude/settings.json")"
+assert_eq "...wiring the file behind it" "$PREVIEWED" "$(installed_dispatchers "$SLI" "$ROOT/repo/stable/hooks/dispatch.sh")"
+# So does a checkout named through a link, before it has a .claude at all.
+SLV="$SCRATCH/settings-via-link"; new_target "$SLV"; ln -s "$SLV" "$SLV-alias"
+link_install "$SLV-alias" --link --root "$ROOT" -y
+assert_eq "a first link through a symlinked checkout path exits 0" "0" "$LINK_RC"
+assert_eq "...and wires all three dispatchers" "Bash startup resume" "$(installed_dispatchers "$SLV" "$ROOT/repo/stable/hooks/dispatch.sh")"
 
 # The link is resolved again before the hooks are published. Here it is pointed
 # at another file of the checkout while the payload links are written: that
@@ -1999,6 +2037,58 @@ assert_eq "...without writing the file it was staged from" "$SW_FIRST" "$(cksum 
 assert_eq "...or the file the link names now" '{"model":"second"}' "$(cat "$SW/other-settings.json")"
 assert_eq "...or leaving its staging directory behind" "" "$(find "$SW" -name '.settings.*' 2>/dev/null)"
 if [[ ! -e "$SW/.repo/install-metadata.json" ]]; then ok "...or recording a linked install"; else no "...or recording a linked install"; fi
+
+# The same checks hold when the re-link has nothing to write, and for the file
+# behind the link: what is there now may lack the hooks, hold a save the staged
+# copy never saw, or block whoever opens it. In each case the run stops and
+# leaves what it found.
+SAVED='{"model":"saved-later","other":"keep"}'
+for kind in relink-retarget relink-fifo relink-save switch-save first-save; do
+    SV="$SCRATCH/settings-$kind"; new_target "$SV"; mkdir -p "$SV/.claude"
+    SV_LINK="$SV/.claude/settings.json"; SV_BACKING="$SV/project-settings.json"; SV_IN="$SV/.claude/swap-in"
+    if [[ "$kind" != first-save ]]; then
+        echo '{"model":"initial"}' >"$SV_BACKING"; ln -s ../project-settings.json "$SV_LINK"
+    fi
+    case "$kind" in
+        relink-*) link_install "$SV" --link --root "$ROOT" -y ;;
+        switch-*) copy_install "$SV" -y ;;
+    esac
+    SV_PATH="$SV_BACKING"; SV_WHY="$SV_BACKING changed while the links were written"; SV_NEXT="left as it is. Re-run install.sh --link"
+    case "$kind" in
+        relink-retarget)
+            what="a re-link whose settings.json link is pointed at a file without the hooks"
+            printf '%s' "$SAVED" >"$SV/other-settings.json"; ln -s ../other-settings.json "$SV_IN"
+            SV_PATH="$SV_LINK"; SV_WHY="stopped resolving to $SV_BACKING" ;;
+        relink-fifo)
+            what="a re-link whose settings file becomes a FIFO"; mkfifo "$SV_IN"
+            SV_WHY="stopped resolving to $SV_BACKING" ;;
+        relink-save) what="a re-link during which the settings file is saved"; printf '%s' "$SAVED" >"$SV_IN" ;;
+        switch-save)
+            what="a switch during which the settings file is saved"; printf '%s' "$SAVED" >"$SV_IN"
+            SV_NEXT="Remove its Repo Skills entries by hand" ;;
+        first-save)
+            what="a first link during which settings.json is created"; printf '%s' "$SAVED" >"$SV_IN"
+            SV_PATH="$SV_LINK"; SV_WHY="$SV_LINK changed while the links were written" ;;
+    esac
+    SV_META="$(cksum <"$SV/.repo/install-metadata.json" 2>/dev/null || echo none)"
+    LINK_OUT="$(cd "$SV" && swap_after ln .claude/skills/repo "$SV_PATH" "$SV_IN" \
+        run_bounded 60 bash "$INSTALL_SH" --link --root "$ROOT" -y "$SV" 2>&1 </dev/null)"; LINK_RC=$?
+    if [[ "$kind" != first-save ]]; then assert_swapped "$SV_PATH"; fi
+    assert_eq "$what stops (exit 1)" "1" "$LINK_RC"
+    assert_contains "...saying what happened to the file" "$LINK_OUT" "$SV_WHY"
+    assert_contains "...and what to do next" "$LINK_OUT" "$SV_NEXT"
+    if [[ "$kind" == relink-fifo ]]; then
+        if [[ -p "$SV_BACKING" ]]; then ok "...without opening or replacing the FIFO"; else no "...without opening or replacing the FIFO"; fi
+    else
+        assert_eq "...keeping what settings.json holds now" "$SAVED" "$(cat "$SV_LINK")"
+    fi
+    assert_eq "...recording no new install" "$SV_META" "$(cksum <"$SV/.repo/install-metadata.json" 2>/dev/null || echo none)"
+    assert_eq "...and leaving no staging directory behind" "" "$(find "$SV" -name '.settings.*' 2>/dev/null)"
+done
+# The advice works: with the file left alone, the next run merges into the save.
+link_install "$SV" --link --root "$ROOT" -y
+assert_eq "a re-run merges the hooks into the saved file" "0/Bash startup resume/saved-later keep" \
+    "$LINK_RC/$(installed_dispatchers "$SV" "$ROOT/repo/stable/hooks/dispatch.sh")/$(jq -r '.model + " " + .other' "$SV_LINK")"
 
 # Copying mode 0444 onto the staging file makes mv prompt only on a terminal.
 # The preview suppresses that prompt, so the user cannot see why it waits.
