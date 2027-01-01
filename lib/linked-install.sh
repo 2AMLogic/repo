@@ -113,6 +113,71 @@ LINKED_HOOK_JQ='def linked_dispatch($l):
   def is_ours($c; $l): ((.command // "") == $c or (.command // "") == ("\"" + $c + "\"") or linked_dispatch($l));
   def is_ours($c): is_ours($c; ""); '
 
+# Follow a settings symlink only to a regular file inside the consumer checkout.
+hook_settings_path() {
+  local path="$1" root
+  if [[ -L "$path" ]]; then
+    if ! path="$(realpath "$1" 2>/dev/null)" ||
+       ! root="$(cd "$TARGET" && pwd -P)" ||
+       [[ "$path" != "${root%/}/"* || ! -f "$path" || ! "$path" -ef "$1" ]]; then
+      warning "Skipping hook settings update: cannot resolve $1 to a regular file inside $TARGET. Update the hook commands by hand." >&2
+      return 1
+    fi
+  elif [[ -e "$path" && ! -f "$path" ]]; then
+    warning "Skipping hook settings update: $path is not a regular file." >&2
+    return 1
+  fi
+  printf '%s\n' "$path"
+}
+
+# Stage jq output beside the resolved destination so publication is one rename.
+# Keep the copy writable during staging, even if the original is read-only.
+write_hook_settings() (
+  local settings="$1" tmp mode
+  shift
+  tmp="$(mktemp "${settings%/*}/.settings.XXXXXX")" || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  cp -p "$settings" "$tmp" || return 1
+  mode="$(stat -c '%a' "$tmp" 2>/dev/null || stat -f '%Lp' "$tmp")" || return 1
+  chmod u+w "$tmp" || return 1
+  jq "$@" "$settings" >"$tmp" || return 1
+  chmod "$mode" "$tmp" || return 1
+  mv -f "$tmp" "$settings"
+)
+
+# remove_hook_entries <resolved-settings> <space-separated events> <jq predicate> <label> [jq args...]
+# Only the caller's fixed predicate is jq source. Pass commands and paths via
+# --arg. Keep untouched groups (even empty ones) and skip the write on a no-op.
+remove_hook_entries() {
+  local settings="$1" events="$2" predicate="$3" label="$4" defs
+  shift 4
+  [[ -f "$settings" ]] || return 0
+  defs="$LINKED_HOOK_JQ def ours: $predicate;"'
+    def affected_group: any(.hooks[]?; ours);
+    def affected_events:
+      ($events | split(" ")[]) as $key
+      | select(.hooks[$key] | type == "array" and any(.[]; affected_group))
+      | $key;'
+  jq -se --arg events "$events" "$@" "$defs"'
+    length == 1 and (.[0] | any(affected_events; true))
+  ' "$settings" >/dev/null 2>&1 || return 0
+
+  if write_hook_settings "$settings" --arg events "$events" "$@" "$defs"'
+    reduce affected_events as $key (.;
+      .hooks[$key] |= map(
+        if affected_group then
+          .hooks |= map(select(ours | not)) | select(.hooks != [])
+        else . end)
+      | if .hooks[$key] == [] then del(.hooks[$key]) else . end)
+    | if .hooks == {} then del(.hooks) else . end
+  '; then
+    success "Removed $label from .claude/settings.json"
+  else
+    warning "Failed to update $settings — left unchanged"
+    return 1
+  fi
+}
+
 # ============================================================================
 # GLOBAL INSTALL (repo#1554) — `install.sh --global` / `uninstall.sh --global`.
 #

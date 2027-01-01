@@ -774,36 +774,13 @@ linked_add_hook() {
 # names the dispatcher (PreToolUse and SessionStart), pruning containers that
 # become empty. Also the linked -> copy switch's cleanup.
 linked_unwire_settings() {
-  local settings="$1" l="$2" tmp
-  [[ -n "$l" && -f "$settings" ]] || return 0
+  local settings l="$2"
+  [[ -n "$l" ]] || return 0
+  settings="$(hook_settings_path "$1")" || return 0
+  [[ -f "$settings" ]] || return 0
   jq -se 'length == 1 and (.[0] | type == "object")' "$settings" >/dev/null || error "invalid settings in $settings"
-  if ! jq -e --arg l "$l" "$LINKED_HOOK_JQ"'
-        any( (.hooks.PreToolUse // [])[], (.hooks.SessionStart // [])[];
-             any((.hooks // [])[]?; linked_dispatch($l)))
-      ' "$settings" >/dev/null 2>&1; then
-    return 0
-  fi
-  tmp="$(mktemp)"
-  if jq --arg l "$l" "$LINKED_HOOK_JQ"'
-        def ours: linked_dispatch($l);
-        def strip: [ .[] | if ((.hooks // []) | any(.[]?; ours))
-            then (.hooks |= map(select(ours | not)))
-                 | if (.hooks | length) == 0 then empty else . end
-            else . end ];
-        if (.hooks.PreToolUse | type) == "array" then .hooks.PreToolUse |= strip else . end
-        | if (.hooks.SessionStart | type) == "array" then .hooks.SessionStart |= strip else . end
-        | if ((.hooks.PreToolUse // []) | length) == 0 then .hooks |= del(.PreToolUse) else . end
-        | if ((.hooks.SessionStart // []) | length) == 0 then .hooks |= del(.SessionStart) else . end
-        | if (.hooks | length) == 0 then del(.hooks) else . end
-      ' "$settings" >"$tmp"; then
-    mv "$tmp" "$settings" || return 1
-    success "Removed the linked Repo Skills dispatcher entries from .claude/settings.json"
-  else
-    rm -f "$tmp"
-    warning "Failed to update $settings — left unchanged"
-    return 1
-  fi
-  return 0
+  remove_hook_entries "$settings" "PreToolUse SessionStart" 'linked_dispatch($l)' \
+    "the linked Repo Skills dispatcher entries" --arg l "$l"
 }
 
 # settings_strip_copy_hook <settings> <hook-key> <cmd> <abs-spelling> <label> —
@@ -811,31 +788,8 @@ linked_unwire_settings() {
 # prune containers that become empty. The copy -> linked switch uses it so the
 # consumer never carries both wirings.
 settings_strip_copy_hook() {
-  local settings="$1" key="$2" c="$3" abs="$4" label="$5" tmp
-  if [[ ! -f "$settings" ]]; then return 0; fi
-  if ! jq -e --arg key "$key" --arg c "$c" --arg abs "$abs" "$GUARD_IS_OURS_JQ"'
-        (.hooks[$key] // []) | any(.[]?; (.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs)))
-      ' "$settings" >/dev/null 2>&1; then
-    return 0
-  fi
-  tmp="$(mktemp)"
-  if jq --arg key "$key" --arg c "$c" --arg abs "$abs" "$GUARD_IS_OURS_JQ"'
-        .hooks[$key] |= [ .[]
-          | if ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs)))
-            then (.hooks |= map(select((is_ours($c) or is_ours($abs)) | not)))
-                 | if (.hooks | length) == 0 then empty else . end
-            else . end ]
-        | if ((.hooks[$key] // []) | length) == 0 then .hooks |= del(.[$key]) else . end
-        | if (.hooks | length) == 0 then del(.hooks) else . end
-      ' "$settings" >"$tmp"; then
-    mv "$tmp" "$settings" || return 1
-    info "Removed the copy-mode $label from .claude/settings.json"
-  else
-    rm -f "$tmp"
-    warning "Failed to update $settings — left unchanged"
-    return 1
-  fi
-  return 0
+  remove_hook_entries "$1" "$2" 'is_ours($c) or is_ours($abs)' \
+    "the copy-mode $5" --arg c "$3" --arg abs "$4"
 }
 
 # linked_foreign_files <abs-dir> <consumer-rel> — print every file under a
@@ -1723,39 +1677,6 @@ saved_guard_policy() {
 # exactly the historical predicate.
 GUARD_IS_OURS_JQ="$LINKED_HOOK_JQ"
 
-# Copy-mode hooks share one consumer settings file. When it is a symlink,
-# update its backing file only if we can resolve it inside this checkout.
-copy_hook_settings_path() {
-  local path="$SETTINGS_JSON" root
-  if [[ -L "$path" ]]; then
-    if ! path="$(realpath "$SETTINGS_JSON" 2>/dev/null)" ||
-       ! root="$(cd "$TARGET" && pwd -P)" ||
-       [[ "$path" != "${root%/}/"* || ! -f "$path" || ! "$path" -ef "$SETTINGS_JSON" ]]; then
-      warning "Skipping hook settings migration: cannot resolve $SETTINGS_JSON to a regular file inside $TARGET. Update the hook commands by hand." >&2
-      return 1
-    fi
-  elif [[ -e "$path" && ! -f "$path" ]]; then
-    warning "Skipping hook settings migration: $path is not a regular file." >&2
-    return 1
-  fi
-  printf '%s\n' "$path"
-}
-
-# Stage jq output beside the resolved destination so publication is one rename.
-# Keep the copy writable during staging, even if the original is read-only.
-write_hook_settings() (
-  local settings="$1" tmp mode
-  shift
-  tmp="$(mktemp "${settings%/*}/.settings.XXXXXX")" || return 1
-  trap 'rm -f -- "$tmp"' EXIT
-  cp -p "$settings" "$tmp" || return 1
-  mode="$(stat -c '%a' "$tmp" 2>/dev/null || stat -f '%Lp' "$tmp")" || return 1
-  chmod u+w "$tmp" || return 1
-  jq "$@" "$settings" >"$tmp" || return 1
-  chmod "$mode" "$tmp" || return 1
-  mv -f "$tmp" "$settings"
-)
-
 # quote_own_hook_entries <settings-file> <event> <our-cmd>
 # Rewrite each bare <our-cmd> under hooks.<event> to its double-quoted form.
 # The command is run by a shell, so a bare ${CLAUDE_PROJECT_DIR}/... is split
@@ -2104,7 +2025,7 @@ success_installed() {  # <dest-rel>
 # onto the file: a mid-read jq failure would truncate it).
 merge_settings_hook() {
   local settings cmd="$HOOK_CMD"
-  settings="$(copy_hook_settings_path)" || return 0
+  settings="$(hook_settings_path "$SETTINGS_JSON")" || return 0
   [[ -f "$settings" ]] || (umask 077; echo '{}' >"$settings")
 
   # Refuse to touch a malformed file rather than risk corrupting it.
@@ -2163,7 +2084,7 @@ merge_settings_hook() {
 # call this: opt-out leftovers stay an explicit operator action, repo#557.)
 unwire_own_guard() {
   local settings cmd="$HOOK_CMD" script="$TARGET/$HOOK_INSTALL_REL"
-  settings="$(copy_hook_settings_path)" || return 0
+  settings="$(hook_settings_path "$SETTINGS_JSON")" || return 0
   if [[ -f "$settings" ]]; then
     if ! jq -e . "$settings" >/dev/null 2>&1; then
       warning "Skipping guard unwiring: $settings is not valid JSON (remove the Repo Skills guard entry by hand)"
@@ -2200,7 +2121,7 @@ unwire_own_guard() {
 # or another tool's — are appended to, never replaced.
 merge_settings_sessionstart_hook() {
   local settings cmd="$SESSIONSTART_HOOK_CMD" sources_json flags rewrote complete
-  settings="$(copy_hook_settings_path)" || return 0
+  settings="$(hook_settings_path "$SETTINGS_JSON")" || return 0
   # Absolute spelling of the same script (a harness or agent may have expanded
   # ${CLAUDE_PROJECT_DIR}): ours, so never "foreign" and never wired twice — but
   # not "already wired" either. It is rewritten to $canon below, because a hook

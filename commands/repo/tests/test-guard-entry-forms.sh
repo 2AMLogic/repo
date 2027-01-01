@@ -4,10 +4,8 @@
 # Usage: ./commands/repo/tests/test-guard-entry-forms.sh
 # Exit code 0 = all tests pass, 1 = failures detected.
 #
-# install.sh's deferral heal (unwire_own_guard) and uninstall.sh's
-# remove_settings_hook_entry used to match our settings.json entry by exact
-# string equality, so the quoted form of the command (the path wrapped in
-# escaped quotes) was left behind pointing at a deleted script. Both forms must
+# When install.sh defers to another guard, or uninstall.sh removes ours,
+# a quoted command used to stay wired to a deleted script. Both forms must
 # be removed, other hooks in the same matcher kept, and a re-run be a no-op.
 
 set -uo pipefail
@@ -195,6 +193,53 @@ if [[ -e "$SCRATCH/missing.json" ]]; then
 else
     ok "reinstall leaves the dangling link target absent"
 fi
+
+ln -sfn "$SCRATCH/bare.json" "$SETTINGS"
+BEFORE="$(cksum <"$SCRATCH/bare.json")"
+OUT="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" -y "$T" 2>&1 </dev/null)" || no "uninstall with external link" "$OUT"
+assert_contains "uninstall warns about the external link" "$OUT" "Skipping hook settings"
+assert_not_contains "uninstall does not claim to remove external hooks" "$OUT" "from .claude/settings.json"
+assert_eq "uninstall preserves the external link" "$SCRATCH/bare.json" "$(readlink "$SETTINGS")"
+assert_eq "uninstall leaves external settings byte-identical" "$BEFORE" "$(cksum <"$SCRATCH/bare.json")"
+
+echo ""; echo "-- uninstall restores the consumer's settings --"
+# Share the Bash group with our guard and leave a separate empty group intact.
+ORIGINAL="$(jq -ncS --arg u "$UNRELATED" '{custom:"keep", hooks:{PreToolUse:[
+    {matcher:"Bash", hooks:[{type:"command", command:$u}]}, {matcher:"Edit", hooks:[]}]}}')"
+for layout in regular symlink; do
+    T="$SCRATCH/dir with space/uninstall-$layout"
+    mkdir -p "$T/.claude"; git_fixture_init "$T"
+    SETTINGS="$T/.claude/settings.json"
+    BACKING="$SETTINGS"
+    if [[ "$layout" == symlink ]]; then
+        BACKING="$T/project-settings.json"
+        ln -s ../project-settings.json "$SETTINGS"
+    fi
+    printf '%s\n' "$ORIGINAL" >"$BACKING"
+    chmod 0640 "$BACKING"
+    HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null || no "$layout install" "exit $?"
+    assert_eq "$layout install wires the guard and both handoff commands" "3" "$(all_cmds "$T" | grep -c 'skills/repo/hooks/')"
+    OUT="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" -y "$T" 2>&1 </dev/null)" || no "$layout uninstall" "$OUT"
+    if [[ "$layout" == symlink ]]; then
+        assert_eq "uninstall preserves the relative settings link" "../project-settings.json" "$(readlink "$SETTINGS")"
+    fi
+    assert_eq "$layout uninstall preserves mode 0640" "$BACKING" "$(find "$BACKING" -perm 0640)"
+    assert_eq "$layout uninstall removes only our hooks from the backing file" "$ORIGINAL" "$(jq -cS . "$BACKING")"
+done
+
+for scenario in invalid foreign-only; do
+    T="$SCRATCH/uninstall-$scenario"; mkdir -p "$T"; git_fixture_init "$T"
+    HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --no-codex "$T" >/dev/null 2>&1 </dev/null || no "$scenario install" "exit $?"
+    SETTINGS="$T/.claude/settings.json"
+    if [[ "$scenario" == invalid ]]; then
+        printf '{' >>"$SETTINGS"
+    else
+        printf '%s\n' "$ORIGINAL" >"$SETTINGS"
+    fi
+    BEFORE="$(cksum <"$SETTINGS")"
+    OUT="$(HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" -y "$T" 2>&1 </dev/null)" || no "$scenario uninstall" "$OUT"
+    assert_eq "uninstall leaves $scenario settings byte-identical" "$BEFORE" "$(cksum <"$SETTINGS")"
+done
 
 echo ""; echo "-- hook settings with mode 0444 --"
 if [[ "$EUID" -eq 0 ]]; then
