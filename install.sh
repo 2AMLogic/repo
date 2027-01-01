@@ -2608,19 +2608,24 @@ else
   CODEX_INSTALLED=true
 
   # Shared reference guides, same payload as the Claude surface (rendered, never
-  # symlinked: the Codex copy is generated like SKILL.md).
+  # symlinked: the Codex copy is generated like SKILL.md). Written through the
+  # same install_file() as the Claude surface so copy mode never writes THROUGH
+  # a link at a guide's destination (repo#1660): DEV is scoped to the call, so
+  # the metadata below still records the install's own mode.
   _ref_count=0
   for _ref in "$SOURCE_ROOT"/skills/repo/references/*.md; do
     [[ -f "$_ref" ]] || continue
     mkdir -p "$TARGET/$CODEX_REFERENCES_REL"
-    _ref_name="$(basename "$_ref")"
-    if resync_ignore_is_pinned "$CODEX_REFERENCES_REL/$_ref_name"; then
-      info "Pinned (repo-owned, left alone): $CODEX_REFERENCES_REL/$_ref_name"
-    else
-      render <"$_ref" >"$TARGET/$CODEX_REFERENCES_REL/$_ref_name"
-      assert_no_placeholders "$TARGET/$CODEX_REFERENCES_REL/$_ref_name" "$CODEX_REFERENCES_REL/$_ref_name"
-      _ref_count=$((_ref_count + 1))
+    _guide="$CODEX_REFERENCES_REL/$(basename "$_ref")"
+    # install_file() refuses a symlinked parent before it consults the pins,
+    # which would fail an install that writes none of them: report the pinned
+    # guides first, and let the writer refuse the first unpinned one.
+    if [[ -L "$TARGET/$CODEX_REFERENCES_REL" ]] && resync_ignore_is_pinned "$_guide"; then
+      info "Pinned (repo-owned, left alone): $_guide"
+      continue
     fi
+    DEV=false install_file "$_ref" "$TARGET/$_guide" "$_guide"
+    [[ "$INSTALL_FILE_SKIPPED" == true ]] || _ref_count=$((_ref_count + 1))
   done
   success "Installed $_ref_count reference guides into $CODEX_REFERENCES_REL/"
 

@@ -330,6 +330,117 @@ fi
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- a link at a Codex reference guide is replaced, not written through (repo#1660) --"
+# The Codex copy of the shared guides used to be a bare redirect, which follows
+# a link at the destination: a consumer that pointed a guide at its own notes
+# lost them on an otherwise successful install. The Codex loop now writes
+# through the same install_file() as the Claude surface, in both modes (--dev
+# renders the Codex guides like SKILL.md; it never links them).
+# Its own source copy, so this case stands or falls without the ones above.
+SRC3="$SCRATCH/src-codex"
+NOTES="$SCRATCH/codex-notes.md"
+CODEX_REFS=".agents/skills/repo/references"
+GUIDE="guard-config.md"
+FIRST_GUIDE="$(basename "$(printf '%s\n' "$REPO_ROOT"/skills/repo/references/*.md | head -n 1)")"
+new_source "$SRC3"
+for mode_label in copy dev; do
+    CDX="$SCRATCH/codex-$mode_label"
+    new_target "$CDX"
+    printf 'LOCAL NOTES\n' >"$NOTES"
+    mkdir -p "$CDX/$CODEX_REFS"
+    ln -s "$NOTES" "$CDX/$CODEX_REFS/$GUIDE"
+    if [[ "$mode_label" == dev ]]; then
+        run_install "$SRC3" "$CDX" --dev
+    else
+        run_install "$SRC3" "$CDX"
+    fi
+    assert_eq "the $mode_label install over a linked Codex guide exits 0" "0" "$INSTALL_RC"
+    if cmp -s "$NOTES" <<<"LOCAL NOTES"; then
+        ok "the notes the Codex guide pointed at are intact ($mode_label)"
+    else
+        no "the notes the Codex guide pointed at are intact ($mode_label)"
+    fi
+    if [[ -f "$CDX/$CODEX_REFS/$GUIDE" && ! -L "$CDX/$CODEX_REFS/$GUIDE" ]]; then
+        ok "the Codex guide is a regular rendered file now ($mode_label)"
+    else
+        no "the Codex guide is a regular rendered file now ($mode_label)"
+    fi
+    assert_eq "the rendered Codex guide honors umask 027 ($mode_label)" "640" \
+        "$(stat -c '%a' "$CDX/$CODEX_REFS/$GUIDE" 2>/dev/null || stat -f '%Lp' "$CDX/$CODEX_REFS/$GUIDE")"
+    assert_eq "the rendered Codex guide equals the Claude surface's rendering ($mode_label)" \
+        "$(cat "$SCRATCH/codex-copy/.claude/skills/repo/references/$GUIDE")" "$(cat "$CDX/$CODEX_REFS/$GUIDE")"
+    assert_contains "the replaced link is reported ($mode_label)" "$INSTALL_OUT" "$SWITCH_NOTICE"
+    assert_contains "every Codex guide counts as written ($mode_label)" \
+        "$INSTALL_OUT" "Installed $N_REFS reference guides into $CODEX_REFS/"
+    assert_contains "the Codex metadata records the install's own mode ($mode_label)" \
+        "$(cat "$CDX/.agents/skills/repo/install-metadata.json")" "\"dev\": $([[ "$mode_label" == dev ]] && echo true || echo false)"
+done
+
+# A symlinked references directory leads into some other tree: copy mode
+# refuses to write through it, as it does for the Claude surface. The writer
+# checks parents before pins, so the pinned guides are reported first and only
+# an install with a guide to write is refused.
+LINKED_REFS="$SCRATCH/codex-linked-refs"
+OUTSIDE="$SCRATCH/codex-outside"
+new_target "$LINKED_REFS"
+mkdir -p "$LINKED_REFS/.agents/skills/repo" "$OUTSIDE"
+ln -s "$OUTSIDE" "$LINKED_REFS/$CODEX_REFS"
+run_install "$SRC3" "$LINKED_REFS"
+assert_eq "the copy install over a symlinked references directory exits 1" "1" "$INSTALL_RC"
+assert_contains "it refuses to write through the directory link" \
+    "$INSTALL_OUT" "refusing to write $CODEX_REFS/$FIRST_GUIDE: $CODEX_REFS is a symlink"
+assert_eq "nothing was written through the directory link" "" "$(ls -A "$OUTSIDE")"
+assert_eq "the directory link itself is left alone" "$OUTSIDE" "$(readlink "$LINKED_REFS/$CODEX_REFS")"
+
+PIN_ONE="$SCRATCH/codex-pin-one"
+OUTSIDE_ONE="$SCRATCH/codex-outside-one"
+new_target "$PIN_ONE"
+mkdir -p "$PIN_ONE/.agents/skills/repo" "$PIN_ONE/.repo" "$OUTSIDE_ONE"
+ln -s "$OUTSIDE_ONE" "$PIN_ONE/$CODEX_REFS"
+printf '%s\n' "$CODEX_REFS/$FIRST_GUIDE" >"$PIN_ONE/.repo/resync-ignore"
+run_install "$SRC3" "$PIN_ONE"
+assert_eq "one pinned guide does not make the directory link writable: exits 1" "1" "$INSTALL_RC"
+assert_contains "the pinned guide is reported before the refusal" \
+    "$INSTALL_OUT" "Pinned (repo-owned, left alone): $CODEX_REFS/$FIRST_GUIDE"
+assert_contains "the refusal still names the first guide that would be written" \
+    "$INSTALL_OUT" "refusing to write $CODEX_REFS/"
+assert_eq "nothing was written through the directory link (one pin)" "" "$(ls -A "$OUTSIDE_ONE")"
+
+PIN_ALL="$SCRATCH/codex-pin-all"
+OUTSIDE_ALL="$SCRATCH/codex-outside-all"
+new_target "$PIN_ALL"
+mkdir -p "$PIN_ALL/.agents/skills/repo" "$PIN_ALL/.repo" "$OUTSIDE_ALL"
+ln -s "$OUTSIDE_ALL" "$PIN_ALL/$CODEX_REFS"
+for _g in "$SRC3"/skills/repo/references/*.md; do
+    printf '%s\n' "$CODEX_REFS/$(basename "$_g")"
+done >"$PIN_ALL/.repo/resync-ignore"
+run_install "$SRC3" "$PIN_ALL"
+assert_eq "a fully pinned references directory needs no write: exits 0" "0" "$INSTALL_RC"
+assert_eq "every pinned guide is reported" "$N_REFS" \
+    "$(printf '%s\n' "$INSTALL_OUT" | grep -c "Pinned (repo-owned, left alone): $CODEX_REFS/")"
+assert_contains "no guide is counted as written through the directory link" \
+    "$INSTALL_OUT" "Installed 0 reference guides into $CODEX_REFS/"
+assert_eq "nothing was written through the directory link (all pinned)" "" "$(ls -A "$OUTSIDE_ALL")"
+
+# An ordinary pin on the Codex surface: the helper handles it, and the pinned
+# guide is not counted as written.
+PIN_ORD="$SCRATCH/codex-pin-ordinary"
+new_target "$PIN_ORD"
+mkdir -p "$PIN_ORD/$CODEX_REFS" "$PIN_ORD/.repo"
+printf 'LOCAL FORK\n' >"$PIN_ORD/$CODEX_REFS/$FIRST_GUIDE"
+printf '%s\n' "$CODEX_REFS/$FIRST_GUIDE" >"$PIN_ORD/.repo/resync-ignore"
+run_install "$SRC3" "$PIN_ORD"
+assert_eq "the copy install with an ordinarily pinned Codex guide exits 0" "0" "$INSTALL_RC"
+assert_contains "the pinned Codex guide is left alone" \
+    "$INSTALL_OUT" "Pinned (repo-owned, left alone): $CODEX_REFS/$FIRST_GUIDE"
+assert_eq "the pinned Codex guide is not counted as written" \
+    "Installed $((N_REFS - 1)) reference guides into $CODEX_REFS/" \
+    "$(printf '%s\n' "$INSTALL_OUT" | grep -o "Installed [0-9]* reference guides into $CODEX_REFS/")"
+assert_eq "the local fork of the pinned guide survives" "LOCAL FORK" "$(cat "$PIN_ORD/$CODEX_REFS/$FIRST_GUIDE")"
+assert_eq "every other guide was written" "$N_REFS" "$(ls "$PIN_ORD/$CODEX_REFS" | wc -l | tr -d ' ')"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "-- --dev over the copy install links again (the switch works both ways) --"
 run_install "$SRC" "$TGT" --dev
 assert_eq "a dev install over the copy install exits 0" "0" "$INSTALL_RC"
