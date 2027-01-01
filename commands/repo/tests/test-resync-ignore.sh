@@ -351,6 +351,84 @@ assert_contains "the slashless entry is reported as a dead pin instead" "$RS_OUT
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "4b. A pin covers the file's mode too — neither writer chmods a pinned hook or helper (repo#1646)"
+# ---------------------------------------------------------------------------
+# Every survival check above compares bytes, and so does tree_fingerprint(). A
+# writer that only chmods a file changes none of them: install.sh reported the
+# guard and the four helper scripts as "left alone" and then ran `chmod +x` on
+# each, so under umask 022 a pinned 0700 came back 0711 and a pinned 0644 came
+# back 0755 — a mode change git records, on files the consumer declared theirs.
+#
+# The pins use both entry shapes and both lists: the guard by exact path in
+# .repo/resync-ignore, the helpers through a directory entry in the skill-level
+# list. The unpinned handoff hook is the positive control. Its execute bit is
+# taken away before each writer, which must give it back: without that, a writer
+# that had simply stopped setting modes would pass every pinned check here.
+file_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+MODE_GUARD=".claude/skills/repo/hooks/guard-destructive.sh"
+MODE_HELPER=".claude/skills/repo/scripts/repo-optimize-ci.py"
+MODE_LINKED=".claude/skills/repo/scripts/repo-org-policy.py"
+MODE_CONTROL=".claude/skills/repo/hooks/session-start-handoff.sh"
+MODE_EXECUTABLES=(
+    "$MODE_GUARD" "$MODE_CONTROL"
+    .claude/skills/repo/hooks/guard-agy-bridge.sh
+    .claude/skills/repo/hooks/agy-handoff.sh
+    .claude/skills/repo/scripts/repo-scrub-forks.sh
+    "$MODE_LINKED" "$MODE_HELPER"
+    .claude/skills/repo/scripts/resync-installed.sh
+)
+# `chmod +x` adds only the bits the umask allows, so the modes a regression
+# produces depend on it. Pin it for this case; restored below.
+MODE_UMASK="$(umask)"; umask 022
+T4M="$SCRATCH/t4m"; new_target "$T4M"
+do_install "$SRC" "$T4M" --no-codex
+assert_eq "baseline install exits 0" "0" "$IN_RC"
+# Each of these is its own install_file() call, so each is checked on its own.
+MODE_NOT_EXEC=""
+for f in "${MODE_EXECUTABLES[@]}"; do
+    [[ -f "$T4M/$f" && -x "$T4M/$f" ]] || MODE_NOT_EXEC+="$f "
+done
+assert_eq "a fresh install leaves every hook and helper executable" "" "$MODE_NOT_EXEC"
+
+mkdir -p "$T4M/.repo" "$T4M/tools"
+printf '%s\n' "$MODE_GUARD" >"$T4M/$REPO_IGNORE_REL"
+pin "$T4M" ".claude/skills/repo/scripts/"
+chmod 700 "$T4M/$MODE_GUARD"
+chmod 644 "$T4M/$MODE_HELPER"
+# A pinned path may be a link to a file kept elsewhere. `chmod` follows links,
+# so a writer that sets the mode of this pin reaches outside the installed tree.
+mv "$T4M/$MODE_LINKED" "$T4M/tools/org-policy.py"
+chmod 644 "$T4M/tools/org-policy.py"
+ln -s ../../../../tools/org-policy.py "$T4M/$MODE_LINKED"
+assert_eq "fixture: the pinned link resolves to the consumer's file" \
+    "$(cksum <"$T4M/tools/org-policy.py")" "$(cksum <"$T4M/$MODE_LINKED")"
+
+chmod 644 "$T4M/$MODE_CONTROL"
+run_resync "$T4M"
+assert_eq "resync over mode-pinned files exits 0" "0" "$RS_RC"
+assert_eq "resync leaves a pinned guard at 0700" "700" "$(file_mode "$T4M/$MODE_GUARD")"
+assert_eq "resync leaves a pinned helper at 0644" "644" "$(file_mode "$T4M/$MODE_HELPER")"
+assert_eq "resync leaves the target of a pinned link at 0644" "644" "$(file_mode "$T4M/tools/org-policy.py")"
+assert_eq "resync restores the execute bit of an UNPINNED hook (positive control)" \
+    "755" "$(file_mode "$T4M/$MODE_CONTROL")"
+
+chmod 644 "$T4M/$MODE_CONTROL"
+do_install "$SRC" "$T4M" --no-codex
+assert_eq "a reinstall over mode-pinned files exits 0" "0" "$IN_RC"
+assert_contains "install.sh reports the pinned guard as left alone" "$IN_OUT" \
+    "Pinned (repo-owned, left alone): $MODE_GUARD"
+assert_contains "install.sh reports the pinned helper as left alone" "$IN_OUT" \
+    "Pinned (repo-owned, left alone): $MODE_HELPER"
+assert_eq "a reinstall leaves a pinned guard at 0700" "700" "$(file_mode "$T4M/$MODE_GUARD")"
+assert_eq "a reinstall leaves a pinned helper at 0644" "644" "$(file_mode "$T4M/$MODE_HELPER")"
+assert_eq "a reinstall leaves the target of a pinned link at 0644" "644" "$(file_mode "$T4M/tools/org-policy.py")"
+if [[ -L "$T4M/$MODE_LINKED" ]]; then ok "a reinstall leaves the pinned link a link"; else no "a reinstall leaves the pinned link a link"; fi
+assert_eq "a reinstall restores the execute bit of an UNPINNED hook (positive control)" \
+    "755" "$(file_mode "$T4M/$MODE_CONTROL")"
+umask "$MODE_UMASK"
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "5. A dead pin is named, never silent — and never fatal"
 # ---------------------------------------------------------------------------
 # loom#6515's failure mode: the pin LOOKS installed and does nothing, so the
