@@ -932,6 +932,17 @@ for mode in copy linked; do
     assert_absent "$mode clone lacks the ignored wiring" "$target-clone/.agents/hooks.json"
 done
 
+# repo#1718: a `!` rule that restores the hook file leaves it shareable. The
+# C9 helper is the only check on this path, and it must not count that rule.
+target="$(new_target agy-restored-config)"
+printf '%s\n' 'hooks.json' '!/.agents/hooks.json' > "$target/.gitignore"
+output="$(install_into "$target")"
+assert_eq "install with a hook file that a \`!\` rule restores succeeds" "0" "$?"
+assert_not_contains "copy stays silent about a hook file that a \`!\` rule restores" \
+    "$output" ".agents/hooks.json  <-"
+clone_visible_files "$target" || exit 1
+assert_file "a clone gets the restored hook wiring" "$target-clone/.agents/hooks.json"
+
 T_HIDDEN_LINK="$(new_target agy-hidden-link)"
 printf '# Consumer instructions\n' > "$T_HIDDEN_LINK/AGENTS.md"
 printf '/.agents/skills/repo\n' > "$T_HIDDEN_LINK/.gitignore"

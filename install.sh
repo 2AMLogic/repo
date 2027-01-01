@@ -1627,7 +1627,7 @@ merge_agents_hooks_json() {
       warning "Failed to replace $hooks_json — left unchanged"
       return 0
     fi
-    if [[ "$sharing" == shareable ]] && git -C "$TARGET" check-ignore -q .agents/hooks.json 2>/dev/null; then
+    if [[ "$sharing" == shareable ]]; then
       warn_gitignored_payload "$TARGET" "$hooks_json"
     fi
   else
