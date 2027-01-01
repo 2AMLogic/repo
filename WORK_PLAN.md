@@ -3,24 +3,53 @@
 Prioritized roadmap generated from current GitHub label state, maintained automatically by the Guide triage agent. Regenerated whenever label state changes; do not hand-edit the generated region below.
 
 <!-- guide:plan-body:start -->
-_Generated: 2027-01-01T05:23:17Z (snapshot; compare against live labels)_
+_Generated: 2027-01-01T12:45:18Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#1636**: fix(install): honor existing Bash guards in dry runs *(held: champion merge-risk hold)*
+- **#1637**: fix: clean up shell rc copies after wrapper previews *(held: champion merge-risk hold)*
+- **#1647**: fix: preserve settings symlinks and permissions when removing hooks *(held: champion merge-risk hold)*
+- **#1648**: refactor: reuse payload destinations when linking a copied skill *(held: champion merge-risk hold)*
+- **#1653**: fix: preserve legacy install timestamps during copy resync *(held: champion merge-risk hold)*
+- **#1655**: fix(install): leave the mode of a pinned hook or helper alone *(held: champion merge-risk hold)*
+- **#1672**: fix(install): skip symlinked Codex command directories *(held: champion merge-risk hold)*
+- **#1678**: fix(install): record --global directories on the write, not the preview *(held: champion merge-risk hold)*
 
 ## Very Important
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-_None._
+- **#1657**: Limit Codex reference cleanup to legacy command names so resync and reinstall keep local notes
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
 - **#1628**: Make the Rust guard the default engine, with the bash guard as fallback *(held)*
+- **#1640**: Share the gitignore sweep so resync warns about ignored Codex command skills
+- **#1643**: Share pinned guard assertions and reject failed Bash comparisons
+- **#1649**: Share one rc-file editor between the Claude and Codex wrappers so --shell-wrapper keeps a symlinked .zshrc *(held)*
+- **#1659**: Replace the resync-ignore hit list with one flag per declaration to avoid false dead pin warnings *(held)*
+- **#1660**: Reuse install_file for Codex reference guides to avoid writing through symlinks
+- **#1662**: Share the installer’s pin reporting so it names skipped Codex command skills
+- **#1663**: Share the Markdown block writer so a lone END marker cannot break the next install
+- **#1664**: Share the linked metadata reader so copy installs keep --no-guard and resync detects edits
+- **#1666**: Share resync’s file comparison so a directory cannot pass as a synced skill *(held)*
+- **#1667**: Merge the two Codex command loops to prevent writes into another checkout
+- **#1668**: Remove simulated mkdir from --global previews so uninstall preserves user-created directories
+- **#1675**: Remove the second skills.json ownership check so --global keeps custom entries on uninstall and channel changes
+- **#1676**: Replace newline-delimited paths in uninstall.sh with one Codex directory scan
+- **#1677**: Replace four inverted jq checks so a warning cannot hide a guard denial
+- **#1682**: Render install metadata once and stop writing through file links
+- **#1683**: test flake: test-guard-destructive.sh part 4 exits 5 without a summary on Linux
+- **#1684**: Share the Codex renderer so a failed body read cannot replace the router
+- **#1685**: Keep generated Codex skills out of directories linked at SKILL.md
+- **#1687**: Reuse the handoff hook insertion logic so install.sh adds one guard across repeated Bash groups
+- **#1690**: Stop recreating the Codex references directory so upgrades preserve its permissions
+- **#1692**: Fold codex_dir_is_ours into the shared marker check to stop deletions through symlinked parents
+- **#1693**: Remove recursive cleanup of repo-remote so upgrades preserve local files
 
 ## Ready
 
@@ -39,18 +68,56 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#952**: Apply Repo Skills guard policies to commands behind leading sudo options
+- **#1633**: Remove the extra shell rc copy left behind by wrapper previews
+- **#1634**: Remove duplicate guard checks from install.sh so --dry-run reports when Loom keeps the hook
+- **#1638**: Share one settings.json hook-removal helper so uninstall.sh stops leaving hooks wired behind a symlink
+- **#1639**: Remove the duplicate list of shipped files from the installer’s copy-to-link check
+- **#1640**: Share the gitignore sweep so resync warns about ignored Codex command skills
+- **#1641**: Consolidate six .gitignore append blocks so installer previews match the rules added
+- **#1642**: Batch linked hook additions so --link --dry-run lists the dispatchers it will wire
+- **#1643**: Share pinned guard assertions and reject failed Bash comparisons
+- **#1644**: Remove the second installed_at lookup so resync preserves legacy install dates
+- **#1646**: Move chmod into install_file so reinstall preserves permissions on pinned hooks and scripts
+- **#1656**: Remove the duplicate pin check that makes resync count each Codex guide twice
+- **#1657**: Limit Codex reference cleanup to legacy command names so resync and reinstall keep local notes
+- **#1658**: Stop guard test partitions from overwriting 11 shared helpers
+- **#1660**: Reuse install_file for Codex reference guides to avoid writing through symlinks
+- **#1662**: Share the installer’s pin reporting so it names skipped Codex command skills
+- **#1663**: Share the Markdown block writer so a lone END marker cannot break the next install
+- **#1664**: Share the linked metadata reader so copy installs keep --no-guard and resync detects edits
+- **#1667**: Merge the two Codex command loops to prevent writes into another checkout
+- **#1668**: Remove simulated mkdir from --global previews so uninstall preserves user-created directories
+- **#1683**: test flake: test-guard-destructive.sh part 4 exits 5 without a summary on Linux
+- **#1685**: Keep generated Codex skills out of directories linked at SKILL.md
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#1650**: fix(install): preview only pending root .gitignore rules *(held)*
+- **#1661**: test: share pinned guard assertions and reject failed Bash comparisons
+- **#1665**: fix(install): --link --dry-run lists the dispatchers the run wires (#1642) *(held)*
+- **#1671**: fix: preserve guard opt-outs when linked metadata is reformatted
+- **#1680**: Refuse a lone END marker in CLAUDE.md or AGENTS.md instead of appending below it
+- **#1681**: fix(install): name each pinned Codex skill the install leaves alone (#1662)
+- **#1686**: test(guard): define the 11 shared suite helpers once
+- **#1688**: fix: warn about ignored Codex command skills during resync
+- **#1689**: fix(install): write Codex reference guides through install_file so copy mode never follows a link (#1660)
+- **#1691**: fix(install): keep local notes when reinstall or resync cleans up Codex references
+- **#1694**: fix: report a pinned Codex reference guide once, not twice
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **#1636**: fix(install): honor existing Bash guards in dry runs — closes #1634 *(held: champion merge-risk hold)*
+- **#1637**: fix: clean up shell rc copies after wrapper previews — closes #1633 *(held: champion merge-risk hold)*
+- **#1647**: fix: preserve settings symlinks and permissions when removing hooks — closes #1638 *(held: champion merge-risk hold)*
+- **#1648**: refactor: reuse payload destinations when linking a copied skill — closes #1639 *(held: champion merge-risk hold)*
+- **#1653**: fix: preserve legacy install timestamps during copy resync — closes #1644 *(held: champion merge-risk hold)*
+- **#1655**: fix(install): leave the mode of a pinned hook or helper alone — closes #1646 *(held: champion merge-risk hold)*
+- **#1672**: fix(install): skip symlinked Codex command directories — closes #1667 *(held: champion merge-risk hold)*
+- **#1678**: fix(install): record --global directories on the write, not the preview — closes #1668 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -97,10 +164,23 @@ Issues carrying `loom:curated`.
 - **#1212**: guard: the catastrophic anchor misses a verb split by a backslash (\gh repo delete o/r) and a quoted verb one layer deeper behind a wrapper (bash -c '"gh" repo delete o/r') *(curated)* *(held)*
 - **#1293**: guard: a second redirection glued onto the first redirect's destination (`echo x >/tmp/z><primary>/evil.sh`) is never judged, so the write into the primary checkout is allowed (worktree confinement) *(curated)* *(held)*
 - **#1628**: Make the Rust guard the default engine, with the bash guard as fallback *(curated)* *(held)*
+- **#1683**: test flake: test-guard-destructive.sh part 4 exits 5 without a summary on Linux *(curated)*
+- **#1685**: Keep generated Codex skills out of directories linked at SKILL.md *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-_None._
+- **#1645**: Remove the second Bash guard run so shadow mode logs each decision once *(hermit)* *(held)*
+- **#1649**: Share one rc-file editor between the Claude and Codex wrappers so --shell-wrapper keeps a symlinked .zshrc *(hermit)* *(held)*
+- **#1673**: Share assert_ask_reason_matches so force-scope failures report accurate UTF-8 byte counts *(hermit)*
+- **#1675**: Remove the second skills.json ownership check so --global keeps custom entries on uninstall and channel changes *(hermit)*
+- **#1676**: Replace newline-delimited paths in uninstall.sh with one Codex directory scan *(hermit)*
+- **#1677**: Replace four inverted jq checks so a warning cannot hide a guard denial *(hermit)*
+- **#1682**: Render install metadata once and stop writing through file links *(hermit)*
+- **#1684**: Share the Codex renderer so a failed body read cannot replace the router *(hermit)*
+- **#1687**: Reuse the handoff hook insertion logic so install.sh adds one guard across repeated Bash groups *(hermit)*
+- **#1690**: Stop recreating the Codex references directory so upgrades preserve its permissions *(hermit)*
+- **#1692**: Fold codex_dir_is_ours into the shared marker check to stop deletions through symlinked parents *(hermit)*
+- **#1693**: Remove recursive cleanup of repo-remote so upgrades preserve local files *(hermit)*
 
 ## Epics
 
@@ -110,15 +190,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
-| Very important | 0 |
-| Important | 1 |
+| Operator merge-risk holds | 8 |
+| Very important | 1 |
+| Important | 23 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 1 |
-| Held, no other bucket | 21 |
-| PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 0 |
-| Curated | 41 |
-| Architect / Hermit proposals | 0 |
+| In Progress (`loom:building`) | 22 |
+| Held, no other bucket | 23 |
+| PRs awaiting review | 11 |
+| Approved PRs awaiting merge | 8 |
+| Curated | 43 |
+| Architect / Hermit proposals | 12 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
