@@ -1201,6 +1201,121 @@ SY_DEV="$(cd "$SY_TGT" && bash "$SY_TGT/.claude/skills/repo/scripts/resync-insta
 assert_contains "a --dev per-file symlink is still skipped as a dev link" "$SY_DEV" ".claude/skills/repo/SKILL.md  (symlinked (dev-mode install))"
 assert_not_contains "...and not as a symlinked parent" "$SY_DEV" "symlinked parent (.claude/skills"
 
+# Retirement owns nothing below a symlinked parent either (repo#1699). A digest
+# says which bytes a retired file holds, never which checkout holds them, and
+# below a link that is some other directory: the one the write was just refused
+# for. Both writers are run against the same layout.
+RL_REMOTE_MD="$SCRIPT_DIR/fixtures/retired-remote.cmd"
+RL_REMOTE_SH="$SCRIPT_DIR/fixtures/retired-repo-remote.sh.txt"
+RL_INSTALLED_RESYNC=".claude/skills/repo/scripts/resync-installed.sh"
+rl_install() {  # <target> [install.sh args...] — output in RL_OUT, status in RL_RC
+    local tgt="$1"; shift
+    RL_OUT="$(cd "$tgt" && HOME="$FAKE_HOME" bash "$INSTALL_SH" -y "$@" "$tgt" 2>&1 </dev/null)"
+    RL_RC=$?
+}
+rl_resync() {  # <target> [resync args...] — the INSTALLED updater, as a consumer runs it
+    local tgt="$1"; shift
+    RL_OUT="$(cd "$tgt" && HOME="$FAKE_HOME" bash "$tgt/$RL_INSTALLED_RESYNC" --target "$tgt" "$@" 2>&1 </dev/null)"
+    RL_RC=$?
+}
+for writer in resync reinstall; do
+    RL_TGT="$SCRATCH/rl-$writer"; new_target "$RL_TGT"
+    copy_install "$RL_TGT" --no-codex --skills=help
+    cp "$RL_REMOTE_MD" "$RL_TGT/.claude/commands/repo/remote.md"
+    # Control: in the checkout's own directory these bytes ARE owned, so the
+    # checks below fail for the link and for nothing else.
+    rl_resync "$RL_TGT" --dry-run
+    assert_eq "fixture ($writer): the retired command is offered for removal in a real directory" "2" "$RL_RC"
+    assert_contains "fixture ($writer): ...by name" "$RL_OUT" "would drop .claude/commands/repo/remote.md"
+    RL_SHARED="$SCRATCH/rl-shared-$writer"
+    mv "$RL_TGT/.claude/commands/repo" "$RL_SHARED"
+    ln -s "$RL_SHARED" "$RL_TGT/.claude/commands/repo"
+    RL_SHARED_FP="$(tree_fingerprint "$RL_SHARED")"
+    if [[ "$writer" == resync ]]; then
+        rl_resync "$RL_TGT" --dry-run
+        assert_eq "the preview finds no drift below a symlinked parent" "0" "$RL_RC"
+        assert_not_contains "the preview offers no retirement below a symlinked parent" "$RL_OUT" "would drop"
+        assert_contains "the preview still names the symlinked parent it skipped" "$RL_OUT" "symlinked parent (.claude/commands/repo is a link)"
+        rl_resync "$RL_TGT"
+        assert_eq "the resync exits 0" "0" "$RL_RC"
+        assert_not_contains "the resync retires nothing below a symlinked parent" "$RL_OUT" "(retired)"
+    else
+        rl_install "$RL_TGT" --no-codex --skills=help --dry-run
+        assert_not_contains "the install preview lists no retirement below a symlinked parent" "$RL_OUT" "Would remove"
+        rl_install "$RL_TGT" --no-codex --skills=help
+        assert_eq "the reinstall still refuses to write through the symlinked parent" "1" "$RL_RC"
+        assert_contains "the refusal names the file and the link" "$RL_OUT" \
+            "refusing to write .claude/commands/repo/help.md: .claude/commands/repo is a symlink"
+        assert_not_contains "the reinstall retires nothing before it refuses" "$RL_OUT" "Removed retired"
+    fi
+    assert_eq "the $writer leaves the directory behind the link byte-identical" "$RL_SHARED_FP" "$(tree_fingerprint "$RL_SHARED")"
+done
+
+# The third retired path is the Codex copy, which is considered only when the
+# install manages the Codex surface. Whether a reinstall then refuses to write
+# its guides through this link is repo#1660's question, so its status is not
+# asserted here: only the retired file is.
+for writer in resync reinstall; do
+    RL_TGT="$SCRATCH/rl-codex-$writer"; new_target "$RL_TGT"
+    copy_install "$RL_TGT" --skills=help
+    RL_SHARED="$SCRATCH/rl-codex-shared-$writer"
+    mv "$RL_TGT/.agents/skills/repo/references" "$RL_SHARED"
+    cp "$RL_REMOTE_MD" "$RL_SHARED/remote.md"
+    ln -s "$RL_SHARED" "$RL_TGT/.agents/skills/repo/references"
+    if [[ "$writer" == resync ]]; then
+        rl_resync "$RL_TGT" --dry-run
+        assert_not_contains "the Codex preview offers no retirement below a symlinked parent" "$RL_OUT" "would drop"
+        rl_resync "$RL_TGT"
+        assert_eq "the Codex resync exits 0" "0" "$RL_RC"
+    else
+        rl_install "$RL_TGT" --skills=help --dry-run
+        assert_not_contains "the Codex install preview lists no retirement below a symlinked parent" "$RL_OUT" "Would remove"
+        rl_install "$RL_TGT" --skills=help
+    fi
+    if cmp -s "$RL_REMOTE_MD" "$RL_SHARED/remote.md"; then
+        ok "the $writer keeps the Codex reference behind a symlinked parent"
+    else
+        no "the $writer keeps the Codex reference behind a symlinked parent"
+    fi
+done
+
+# ...and that holds for every directory on the way to each retired path, not
+# only the one next to the file. The path's own last component is not a parent:
+# a --dev link there keeps its own check (test-resync-installed.sh).
+rl_owned() (  # <target> <rel> — the shared library's verdict on one retired path
+    # shellcheck source=../../../lib/retired-files.sh
+    source "$REPO_ROOT/lib/retired-files.sh"
+    retired_file_is_owned "$1" "$2" "$REPO_ROOT"
+)
+RL_N=0
+while IFS=' ' read -r RL_REL RL_BYTES; do
+    RL_PARENT="$RL_REL"
+    while [[ "$RL_PARENT" == */* ]]; do
+        RL_PARENT="${RL_PARENT%/*}"
+        RL_N=$((RL_N + 1))
+        RL_TGT="$SCRATCH/rl-level-$RL_N"
+        mkdir -p "$RL_TGT/${RL_REL%/*}"
+        cp "$RL_BYTES" "$RL_TGT/$RL_REL"
+        if rl_owned "$RL_TGT" "$RL_REL"; then
+            ok "fixture: $RL_REL is owned while $RL_PARENT is a real directory"
+        else
+            no "fixture: $RL_REL is owned while $RL_PARENT is a real directory"
+        fi
+        mv "$RL_TGT/$RL_PARENT" "$SCRATCH/rl-level-outside-$RL_N"
+        ln -s "$SCRATCH/rl-level-outside-$RL_N" "$RL_TGT/$RL_PARENT"
+        if rl_owned "$RL_TGT" "$RL_REL"; then
+            no "$RL_REL is not owned once $RL_PARENT is a symlink"
+        else
+            ok "$RL_REL is not owned once $RL_PARENT is a symlink"
+        fi
+    done
+done <<RL_PATHS
+.claude/commands/repo/remote.md $RL_REMOTE_MD
+.claude/skills/repo/scripts/repo-remote.sh $RL_REMOTE_SH
+.agents/skills/repo/references/remote.md $RL_REMOTE_MD
+RL_PATHS
+assert_eq "every directory below the target was tried for all three retired paths" "11" "$RL_N"
+
 # uninstall.sh removes the links and the tool's entries, never the link root.
 CU="$SCRATCH/consumer-uninstall"; new_target "$CU"
 link_install "$CU" --link --root "$ROOT" -y

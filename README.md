@@ -446,7 +446,8 @@ lib/resync-ignore.sh         C10 repo-owned pins: the one reader of .claude/skil
                              by the other; also read by uninstall.sh, which still removes pinned paths but names
                              them in the pre-removal preview first
 lib/retired-files.sh         Install and resync verify ownership before removing retired files,
-                             honor repo-owned pins and limit Codex cleanup to managed installs
+                             honor repo-owned pins, limit Codex cleanup to managed installs and
+                             leave alone a retired file reached through a symlinked directory
 lib/guard-engine.sh          Downloads and verifies the pinned loom-guard release for install.sh --guard-engine=rust
 scripts/guard-shadow-corpus.sh  Runs the Bash guard's regression fixtures against both engines
 scripts/guard-shadow-summary.py  Counts weaker and stricter Rust verdicts relative to Bash,

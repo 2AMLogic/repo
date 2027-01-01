@@ -2052,17 +2052,14 @@ replace_payload_link() (  # <source-abs> <dest-abs> <label> [mode]
 )
 
 install_file() {  # <source-abs> <dest-abs> <label> [mode for a staged replacement]
-  local rel="${2#"$TARGET"/}" _d
+  local rel="${2#"$TARGET"/}"
   INSTALL_FILE_SKIPPED=false
   # Copy mode must never write THROUGH a link: a symlinked parent between the
-  # target and the destination leads into a shared version tree (L1, L4).
-  _d="$(dirname "$2")"
-  while [[ "$_d" != "$TARGET" && "$_d" == "$TARGET"/* ]]; do
-    if [[ -L "$_d" ]]; then
-      error "refusing to write $rel: ${_d#"$TARGET"/} is a symlink (a linked install?). Writing through it would modify the shared link-root tree. Remove the link or re-run so the linked-to-copy switch can."
-    fi
-    _d="$(dirname "$_d")"
-  done
+  # target and the destination leads into a shared version tree (L1, L4). The
+  # walk is the one retirement uses to decline ownership (lib/retired-files.sh).
+  if [[ "$2" == "$TARGET"/* ]] && installed_path_symlinked_parent "$TARGET" "$rel"; then
+    error "refusing to write $rel: $SYMLINKED_PARENT_REL is a symlink (a linked install?). Writing through it would modify the shared link-root tree. Remove the link or re-run so the linked-to-copy switch can."
+  fi
   if resync_ignore_is_pinned "$rel"; then
     INSTALL_FILE_SKIPPED=true
     if [[ -e "$2" || -L "$2" ]]; then

@@ -18,6 +18,9 @@
 #     managed by this run.
 #   - Entries pinned in resync-ignore (C10) and any ambiguous or locally
 #     authored file/link are preserved.
+#   - Nothing reached through a symlinked directory below the target is owned
+#     (repo#1699). A digest says which bytes a file holds, not which checkout
+#     holds it: such a path resolves outside this one.
 
 # /repo:remote was removed in repo#765.
 RETIRED_CODEX_REFERENCE=".agents/skills/repo/references/remote.md"
@@ -39,6 +42,27 @@ retired_path_is_codex() {
     .agents/*) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+# installed_path_symlinked_parent <target> <target-relative-path>
+# True (0) when a directory between <target> and the path is a symlink, with
+# the nearest one left in SYMLINKED_PARENT_REL (target-relative). The path's own
+# final component is never tested: a link there is a --dev payload link, which
+# each caller handles itself. The result is a variable and not output so that
+# install.sh, which asks once per payload file, starts no process to ask.
+SYMLINKED_PARENT_REL=""
+installed_path_symlinked_parent() {
+  local target="$1" rel="$2"
+  SYMLINKED_PARENT_REL=""
+  while [[ "$rel" == */* ]]; do
+    rel="${rel%/*}"
+    if [[ -L "$target/$rel" ]]; then
+      # shellcheck disable=SC2034 # Read by install_file in install.sh.
+      SYMLINKED_PARENT_REL="$rel"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # Historical source-relative path for each retired file (for --dev symlink
@@ -242,9 +266,11 @@ _retired_symlink_is_owned() {
 # retired_file_is_owned <target> <rel> [source-root]
 # True (0) only when <target>/<rel> is proven to be a Repo Skills-installed
 # payload or --dev symlink for <rel>. Fails closed on locally authored files,
-# modified copies, directories, special files, and ambiguous symlinks.
+# modified copies, directories, special files, ambiguous symlinks, and any entry
+# below a symlinked directory.
 retired_file_is_owned() {
   local target="$1" rel="$2" source_root="${3:-${SOURCE_ROOT:-}}" path digest
+  installed_path_symlinked_parent "$target" "$rel" && return 1
   path="$target/$rel"
   if [[ -L "$path" ]]; then
     _retired_symlink_is_owned "$target" "$rel" "$source_root"
