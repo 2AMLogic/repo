@@ -568,6 +568,64 @@ assert_eq "the dry run writes nothing in the consumer" "$DRY_C_BEFORE" "$(tree_f
 link_install "$C_DRY" --link --root "$ROOT" --dry-run -y --no-codex
 assert_not_contains "the dry run honors --no-codex" "$LINK_OUT" "codex-skills"
 
+# C4 also covers the intermediate settings files. Fail a removal's rename,
+# or interrupt a fresh merge once jq has written its output but before mv.
+FAIL_MV="$SCRATCH/fail-mv"; mkdir "$FAIL_MV"
+cat >"$FAIL_MV/mv" <<'SH'
+#!/usr/bin/env bash
+if [[ "$1" == "$TMPDIR/"* && "$2" == "$TMPDIR/"* ]]; then
+    if [[ -n "${PREVIEW_GROUP:-}" ]]; then kill -INT -- "-$PREVIEW_GROUP"; fi
+    exit 1
+fi
+exec "$REAL_MV" "$@"
+SH
+chmod +x "$FAIL_MV/mv"
+check_failed_preview() {
+    local tgt="$1" scratch="$SCRATCH/failed preview ${1##*/}" before
+    mkdir "$scratch"
+    before="$(tree_fingerprint "$tgt")"
+    REAL_MV="$(command -v mv)" PATH="$FAIL_MV:$PATH" TMPDIR="$scratch" PREVIEW_GROUP="" \
+        link_install "$tgt" --link --root "$ROOT" --dry-run
+    assert_eq "${tgt##*/}: the preview handles a failed settings rename" "0" "$LINK_RC"
+    assert_contains "...and warns that the real run stops" "$LINK_OUT" "The real run stops there and writes nothing"
+    assert_eq "...without changing the consumer" "$before" "$(tree_fingerprint "$tgt")"
+    assert_eq "...or leaving any settings in scratch storage" "" "$(find "$scratch" -mindepth 1)"
+}
+check_failed_preview "$C_DEFAULT"
+
+# Send SIGINT to the preview and its children only, as Ctrl-C would.
+INT_SCRATCH="$SCRATCH/interrupted preview"; mkdir "$INT_SCRATCH"
+mkdir -p "$C_DRY/.claude"; echo '{"model":"kept"}' >"$C_DRY/.claude/settings.json"
+DRY_C_BEFORE="$(tree_fingerprint "$C_DRY")"
+LINK_OUT="$(cd "$C_DRY" && HOME="$FAKE_HOME" REAL_MV="$(command -v mv)" PATH="$FAIL_MV:$PATH" TMPDIR="$INT_SCRATCH" \
+    python3 - bash "$INSTALL_SH" --link --root "$ROOT" --dry-run "$C_DRY" 2>&1 <<'PY'
+import os, signal, sys
+os.setsid()
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.environ["PREVIEW_GROUP"] = str(os.getpid())
+os.execvp(sys.argv[1], sys.argv[1:])
+PY
+)"
+assert_eq "interrupting the settings merge cancels the preview" "130" "$?"
+assert_eq "...without changing the consumer" "$DRY_C_BEFORE" "$(tree_fingerprint "$C_DRY")"
+assert_eq "...or leaving the merged settings in scratch storage" "" "$(find "$INT_SCRATCH" -mindepth 1)"
+
+# Only a successful empty lookup permits dropping the Antigravity guard.
+FAIL_JQ="$SCRATCH/fail-jq"; mkdir "$FAIL_JQ"
+cat >"$FAIL_JQ/jq" <<'SH'
+#!/usr/bin/env bash
+if [[ "$1 $2 $3 $4" == "-r --arg key PreToolUse" ]]; then exit 5; fi
+exec "$REAL_JQ" "$@"
+SH
+chmod +x "$FAIL_JQ/jq"
+assert_eq "the working link has an Antigravity guard" "true" "$(jq 'has("repo-skills-guard")' "$C_DEFAULT/.agents/hooks.json")"
+LINK_BEFORE="$(tree_fingerprint "$C_DEFAULT")"
+REAL_JQ="$(command -v jq)" PATH="$FAIL_JQ:$PATH" link_install "$C_DEFAULT" --link --root "$ROOT" -y
+assert_eq "a failed PreToolUse lookup stops the re-link" "1" "$LINK_RC"
+assert_contains "...and names the failed lookup" "$LINK_OUT" "could not determine the linked PreToolUse matchers"
+assert_not_contains "...without reporting a foreign guard" "$LINK_OUT" "deferring to it"
+assert_eq "...and preserves the working link including both guards" "$LINK_BEFORE" "$(tree_fingerprint "$C_DEFAULT")"
+
 # Pins: refused from either pin-list location, every pin named, nothing written.
 C_PIN1="$SCRATCH/consumer-pin1"; new_target "$C_PIN1"
 mkdir -p "$C_PIN1/.claude/skills/repo"
@@ -1347,6 +1405,7 @@ CS_COPY_SETTINGS="$(cat "$CS/.claude/settings.json")"
 # The preview decides as the run does, after the copied entries are gone: the
 # copy install's own guard is not "another guard" (repo#1642).
 CS_ROOT_BEFORE="$(tree_fingerprint "$ROOT")"
+check_failed_preview "$CS"
 preview_link "$CS"
 assert_eq "the preview over a copy install names all three dispatchers" "Bash startup resume" "$PREVIEWED"
 assert_not_contains "...and does not defer to the copy install's own guard" "$LINK_OUT" "another destructive-command guard is already wired"

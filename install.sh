@@ -875,6 +875,9 @@ LINKED_ADDITIONS='[]'
 LINKED_UNWIRED=false
 linked_stage_settings() {
   local staged="$1" previous="$2" merged
+  # Keep the removal helpers' mktemp files and the merge in the same private
+  # directory as the staged settings. link_mode owns cleanup even on a signal.
+  local -x TMPDIR="${staged%/*}"
   local unusable="could not prepare the hooks in $SETTINGS_JSON. It must hold one JSON object whose hooks are lists of matcher blocks, each with a list of hook objects. Fix the file and re-run"
   # Opening a FIFO or a device can block forever, so look before reading.
   if [[ -f "$SETTINGS_JSON" ]]; then
@@ -897,10 +900,8 @@ linked_stage_settings() {
   LINKED_ADDITIONS="$(linked_hook_additions "$staged" "$previous")" || error "$unusable"
   [[ "$LINKED_ADDITIONS" != '[]' ]] || return 0
   merged="$(mktemp)" || error "could not stage $SETTINGS_JSON"
-  if ! linked_merge_hooks "$LINKED_ADDITIONS" <"$staged" >"$merged" || ! mv "$merged" "$staged"; then
-    rm -f "$merged"
-    error "$unusable"
-  fi
+  linked_merge_hooks "$LINKED_ADDITIONS" <"$staged" >"$merged" || error "$unusable"
+  mv "$merged" "$staged" || error "$unusable"
 }
 
 # linked_foreign_files <abs-dir> <consumer-rel> — print every file under a
@@ -1109,18 +1110,15 @@ linked_warn_gitignored_links() {
   return 0
 }
 
-# Prepare settings before replacing any payload. Publish them once the links exist.
+# linked_apply <staged-settings> <guard-matchers> — publish the prepared
+# settings once the links exist.
 linked_apply() {
-  local previous_dispatch="$1" rel sub p d meta_tmp staged
+  local staged="$1" guard_matchers="$2" rel sub p d meta_tmp
   local agy_guard=false agy_discovery=false LINKED_MANIFEST_OWNED=false
   if [[ "$CODEX" == true ]] && linked_agents_manifest_owned "$TARGET"; then
     LINKED_MANIFEST_OWNED=true
   fi
-  mkdir -p "$TARGET/.claude"
-  staged="$(mktemp "$TARGET/.claude/.settings.XXXXXX")"
-  trap "rm -f -- $(printf '%q' "$staged")" EXIT
-  linked_stage_settings "$staged" "$previous_dispatch"
-  if [[ -n "$(linked_additions_matchers "$LINKED_ADDITIONS" PreToolUse)" ]]; then
+  if [[ -n "$guard_matchers" ]]; then
     agy_guard=true
   elif [[ "$GUARD_POLICY" != disabled ]]; then
     info "A destructive-command guard is already wired — deferring to it"
@@ -1148,8 +1146,6 @@ linked_apply() {
     success "Linked $rel -> $LINK_ROOT/repo/$LINK_CHANNEL/$sub"
   done < <(linked_link_specs)
   if ! cmp -s "$staged" "$SETTINGS_JSON"; then mv -f -- "$staged" "$SETTINGS_JSON"; fi
-  rm -f -- "$staged"
-  trap - EXIT
   if [[ "$CODEX" == true ]] && linked_agents_manifest "$TARGET" true; then
     warn_gitignored_payload "$TARGET" "$TARGET/$LINKED_AGENTS_MANIFEST_REL"
     if ! git -C "$TARGET" check-ignore -q "$LINKED_AGENTS_MANIFEST_REL" 2>/dev/null; then
@@ -1261,19 +1257,34 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     error "both copy and linked config paths exist. Merge the two by hand at .repo/config.json before linking."
   fi
 
+  # A preview stages outside the consumer. For a real link, stay on the
+  # destination filesystem so publishing settings takes a single rename.
+  local stage_parent="${TMPDIR:-/tmp}" stage_dir staged guard_matchers
+  if [[ "$DRY_RUN" != true ]]; then
+    confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
+    stage_parent="$TARGET/.claude"
+    mkdir -p "$stage_parent"
+  fi
+  stage_dir="$(mktemp -d "$stage_parent/.settings.XXXXXX")" || error "could not create a scratch directory for linked settings"
+  trap "rm -rf -- $(printf '%q' "$stage_dir")" EXIT
+  staged="$(mktemp "$stage_dir/settings.XXXXXX")" || error "could not stage $SETTINGS_JSON"
+
   if [[ "$DRY_RUN" == true ]]; then
-    # Stage the settings exactly as the real run does, in a scratch file outside
-    # the consumer, before anything is listed.
-    local dry_staged dry_plan dry_guard dry_handoff dry_source
-    dry_staged="$(mktemp)" || error "could not create a scratch file for the preview"
-    trap "rm -f -- $(printf '%q' "$dry_staged")" EXIT
-    if ! dry_plan="$(linked_stage_settings "$dry_staged" "$previous_dispatch" >/dev/null 2>&1 &&
+    local dry_plan
+    if ! dry_plan="$(linked_stage_settings "$staged" "$previous_dispatch" >/dev/null 2>&1 &&
                      printf '%s\n' "$LINKED_UNWIRED" "$LINKED_ADDITIONS")"; then
       warning "The hooks cannot be merged into $SETTINGS_JSON: it must be a regular file holding one JSON object whose hooks are lists of matcher blocks, each with a list of hook objects. The real run stops there and writes nothing. Fix the file, then preview again."
       exit 0
     fi
     { IFS= read -r LINKED_UNWIRED; IFS= read -r LINKED_ADDITIONS; } <<<"$dry_plan"
-    dry_guard="$(linked_additions_matchers "$LINKED_ADDITIONS" PreToolUse)"
+  else
+    linked_stage_settings "$staged" "$previous_dispatch"
+  fi
+  # Only a successful empty lookup lets us drop the Antigravity guard.
+  guard_matchers="$(linked_additions_matchers "$LINKED_ADDITIONS" PreToolUse)" || error "could not determine the linked PreToolUse matchers"
+
+  if [[ "$DRY_RUN" == true ]]; then
+    local dry_handoff dry_source
     dry_handoff="$(linked_additions_matchers "$LINKED_ADDITIONS" SessionStart)"
     echo "Would write:"
     while IFS=$'\t' read -r rel sub; do
@@ -1286,10 +1297,10 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     fi
     if [[ "$GUARD_POLICY" == disabled ]]; then
       echo "  (guard policy: disabled via $GUARD_POLICY_REASON — no PreToolUse dispatcher; install-metadata.json records \"guardHook\": \"disabled\")"
-    elif [[ -z "$dry_guard" ]]; then
+    elif [[ -z "$guard_matchers" ]]; then
       echo "  (guard policy: auto — another destructive-command guard is already wired; no linked dispatcher added)"
     else
-      echo "  $TARGET/.claude/settings.json (merge PreToolUse→$dry_guard fail-closed dispatcher; idempotent, coexistence-aware)"
+      echo "  $TARGET/.claude/settings.json (merge PreToolUse→$guard_matchers fail-closed dispatcher; idempotent, coexistence-aware)"
     fi
     if [[ -n "$dry_handoff" ]]; then
       echo "  $TARGET/.claude/settings.json (merge SessionStart→$dry_handoff fail-closed dispatcher; idempotent, coexistence-aware)"
@@ -1311,7 +1322,7 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
       linked_agents_manifest "$TARGET" true true || true
       remove_agents_local_ignore "$TARGET" true
       if ! agents_hooks_skip_symlink "$TARGET/.agents/hooks.json"; then
-        echo "  $TARGET/.agents/hooks.json (merge repo-skills-handoff$([[ -n "$dry_guard" ]] && echo " + repo-skills-guard" || echo "; drop repo-skills-guard"); idempotent)"
+        echo "  $TARGET/.agents/hooks.json (merge repo-skills-handoff$([[ -n "$guard_matchers" ]] && echo " + repo-skills-guard" || echo "; drop repo-skills-guard"); idempotent)"
       fi
       if agents_pointer_visible "$CODEX_SKILL_REL"; then
         echo "  $TARGET/AGENTS.md (marker-bounded REPO-SKILLS block; states no version)"
@@ -1327,8 +1338,7 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     exit 0
   fi
 
-  confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
-  linked_apply "$previous_dispatch"
+  linked_apply "$staged" "$guard_matchers"
   echo ""
   success "Repo Skills linked: $TARGET -> $LINK_ROOT/repo/$LINK_CHANNEL (v$LINKED_MIN_VERSION). Commit the symlinks and .repo/install-metadata.json. Try /repo:help in Claude Code."
   exit 0
