@@ -1223,22 +1223,20 @@ link_mode() {
   linked_resolve_root
   TARGET="$(cd "$TARGET" 2>/dev/null && pwd -P)" || error "Target directory does not exist"
   LINKED_CHANNEL_HOME="$(linked_channel_dir "$LINK_ROOT" "$LINK_CHANNEL")"
-  if [[ ! -f "$LINKED_CHANNEL_HOME/VERSION" ]]; then
-    error "channel '$LINK_CHANNEL' is not installed in link root $LINK_ROOT (expected $LINKED_CHANNEL_HOME/VERSION).
-  Host-install it on this machine first: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL"
-  fi
-  LINKED_MIN_VERSION="$(tr -d '[:space:]' <"$LINKED_CHANNEL_HOME/VERSION")"
-  # The channel's layout must be one THIS installer writes (L7): linking against
-  # another layout would record this installer's layout and leave a consumer
-  # that resync then refuses. Checked before anything in the consumer changes.
-  local channel_layout layout_marker="$LINKED_CHANNEL_HOME/layout_version"
-  if [[ ! -f "$layout_marker" || ! -r "$layout_marker" ]] ||
-     ! channel_layout="$(cat "$layout_marker")" || [[ -z "$channel_layout" ]]; then
-    error "channel '$LINK_CHANNEL' needs a readable, nonempty $layout_marker (expected layout $REPO_SKILLS_LINKED_LAYOUT_VERSION). Re-host the channel from a complete release."
-  fi
-  if [[ "$channel_layout" != "$REPO_SKILLS_LINKED_LAYOUT_VERSION" ]]; then
-    error "channel '$LINK_CHANNEL' at $layout_marker is linked-layout $channel_layout, but this installer (v$VERSION) writes layout $REPO_SKILLS_LINKED_LAYOUT_VERSION; nothing was changed. Link with an installer release that writes layout $channel_layout (or re-host the channel from this source: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL)."
-  fi
+  # The channel is checked before the consumer's copies are inventoried and
+  # before anything in it changes. Its layout must be one THIS installer writes
+  # (L7): linking against another layout would record this installer's layout
+  # and leave a consumer that resync then refuses. It must also hold each
+  # directory this run links; --no-codex writes no Codex link, so it needs no
+  # Codex directory.
+  local rel sub
+  local -a channel_subs=()
+  while IFS=$'\t' read -r rel sub; do
+    if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]]; then continue; fi
+    channel_subs+=("$sub")
+  done < <(linked_link_specs)
+  linked_channel_check "$LINKED_CHANNEL_HOME" "${channel_subs[@]}"
+  LINKED_MIN_VERSION="$LINKED_CHANNEL_VERSION"
   local previous_dispatch="$LINKED_DISPATCH_PATH"
   LINKED_DISPATCH_PATH="$LINKED_CHANNEL_HOME/hooks/dispatch.sh"
   if [[ ! -x "$LINKED_DISPATCH_PATH" ]] \

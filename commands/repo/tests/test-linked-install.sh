@@ -2229,6 +2229,48 @@ for marker_state in empty missing unreadable; do
     assert_eq "...or creating any install directories" "" "$(find "$LC2" -mindepth 1 -maxdepth 1 ! -name .git)"
 done
 
+# (6) A channel without a directory this run links is refused before the
+# consumer changes (repo#1714). --link removes the copies before it links, so
+# linking such a channel left a dangling link where working commands had been.
+link_state() {  # <path> — absent | directory | live link | dangling link
+    if [[ -L "$1" ]]; then
+        if [[ -e "$1" ]]; then echo "live link"; else echo "dangling link"; fi
+    elif [[ -d "$1" ]]; then echo directory
+    else echo absent; fi
+}
+for missing in commands/repo codex-skills; do
+    MR="$SCRATCH/missingroot-${missing%%/*}"; new_root "$MR"
+    host_install "$MR" --channel stable
+    MC="$SCRATCH/consumer-missing-${missing%%/*}"; new_target "$MC"
+    copy_install "$MC"
+    assert_eq "fixture: a copy install has working commands ($missing case)" "directory" "$(link_state "$MC/.claude/commands/repo")"
+    gone="$MR/repo/stable/$missing"
+    chmod u+w "${gone%/*}/"
+    mv "$gone" "${gone%/*}/saved"
+    before="$(tree_fingerprint "$MC")"
+    link_install "$MC" --link --root "$MR" --dry-run
+    assert_eq "--link --dry-run against a channel with no $missing exits 1" "1" "$LINK_RC"
+    assert_contains "...naming the missing directory" "$LINK_OUT" "no $missing/ directory (expected $gone)"
+    assert_eq "...and leaves the consumer unchanged" "$before" "$(tree_fingerprint "$MC")"
+    link_install "$MC" --link --root "$MR" -y
+    assert_eq "--link against a channel with no $missing exits 1" "1" "$LINK_RC"
+    assert_contains "...naming the missing directory" "$LINK_OUT" "no $missing/ directory (expected $gone)"
+    assert_contains "...and the command that re-hosts the channel" "$LINK_OUT" "install.sh --host --root $MR --channel stable"
+    assert_eq "...and leaves the consumer unchanged" "$before" "$(tree_fingerprint "$MC")"
+    assert_eq "...so the copied commands are still there" "directory" "$(link_state "$MC/.claude/commands/repo")"
+    [[ "$missing" == codex-skills ]] || continue
+    # --no-codex writes no Codex link, so it does not need the Codex directory.
+    link_install "$MC" --link --root "$MR" --no-codex --dry-run
+    assert_eq "--link --no-codex --dry-run accepts a channel with no codex-skills" "0" "$LINK_RC"
+    assert_eq "...and still writes nothing" "$before" "$(tree_fingerprint "$MC")"
+    link_install "$MC" --link --root "$MR" --no-codex -y
+    assert_eq "--link --no-codex accepts a channel with no codex-skills" "0" "$LINK_RC"
+    for rel in .claude/commands/repo .claude/skills/repo; do
+        assert_eq "...and $rel resolves into the channel" "live link" "$(link_state "$MC/$rel")"
+    done
+    assert_eq "...and no Codex link is written" "absent" "$(link_state "$MC/.agents/skills/repo")"
+done
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- the conformance table matches what was just derived --"

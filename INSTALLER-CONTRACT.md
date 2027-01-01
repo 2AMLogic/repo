@@ -776,6 +776,12 @@ release that needs a new link bumps `layout_version`, and that is the only kind
 of release a linked consumer has to take a PR for. `git ls-files -s` shows the
 payload as mode `120000` entries and nothing else.
 
+`--link` checks the channel before it changes anything in the consumer: it
+must be hosted, at this `layout_version`, and hold each directory the run links
+(`codex-skills/` only without `--no-codex`). Otherwise the run names what is
+missing and stops, so a copy install is never exchanged for a dangling link.
+`--global` makes the same check for all three directories.
+
 **What stays in the consumer** (L8): `.claude/settings.json` (the two
 fail-closed dispatcher entries, written at link time, naming no version),
 `.gitignore` (untouched), a `CLAUDE.md` REPO-SKILLS block that states no

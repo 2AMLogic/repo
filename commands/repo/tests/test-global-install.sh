@@ -201,6 +201,35 @@ assert_eq "the same command succeeds once the channel is hosted" "0" "$G_RC"
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "-- a channel without a directory of the layout fails before any write --"
+# The channel check is the one --link makes (linked_channel_check, repo#1714).
+# --global asks for all three directories whatever is switched off: --no-codex
+# still links codex-skills/ for Antigravity.
+PARTIAL_ROOT="$SCRATCH/partial-root"; mkdir -p "$PARTIAL_ROOT"
+HOME="$EMPTY_HOME" bash "$INSTALL_SH" --host --root "$PARTIAL_ROOT" --channel stable >/dev/null 2>&1 </dev/null
+assert_eq "fixture: a second link root hosts the stable channel" "0" "$?"
+H="$SCRATCH/h-partial"; mkdir -p "$H"
+BEFORE="$(fingerprint "$H")"
+G_ROOT="$PARTIAL_ROOT"
+for sub in commands/repo skills/repo codex-skills; do
+    gone="$PARTIAL_ROOT/repo/stable/$sub"
+    chmod u+w "${gone%/*}/"
+    mv "$gone" "${gone%/*}/saved"
+    for flags in "-y" "--dry-run" "-y --no-codex"; do
+        # shellcheck disable=SC2086
+        ginstall "$H" $flags
+        assert_eq "install.sh --global $flags against a channel with no $sub exits 1" "1" "$G_RC"
+        assert_contains "...naming the missing directory" "$G_OUT" "no $sub/ directory (expected $gone)"
+        assert_eq "...and writes nothing under \$HOME" "$BEFORE" "$(fingerprint "$H")"
+    done
+    mv "${gone%/*}/saved" "$gone"
+done
+ginstall "$H" --dry-run
+assert_eq "the same channel is accepted once it is whole again" "0" "$G_RC"
+G_ROOT=""
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "-- --dry-run writes nothing under \$HOME or the repository it runs from --"
 H="$SCRATCH/h-dry"; mkdir -p "$H"
 HOME_BEFORE="$(fingerprint "$H")"

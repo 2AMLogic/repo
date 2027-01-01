@@ -8,6 +8,38 @@ linked_link_specs() {
   printf '%s\tcodex-skills\n' "$CODEX_SKILL_REL"
 }
 
+# linked_channel_check <channel-home> <channel-subdirectory>... — what --link
+# and --global both settle before they look at anything they would replace:
+# the channel is hosted, its layout is the one this installer writes, and it
+# holds every directory the run links. The caller passes the directory column
+# of its link specs, so the directories checked are the ones linked. Only the
+# link root is read. --link removes a consumer's copies before it links, so a
+# channel without one of these directories would leave a dangling link where a
+# working copy had been (repo#1714). Sets LINKED_CHANNEL_VERSION.
+LINKED_CHANNEL_VERSION=""   # the VERSION of the channel checked
+linked_channel_check() {
+  local home="$1" marker="$1/layout_version" layout sub rehost
+  shift
+  rehost="install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL"
+  if [[ ! -f "$home/VERSION" ]]; then
+    error "channel '$LINK_CHANNEL' is not installed in link root $LINK_ROOT (expected $home/VERSION). Nothing was written.
+  Host-install it on this machine first: $rehost"
+  fi
+  LINKED_CHANNEL_VERSION="$(tr -d '[:space:]' <"$home/VERSION")"
+  if [[ ! -f "$marker" || ! -r "$marker" ]] || ! layout="$(cat "$marker")" || [[ -z "$layout" ]]; then
+    error "channel '$LINK_CHANNEL' needs a readable, nonempty $marker (expected layout $REPO_SKILLS_LINKED_LAYOUT_VERSION). Nothing was written. Re-host the channel from a complete release: $rehost"
+  fi
+  if [[ "$layout" != "$REPO_SKILLS_LINKED_LAYOUT_VERSION" ]]; then
+    error "channel '$LINK_CHANNEL' at $marker is linked-layout $layout, but this installer (v$VERSION) writes layout $REPO_SKILLS_LINKED_LAYOUT_VERSION; nothing was changed. Link with an installer release that writes layout $layout, or re-host the channel from this source: $rehost"
+  fi
+  for sub in "$@"; do
+    if [[ ! -d "$home/$sub" ]]; then
+      error "channel '$LINK_CHANNEL' has no $sub/ directory (expected $home/$sub); nothing was written. Re-host it from a complete release: $rehost"
+    fi
+  done
+  return 0
+}
+
 # Antigravity's default scan stops at the linked parent. Its manifest scans the
 # children of that parent, so new skills become discoverable on channel updates.
 LINKED_AGENTS_MANIFEST_REL=.agents/skills.json
@@ -599,7 +631,8 @@ global_apply() {
 # and classifies every path before the first write, so a refusal leaves $HOME
 # exactly as it was.
 global_mode() {
-  local manifest channel_layout layout_marker sub ch_version
+  local manifest rel sub surface
+  local -a channel_subs=()
   if [[ -n "$TARGET" ]]; then
     error "--global takes no consumer argument (got '$TARGET'): it links the current user's home directory to a channel and writes nothing into any repository. To link one consumer repo, run: install.sh --link '$TARGET'"
   fi
@@ -628,23 +661,12 @@ global_mode() {
   GLOBAL_LINK_ROOT="$LINK_ROOT"
   GLOBAL_CHANNEL="$LINK_CHANNEL"
   GLOBAL_CHANNEL_HOME="$(linked_channel_dir "$LINK_ROOT" "$LINK_CHANNEL")"
-  if [[ ! -f "$GLOBAL_CHANNEL_HOME/VERSION" ]]; then
-    error "channel '$LINK_CHANNEL' is not installed in link root $LINK_ROOT (expected $GLOBAL_CHANNEL_HOME/VERSION). Nothing was written.
-  Host-install it on this machine first: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL"
-  fi
-  ch_version="$(tr -d '[:space:]' <"$GLOBAL_CHANNEL_HOME/VERSION")"
-  layout_marker="$GLOBAL_CHANNEL_HOME/layout_version"
-  if [[ ! -r "$layout_marker" ]] || ! channel_layout="$(cat "$layout_marker")" || [[ -z "$channel_layout" ]]; then
-    error "channel '$LINK_CHANNEL' needs a readable, nonempty $layout_marker (expected layout $REPO_SKILLS_LINKED_LAYOUT_VERSION). Nothing was written. Re-host the channel from a complete release: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL"
-  fi
-  if [[ "$channel_layout" != "$REPO_SKILLS_LINKED_LAYOUT_VERSION" ]]; then
-    error "channel '$LINK_CHANNEL' at $layout_marker is linked-layout $channel_layout, but this installer (v$VERSION) writes layout $REPO_SKILLS_LINKED_LAYOUT_VERSION; nothing was changed. Link with an installer release that writes layout $channel_layout, or re-host the channel from this source: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL"
-  fi
-  for sub in commands/repo skills/repo codex-skills; do
-    if [[ ! -d "$GLOBAL_CHANNEL_HOME/$sub" ]]; then
-      error "channel '$LINK_CHANNEL' at $GLOBAL_CHANNEL_HOME has no $sub/ directory; nothing was written. Re-host it from a complete release: install.sh --host --root $(printf %q "$LINK_ROOT") --channel $LINK_CHANNEL"
-    fi
-  done
+  # Every directory of the layout, whatever --no-claude and --no-codex switch
+  # off: the Antigravity link and the skills.json entry use codex-skills/ too.
+  while IFS=$'\t' read -r rel sub surface; do
+    channel_subs+=("$sub")
+  done < <(global_link_specs)
+  linked_channel_check "$GLOBAL_CHANNEL_HOME" "${channel_subs[@]}"
   GLOBAL_HOME="$(cd "$HOME" && pwd -P)" || error "cannot enter $HOME"
   GLOBAL_RECEIPT="$GLOBAL_HOME/$GLOBAL_RECEIPT_REL"
   global_receipt_load
@@ -666,7 +688,7 @@ global_mode() {
   else
     info "Repo Skills v$VERSION global mode → $GLOBAL_HOME"
   fi
-  info "Link root: $GLOBAL_LINK_ROOT   channel: $GLOBAL_CHANNEL (VERSION $ch_version)"
+  info "Link root: $GLOBAL_LINK_ROOT   channel: $GLOBAL_CHANNEL (VERSION $LINKED_CHANNEL_VERSION)"
   if [[ "$CLAUDE" != true ]]; then info "Claude Code links: skipped (--no-claude)"; fi
   if [[ "$CODEX" != true ]]; then info "Codex CLI links: skipped (--no-codex)"; fi
   echo ""
@@ -682,7 +704,7 @@ global_mode() {
   confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
   global_apply
   echo ""
-  success "Repo Skills global: $GLOBAL_HOME -> $GLOBAL_LINK_ROOT/repo/$GLOBAL_CHANNEL (v$ch_version). Remove with: uninstall.sh --global"
+  success "Repo Skills global: $GLOBAL_HOME -> $GLOBAL_LINK_ROOT/repo/$GLOBAL_CHANNEL (v$LINKED_CHANNEL_VERSION). Remove with: uninstall.sh --global"
   echo ""
   if [[ "$CLAUDE" == true ]]; then
     info "Precedence in Claude Code: the user-level skill $GLOBAL_HOME/.claude/skills/repo overrides a repository's own .claude/skills/repo, and a skill overrides a .claude/commands/ file of the same name — so this install outranks a repo-pinned or --dev install in every workspace. Pass --no-claude where the repository must win."
