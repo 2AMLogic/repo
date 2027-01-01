@@ -88,6 +88,10 @@ git -C "$TEST_REPO" checkout -q -b main >/dev/null 2>&1 || true
 git -C "$TEST_REPO" -c user.email=guard-test@loom -c user.name=guard-test \
     commit -q --allow-empty -m "hermetic guard test repo" >/dev/null 2>&1
 
+# Where run_guard_streams keeps the guard's stderr (repo#1700). Outside
+# TEST_REPO, so a capture is never an untracked file in a fixture repository.
+GUARD_STDERR_FILE=$(mktemp 2>/dev/null || mktemp -t loom-guard-stderr)
+
 PASS=0
 FAIL=0
 TOTAL=0
@@ -216,6 +220,32 @@ run_guard_env() {
     return $exit_code
 }
 
+# Run the guard with its two streams kept apart (repo#1700): GUARD_STDOUT
+# holds the decision and GUARD_STDERR whatever was written beside it.
+# run_guard and run_guard_env fold both into one capture, where one warning
+# line ahead of the JSON stops jq from reading a correct decision. The env
+# assignment may be empty.
+run_guard_streams() {
+    local env_kv="$1"
+    local cmd="$2"
+    local cwd="${3:-$TEST_REPO}"
+    GUARD_STDOUT=""
+    GUARD_STDERR=""
+    if [[ -n "$env_kv" ]]; then
+        GUARD_STDOUT=$(make_input "$cmd" "$cwd" | env "$env_kv" "$GUARD" 2>"$GUARD_STDERR_FILE") || true
+    else
+        GUARD_STDOUT=$(make_input "$cmd" "$cwd" | "$GUARD" 2>"$GUARD_STDERR_FILE") || true
+    fi
+    GUARD_STDERR=$(cat "$GUARD_STDERR_FILE" 2>/dev/null) || true
+}
+
+# The stderr of the last run_guard_streams call, as the closing lines of a
+# FAIL block. Prints nothing when the guard wrote none.
+print_guard_stderr() {
+    [[ -n "$GUARD_STDERR" ]] || return 0
+    printf '       Stderr: %s\n' "$GUARD_STDERR" | sed '1!s/^/               /'
+}
+
 assert_deny_env() {
     local description="$1"; local env_kv="$2"; local cmd="$3"; local cwd="${4:-$TEST_REPO}"
     TOTAL=$((TOTAL + 1))
@@ -256,9 +286,9 @@ assert_allow_env() {
 assert_ask_env() {
     local description="$1"; local env_kv="$2"; local cmd="$3"; local cwd="${4:-$TEST_REPO}"
     TOTAL=$((TOTAL + 1))
-    local output
-    output=$(run_guard_env "$env_kv" "$cmd" "$cwd") || true
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1; then
+    # The decision is the guard's stdout alone (repo#1700).
+    run_guard_streams "$env_kv" "$cmd" "$cwd"
+    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$GUARD_STDOUT"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
@@ -266,7 +296,8 @@ assert_ask_env() {
         echo -e "  ${RED}FAIL${NC}: $description"
         echo -e "       Command: $cmd (env: ${env_kv:-none}, cwd: $cwd)"
         echo -e "       Expected: ask"
-        echo -e "       Got: $output"
+        echo -e "       Got: $GUARD_STDOUT"
+        print_guard_stderr
     fi
 }
 
@@ -297,10 +328,11 @@ assert_ask() {
     local cwd="${3:-$TEST_REPO}"
     TOTAL=$((TOTAL + 1))
 
-    local output
-    output=$(run_guard "$cmd" "$cwd") || true
+    # The decision is the guard's stdout alone. A warning on its stderr is
+    # shown with a failure and never parsed as part of the decision (repo#1700).
+    run_guard_streams "" "$cmd" "$cwd"
 
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1; then
+    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$GUARD_STDOUT"; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
@@ -308,7 +340,8 @@ assert_ask() {
         echo -e "  ${RED}FAIL${NC}: $description"
         echo -e "       Command: $cmd"
         echo -e "       Expected: ask"
-        echo -e "       Got: $output"
+        echo -e "       Got: $GUARD_STDOUT"
+        print_guard_stderr
     fi
 }
 
@@ -380,6 +413,7 @@ assert_allow() {
 print_summary() {
     _GUARD_HARNESS_FINISHED=1
     rm -rf "$TEST_REPO"
+    rm -f "$GUARD_STDERR_FILE"
     echo ""
     echo "========================================="
     echo -e "  Total:  $TOTAL"

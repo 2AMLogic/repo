@@ -479,6 +479,11 @@ add_suite "test-guard-destructive-env.sh" \
     "bash" 1 "guard test environment isolation" \
     "-- test-guard-destructive-env.sh (delegated suite) --"
 
+add_suite "test-guard-destructive-ask-assert.sh" \
+    "$TESTS_DIR/test-guard-destructive-ask-assert.sh" \
+    "bash" 1 "ask assertions and the force precheck" \
+    "-- test-guard-destructive-ask-assert.sh (delegated suite) --"
+
 add_suite "test-no-pipe-grep-q.sh" \
     "$TESTS_DIR/test-no-pipe-grep-q.sh" \
     "bash" 1 "no quiet-grep pipe in suite code" \
