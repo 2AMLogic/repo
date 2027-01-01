@@ -213,6 +213,18 @@ if linked_uninstall_receipt_present "$TARGET"; then
   LINKED=true
 fi
 
+# A receipt with any other mode is not proof of a copy install: a damaged
+# "linked" reads the same way. Before directories are deleted as copied payload,
+# the metadata every copy install writes has to be there too.
+require_copy_evidence() {
+  local rel
+  [[ "$LINKED" != true && ( -e "$LINKED_METADATA" || -L "$LINKED_METADATA" ) ]] || return 0
+  for rel in .claude/skills/repo "$CODEX_SKILL_REL"; do
+    [[ -L "$TARGET/$rel" || ! -f "$TARGET/$rel/install-metadata.json" ]] || return 0
+  done
+  error "cannot tell whether $TARGET is a linked or a copy install: $LINKED_METADATA exists without a \"mode\" of exactly \"linked\", and no copy-install metadata was found. Nothing was changed. Repair that file or restore it from Git. If this is a copy install, move the file aside. Then run this again."
+}
+
 # Ours to remove only when the marker proves this package wrote it. A `repo`
 # skill someone else hand-authored under the shared .agents/skills/ namespace is
 # reported and left alone rather than deleted on a name collision.
@@ -279,6 +291,7 @@ agents_hooks_skip_symlink "$TARGET/.agents/hooks.json" || true
 [[ ( -d "$TARGET/.claude/skills/repo" && ! -L "$TARGET/.claude/skills/repo" ) || ( -d "$TARGET/.claude/commands/repo" && ! -L "$TARGET/.claude/commands/repo" ) ]] || codex_dir_is_ours || [[ -n "$CODEX_CMD_OURS" ]] || agents_hooks_has_ours || agents_md_has_separate_block \
   || [[ "$LINKED" == true ]] \
   || { info "No Repo Skills install found in $TARGET"; exit 0; }
+require_copy_evidence
 
 echo "Will remove from $TARGET:"
 if [[ "$LINKED" == true ]]; then
@@ -362,6 +375,7 @@ if [[ "$YES" != true ]]; then
   [[ "$reply" =~ ^[Yy] ]] || { info "Uninstall cancelled"; exit 0; }
   # The receipt may have changed while the prompt was open.
   linked_metadata_require_readable "$LINKED_METADATA"
+  require_copy_evidence
 fi
 
 # A link is removed AS A LINK (`rm -f` — never `rm -rf <dir>/`, which would

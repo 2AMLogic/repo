@@ -7,7 +7,11 @@
   place. A `guardHook` of `"disabled\n"` no longer disables the guard (#1664).
 - Install, re-link and uninstall now stop and name `.repo/install-metadata.json`
   when it exists but is not exactly one JSON object. Nothing is changed until
-  the file is repaired, so uninstall cannot mistake a linked consumer's own
-  directories for a copy install. Reinstalling over damaged copy-mode metadata
-  still repairs it, and now prints a warning with the guard policy it found
-  there (#1664).
+  the file is repaired. Without `jq`, copy installs and uninstall stop only when
+  they find no `mode` value in the file (#1664).
+- Uninstall also stops when `.repo/install-metadata.json` holds any `mode` other
+  than `"linked"`, no links are left and there is no copy-install metadata.
+  Before, it deleted the real directories a linked consumer keeps at those
+  paths (#1664).
+- Reinstalling over damaged copy-mode metadata still repairs it, and now prints
+  a warning with the guard policy it found there (#1664).

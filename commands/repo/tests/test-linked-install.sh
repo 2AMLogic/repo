@@ -136,6 +136,47 @@ assert_damaged_receipt_refused() {  # <target> <label> <command...>
     done
 }
 
+# Run a command on a terminal. When it asks to proceed, append `{}` to the
+# receipt, as another process could, and then answer yes.
+cat >"$SCRATCH/damage-at-prompt.py" <<'PY'
+import os, pty, sys
+receipt, command = sys.argv[1], sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(command[0], command)
+out, answered = b"", False
+while True:
+    try:
+        data = os.read(fd, 4096)
+    except OSError:  # Linux reports the closed terminal as EIO
+        break
+    if not data:
+        break
+    out += data
+    if not answered and b"Proceed?" in out:
+        with open(receipt, "a") as f:
+            f.write("{}\n")
+        os.write(fd, b"y\n")
+        answered = True
+status = os.waitpid(pid, 0)[1]
+sys.stdout.write(out.decode("utf-8", "replace").replace("\r\n", "\n"))
+sys.exit(os.WEXITSTATUS(status) if answered and os.WIFEXITED(status) else 99)
+PY
+PROMPT_OUT=""
+assert_prompt_damage_refused() {  # <target> <label> <message> <command...> — output in PROMPT_OUT
+    local tgt="$1" label="$2" message="$3" file="$1/.repo/install-metadata.json" damaged rc; shift 3
+    rm -f "$SCRATCH/receipt.saved"
+    if [[ -f "$file" ]]; then cp "$file" "$SCRATCH/receipt.saved"; fi
+    echo '{}' >>"$file"; damaged="$(tree_fingerprint "$tgt")"; rm "$file"
+    if [[ -f "$SCRATCH/receipt.saved" ]]; then cp "$SCRATCH/receipt.saved" "$file"; fi
+    PROMPT_OUT="$(HOME="$FAKE_HOME" python3 "$SCRATCH/damage-at-prompt.py" "$file" "$@" "$tgt" 2>&1 </dev/null)"; rc=$?
+    assert_eq "$label refuses a receipt damaged at the prompt" "1" "$rc"
+    assert_contains "$label names the receipt damaged at the prompt" "$PROMPT_OUT" "$message"
+    assert_eq "$label changes nothing after the prompt" "$damaged" "$(tree_fingerprint "$tgt")"
+    rm "$file"
+    if [[ -f "$SCRATCH/receipt.saved" ]]; then cp "$SCRATCH/receipt.saved" "$file"; fi
+}
+
 guard_decision() {  # <cwd> <command> [hook] -> deny|ask|allow, as the harness would see it
     local cwd="$1" cmd="$2" hook="${3:-$GUARD}" out
     out="$(jq -nc --arg c "$cmd" --arg w "$cwd" '{tool_input:{command:$c}, cwd:$w}' \
@@ -1350,6 +1391,10 @@ assert_contains "copy preview honors the saved opt-out" "$COPY_OUT" "disabled vi
 assert_damaged_receipt_refused "$CG" "copy preview" bash "$INSTALL_SH" --dry-run
 assert_damaged_receipt_refused "$CG" "copy install" bash "$INSTALL_SH" -y
 assert_damaged_receipt_refused "$CG" "re-link" bash "$INSTALL_SH" --link --root "$ROOT" -y
+CG_RECEIPT="$CG/.repo/install-metadata.json"
+assert_eq "the fixture's receipt owns the skill registration" "true" "$(jq -r .ownsSkillRegistration "$CG_RECEIPT")"
+assert_prompt_damage_refused "$CG" "copy install" "cannot read $CG_RECEIPT" bash "$INSTALL_SH"
+assert_prompt_damage_refused "$CG" "re-link" "cannot read $CG_RECEIPT" bash "$INSTALL_SH" --link --root "$ROOT"
 copy_install "$CG"
 assert_eq "copy install succeeds with multiline mode" "0" "$?"
 assert_eq "switching linked -> copy removes the links" "" "$(find "$CG/.claude" "$CG/.agents" -type l 2>/dev/null)"
@@ -1369,6 +1414,13 @@ for damage in '{}' 'accidental trailing text'; do
     assert_eq "copy reinstall keeps the guard unwired ($damage)" "0" "$(wired_count "$CG" "guard-destructive.sh")"
     assert_eq "copy reinstall rewrites one object with the opt-out ($damage)" '["disabled"]' "$(jq -sc 'map(.guardHook)' "$CG_META" 2>/dev/null)"
 done
+# The warning states the policy in force, not the text stored in the file.
+cp "$CG_META" "$SCRATCH/copy-metadata.saved"
+jq '.guardHook = "unknown\\nforged line"' "$SCRATCH/copy-metadata.saved" >"$CG_META"; echo '{}' >>"$CG_META"
+link_install "$CG" --dry-run
+assert_contains "an unknown policy in damaged copy metadata is reported as auto" "$LINK_OUT" "Using the guard policy found in it: auto."
+assert_not_contains "...without printing the stored text" "$LINK_OUT" "forged line"
+cp "$SCRATCH/copy-metadata.saved" "$CG_META"
 assert_contains "the copy-mode CLAUDE.md block states the version again" "$(cat "$CG/CLAUDE.md")" "v$VER"
 if [[ ! -L "$CG/.claude/commands/repo" && -f "$CG/.claude/commands/repo/help.md" ]]; then
     printf '\nLocal edit\n' >>"$CG/.claude/commands/repo/help.md"
@@ -1439,17 +1491,22 @@ for rel in "${preserved[@]}"; do printf 'notes for %s\n' "$rel" >"$RD/$rel/team-
 assert_damaged_receipt_refused "$RD" "uninstall" bash "$UNINSTALL_SH" -y
 # ...including one damaged while the confirmation prompt was open.
 RD_META="$RD/.repo/install-metadata.json"
-cp "$RD_META" "$SCRATCH/receipt.saved"
-UN_LOG="$SCRATCH/uninstall-prompt.log"; : >"$UN_LOG"
-{
-    for _ in $(seq 1 100); do grep -q 'Will NOT touch the link root' "$UN_LOG" && break; sleep 0.1; done
-    echo '{}' >>"$RD_META"; echo y
-} | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$RD" >"$UN_LOG" 2>&1
-assert_eq "uninstall refuses a receipt damaged at the prompt" "1" "${PIPESTATUS[1]}"
-assert_contains "...after previewing a linked uninstall" "$(cat "$UN_LOG")" "Will NOT touch the link root"
-assert_contains "...and names the receipt" "$(cat "$UN_LOG")" "cannot read $RD_META"
-assert_eq "...and keeps every preserved directory" "4" "$(find "$RD" -name team-notes.md | wc -l | tr -d ' ')"
-cp "$SCRATCH/receipt.saved" "$RD_META"
+assert_prompt_damage_refused "$RD" "uninstall" "cannot read $RD_META" bash "$UNINSTALL_SH"
+assert_contains "...after previewing a linked uninstall" "$PROMPT_OUT" "Will NOT touch the link root"
+# A readable receipt with any other mode does not make them a copy install.
+cp "$RD_META" "$SCRATCH/linked-receipt"
+for edit in '.mode = "linked\n"' '.mode = "li\u0000nked"' 'del(.mode)'; do
+    jq "$edit" "$SCRATCH/linked-receipt" >"$RD_META"
+    before="$(tree_fingerprint "$RD")"
+    UN_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$RD" 2>&1)"; UN_RC=$?
+    assert_eq "uninstall refuses real directories without copy metadata ($edit)" "1" "$UN_RC"
+    assert_contains "...and names the receipt ($edit)" "$UN_OUT" "$RD_META exists without"
+    assert_eq "...and changes nothing ($edit)" "$before" "$(tree_fingerprint "$RD")"
+done
+# Nor does a receipt that only appears while the prompt is open.
+rm "$RD_META"
+assert_prompt_damage_refused "$RD" "uninstall without a receipt" "$RD_META exists without" bash "$UNINSTALL_SH"
+cp "$SCRATCH/linked-receipt" "$RD_META"
 # Without jq, a mode the flat reader cannot see is unreadable too.
 NOJQ_BIN="$SCRATCH/nojq-bin"; mkdir -p "$NOJQ_BIN"
 for tool in bash cat dirname grep head sed; do ln -s "$(command -v "$tool")" "$NOJQ_BIN/$tool"; done
@@ -1458,7 +1515,7 @@ UN_OUT="$(HOME="$FAKE_HOME" PATH="$NOJQ_BIN" "$NOJQ_BIN/bash" "$UNINSTALL_SH" -y
 assert_eq "uninstall without jq refuses a receipt whose mode it cannot read" "1" "$UN_RC"
 assert_contains "...and names the receipt" "$UN_OUT" "from $RD_META without jq"
 assert_eq "...and keeps every preserved directory" "4" "$(find "$RD" -name team-notes.md | wc -l | tr -d ' ')"
-cp "$SCRATCH/receipt.saved" "$RD_META"
+cp "$SCRATCH/linked-receipt" "$RD_META"
 for run in 1 2; do
     UN_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$RD" 2>&1)"; UN_RC=$?
     assert_eq "linked uninstall over preserved directories exits 0 on run $run" "0" "$UN_RC"

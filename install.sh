@@ -1242,6 +1242,8 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
   fi
 
   confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
+  # The receipt may have changed while the prompt was open.
+  linked_metadata_require_readable "$LINKED_METADATA"
   linked_apply "$previous_dispatch"
   echo ""
   success "Repo Skills linked: $TARGET -> $LINK_ROOT/repo/$LINK_CHANNEL (v$LINKED_MIN_VERSION). Commit the symlinks and .repo/install-metadata.json. Try /repo:help in Claude Code."
@@ -1674,7 +1676,7 @@ fi
 # empty) and SAVED_GUARD_POLICY_FILE (the file it came from). Called directly,
 # never through $(...): a command substitution would drop both assignments.
 saved_guard_policy() {
-  local f
+  local f policy
   SAVED_GUARD_POLICY=""
   SAVED_GUARD_POLICY_FILE=""
   # The linked file first (it is the only one a linked consumer has), then the
@@ -1683,9 +1685,12 @@ saved_guard_policy() {
     if [[ "$f" == "$LINKED_METADATA" ]] && ! linked_metadata_is_linked "$f"; then continue; fi
     SAVED_GUARD_POLICY="$(linked_metadata_field "$f" guardHook)"
     # Reinstalling is the documented repair for damaged copy metadata, so go on,
-    # but say which policy was recovered from it.
+    # but say which policy that leaves in force. Print the resolved policy, not
+    # the stored text, which warning would expand escapes in.
     if [[ -f "$f" ]] && command -v jq >/dev/null 2>&1 && ! install_metadata_parses "$f"; then
-      warning "$f is not exactly one JSON object. Using the guard policy found in it: ${SAVED_GUARD_POLICY:-auto}. Pass --no-guard to keep the guard out."
+      policy=auto
+      if [[ "$SAVED_GUARD_POLICY" == disabled ]]; then policy=disabled; fi
+      warning "$f is not exactly one JSON object. Using the guard policy found in it: $policy. Pass --no-guard to keep the guard out."
     fi
     if [[ -n "$SAVED_GUARD_POLICY" ]]; then
       SAVED_GUARD_POLICY_FILE="$f"
