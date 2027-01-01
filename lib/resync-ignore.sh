@@ -83,8 +83,8 @@ RESYNC_IGNORE_REPO_REL=".repo/resync-ignore"
 
 # Loaded state. Indexed arrays, NOT `declare -A`: bash 3.2 (the stock macOS
 # /bin/bash that `#!/usr/bin/env bash` resolves to) has no associative arrays,
-# and both callers must run there. These are pure sets, so a linear membership
-# scan over the handful of lines in a pin list is exactly equivalent.
+# and both callers must run there. A pin list is a handful of lines, so a linear
+# scan does the same job.
 # RESYNC_IGNORE_FILE is kept as part of the loader contract: callers such as
 # lib/codex-skill.sh test it to check whether resync_ignore_load() ran and strip
 # `/$RESYNC_IGNORE_REL` to recover the target root regardless of which pin-list
@@ -92,13 +92,15 @@ RESYNC_IGNORE_REPO_REL=".repo/resync-ignore"
 # shellcheck disable=SC2034
 RESYNC_IGNORE_FILE=""
 RESYNC_IGNORE_ENTRIES=()
+# One flag per declaration, parallel to RESYNC_IGNORE_ENTRIES (repo#1659): slot
+# i is set once entry i has matched a destination and stays UNSET until then.
 RESYNC_IGNORE_HIT=()
 
-# `${arr[@]+"${arr[@]}"}` rather than a bare `"${arr[@]}"`: under `set -u`,
-# bash 3.2 treats an EMPTY indexed array's `"${arr[@]}"` as an unbound variable
-# and aborts — and install.sh runs `set -euo pipefail`, so that abort would kill
-# an install outright on the overwhelmingly common no-pin-list path.
-_resync_ignore_expand() { printf '%s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"}; }
+# Both arrays are walked by index, never expanded whole: under `set -u`, bash
+# 3.2 treats an EMPTY indexed array's `"${arr[@]}"` as an unbound variable and
+# aborts — and install.sh runs `set -euo pipefail`, so that abort would kill an
+# install outright on the overwhelmingly common no-pin-list path. An unset flag
+# slot is the same hazard in every bash, hence `${RESYNC_IGNORE_HIT[$i]:-}`.
 
 # resync_ignore_load <target-abs>
 # Read the pin lists, if any: `$RESYNC_IGNORE_REL`, then
@@ -163,47 +165,46 @@ resync_ignore_pin_lists_txt() {
 resync_ignore_active() { [[ "${#RESYNC_IGNORE_ENTRIES[@]}" -gt 0 ]]; }
 
 # resync_ignore_is_pinned <target-relative-path>
-# True (0) when the given payload destination is declared repo-owned. Records
-# the matching entry so resync_ignore_dead_pins() can tell a live pin from a
-# dead one afterwards.
+# True (0) when the given payload destination is declared repo-owned: one
+# answer per destination, however many entries cover it.
+#
+# Flags EVERY entry that matches, so resync_ignore_dead_pins() can tell a live
+# pin from a dead one afterwards. One path can be covered by several
+# declarations — a directory and a file inside it, or `x` and `./x` — and
+# stopping at the first one left the rest reported as dead pins although the
+# file they name was protected (repo#1659).
 resync_ignore_is_pinned() {
-  local rel="$1" entry norm
-  [[ "${#RESYNC_IGNORE_ENTRIES[@]}" -gt 0 ]] || return 1
-  while IFS= read -r entry; do
-    [[ -n "$entry" ]] || continue
-    norm="${entry#./}"
-    if [[ "$norm" == "$rel" ]]; then
-      RESYNC_IGNORE_HIT+=("$entry"); return 0
+  local rel="$1" norm i n pinned=1
+  n="${#RESYNC_IGNORE_ENTRIES[@]}"
+  for (( i = 0; i < n; i++ )); do
+    norm="${RESYNC_IGNORE_ENTRIES[$i]#./}"
+    # Exact path, or the directory form: a trailing slash pins the whole
+    # subtree beneath it. The `*/` guard keeps a bare `foo` from ever being
+    # read as a prefix — a pin must be an exact path or an explicit directory,
+    # never an accidental substring.
+    if [[ "$norm" == "$rel" || ( "$norm" == */ && "$rel" == "$norm"* ) ]]; then
+      RESYNC_IGNORE_HIT[i]=1
+      pinned=0
     fi
-    # Directory form: a trailing slash pins the whole subtree beneath it. The
-    # `*/` guard keeps a bare `foo` from ever being read as a prefix — a pin
-    # must be an exact path or an explicit directory, never an accidental
-    # substring.
-    if [[ "$norm" == */ && "$rel" == "$norm"* ]]; then
-      RESYNC_IGNORE_HIT+=("$entry"); return 0
-    fi
-  done < <(_resync_ignore_expand)
-  return 1
+  done
+  return "$pinned"
 }
 
 # resync_ignore_dead_pins — print every loaded entry that matched nothing since
-# the last load, one per line. MUST be called after the full write pass, when
-# every payload destination has been offered to resync_ignore_is_pinned().
+# the last load, one per line, in list order. MUST be called after the full
+# write pass, when every payload destination has been offered to
+# resync_ignore_is_pinned().
 #
 # A dead pin was previously the silent failure mode of Loom's own list
 # (loom#6515): the pin LOOKS installed and does nothing, so the customization
 # it was supposed to protect gets clobbered anyway and nobody learns why until
 # the next time someone re-applies the same lost edit.
 resync_ignore_dead_pins() {
-  local entry hit found
-  while IFS= read -r entry; do
-    [[ -n "$entry" ]] || continue
-    found=false
-    for hit in ${RESYNC_IGNORE_HIT[@]+"${RESYNC_IGNORE_HIT[@]}"}; do
-      [[ "$hit" == "$entry" ]] && { found=true; break; }
-    done
-    [[ "$found" == true ]] || printf '%s\n' "$entry"
-  done < <(_resync_ignore_expand)
+  local i n
+  n="${#RESYNC_IGNORE_ENTRIES[@]}"
+  for (( i = 0; i < n; i++ )); do
+    [[ -n "${RESYNC_IGNORE_HIT[$i]:-}" ]] || printf '%s\n' "${RESYNC_IGNORE_ENTRIES[$i]}"
+  done
   return 0
 }
 

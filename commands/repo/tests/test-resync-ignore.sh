@@ -109,6 +109,14 @@ run_resync() {  # <target> [args...] — cwd = target, as a consumer would run i
     RS_RC=$?
 }
 
+# <target> [updater args...] — the updater the target INSTALLED, run the way a
+# consumer runs it (cwd = target); output in RS_OUT, status in RS_RC.
+run_installed_resync() {
+    local tgt="$1"; shift
+    RS_OUT="$( cd "$tgt" && HOME="$FAKE_HOME" bash "$tgt/.claude/skills/repo/scripts/resync-installed.sh" "$@" 2>&1 )"
+    RS_RC=$?
+}
+
 pin() {  # <target> <line>... — append entries to the target's pin list
     local tgt="$1"; shift
     mkdir -p "$tgt/.claude/skills/repo"
@@ -369,6 +377,121 @@ assert_contains "install.sh names the dead pin too" "$IN_OUT" \
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "5b. Every declaration that covers a path is live, whatever the order (repo#1659)"
+# ---------------------------------------------------------------------------
+# The reader used to stop at the FIRST entry that matched a destination and
+# record only that one. A second declaration covering the same file was then
+# reported as a dead pin while the file it names sat protected: with the
+# directory pinned ahead of `help.md`, every writer pass warned about `help.md`
+# beside the real typo, and swapping the two lines made the warning go away. A
+# warning that depends on line order is one an operator learns to ignore — or
+# acts on, by deleting a pin that was doing its job.
+HELP_DST=".claude/commands/repo/help.md"
+CMD_DIR_PIN=".claude/commands/repo/"
+TYPO_DST=".claude/commands/repo/no-such-file.md"
+SKILL_DST=".claude/skills/repo/SKILL.md"
+
+# The reader on its own first, for what a full install cannot reach cheaply.
+# Each transcript comes from a subshell under install.sh's own
+# `set -euo pipefail` with stderr folded in, so an unbound-variable abort — an
+# empty list, or a flag slot no lookup has set — fails the comparison instead of
+# passing as a shorter transcript.
+#
+# Every overlapping form in one list: a directory and a file inside it, each
+# spelled with and without `./`. The slashless directory name and the typo
+# cover nothing and stay dead beside live neighbours, in list order; a
+# destination offered twice is answered the same way twice; and the caller's
+# own `i` and `n` come back untouched.
+T5R="$SCRATCH/t5b-reader"; mkdir -p "$T5R/.repo"
+pin "$T5R" "./$CMD_DIR_PIN" "$HELP_DST" "${CMD_DIR_PIN%/}" "$TYPO_DST"
+printf '%s\n' "./$HELP_DST" "$CMD_DIR_PIN" >"$T5R/$REPO_IGNORE_REL"
+READER_OUT="$( exec 2>&1; set -euo pipefail; source "$IGNORE_LIB"; resync_ignore_load "$T5R"
+    i=7; n=9
+    for rel in "$HELP_DST" "$TIDY_DST" "$HELP_DST" "$SKILL_DST"; do
+        if resync_ignore_is_pinned "$rel"; then echo "pinned $rel"; else echo "open $rel"; fi
+    done
+    echo "dead:"; resync_ignore_dead_pins; echo "i=$i n=$n" )"
+assert_eq "the reader: each covering declaration is live, each path gets one answer, only the uncovered entries are dead" \
+    "$(printf '%s\n' "pinned $HELP_DST" "pinned $TIDY_DST" "pinned $HELP_DST" "open $SKILL_DST" \
+        "dead:" "${CMD_DIR_PIN%/}" "$TYPO_DST" "i=7 n=9")" "$READER_OUT"
+
+# A second load starts clean: the flag an earlier list earned in slot 0 must
+# not make the entry now standing in slot 0 look live.
+RELOAD_OUT="$( exec 2>&1; set -euo pipefail; source "$IGNORE_LIB"
+    rm -f "$T5R/$REPO_IGNORE_REL"; printf '%s\n' "$HELP_DST" "$TYPO_DST" >"$T5R/$IGNORE_REL"
+    resync_ignore_load "$T5R"; resync_ignore_is_pinned "$HELP_DST"
+    printf '%s\n' "$TYPO_DST" "$TIDY_DST" >"$T5R/$IGNORE_REL"
+    resync_ignore_load "$T5R"; resync_ignore_dead_pins )"
+assert_eq "the reader: a reload clears the flags the previous list earned" \
+    "$(printf '%s\n' "$TYPO_DST" "$TIDY_DST")" "$RELOAD_OUT"
+
+# No pin list at all, which is nearly every consumer.
+T5N="$SCRATCH/t5b-no-list"; mkdir -p "$T5N"
+NO_LIST_OUT="$( exec 2>&1; set -euo pipefail; source "$IGNORE_LIB"; resync_ignore_load "$T5N"
+    i=7; n=9
+    if resync_ignore_is_pinned "$HELP_DST"; then echo "pinned"; else echo "open"; fi
+    resync_ignore_dead_pins; resync_ignore_warn_dead_pins; echo "i=$i n=$n" )"
+assert_eq "the reader: with no pin list nothing is pinned, nothing is dead and nothing aborts under set -u" \
+    "$(printf '%s\n' "open" "i=7 n=9")" "$NO_LIST_OUT"
+
+# End to end, through the updater the consumer installed and then a reinstall.
+# The two lists hold the overlapping declarations in one order, then the other:
+# a directory and a file inside it, and one file spelled with and without `./`.
+# Every pass names the typo and nothing else. The unpinned SKILL.md edit is the
+# control that each pass really ran: the preview counts it as drift and writes
+# nothing, and the apply refreshes it.
+for overlap in dir-first file-first plain-first dot-slash-first; do
+    legacy_pins=(); repo_pins=(); protected=("$HELP_DST")
+    case "$overlap" in
+        dir-first)       legacy_pins=("$CMD_DIR_PIN");           repo_pins=("$HELP_DST" "$TYPO_DST"); protected+=("$TIDY_DST") ;;
+        file-first)      legacy_pins=("$HELP_DST" "$TYPO_DST");   repo_pins=("$CMD_DIR_PIN");          protected+=("$TIDY_DST") ;;
+        plain-first)     legacy_pins=("$HELP_DST");               repo_pins=("./$HELP_DST" "$TYPO_DST") ;;
+        dot-slash-first) legacy_pins=("./$HELP_DST" "$TYPO_DST"); repo_pins=("$HELP_DST") ;;
+    esac
+    T5B="$SCRATCH/t5b-$overlap"; new_target "$T5B"
+    do_install "$SRC" "$T5B" --skills=help,tidy --no-codex
+    assert_eq "$overlap: the two-command install exits 0" "0" "$IN_RC"
+    for p in "${protected[@]}" "$SKILL_DST"; do customize "$T5B/$p"; done
+    pin "$T5B" "${legacy_pins[@]}"
+    mkdir -p "$T5B/.repo"; printf '%s\n' "${repo_pins[@]}" >"$T5B/$REPO_IGNORE_REL"
+
+    T5B_BEFORE="$(tree_fingerprint "$T5B")"
+    run_installed_resync "$T5B" --quiet --dry-run
+    assert_eq "$overlap, preview: exits 2 for the unpinned edit alone" "2" "$RS_RC"
+    assert_eq "$overlap, preview: exactly one dead-pin warning" "1" "$(grep -c "pin had no effect" <<<"$RS_OUT")"
+    assert_contains "$overlap, preview: the warning names the typo" "$RS_OUT" "pin had no effect: '$TYPO_DST'"
+    assert_matches "$overlap, preview: one protection decision per pinned command" "$RS_OUT" "(^|[^0-9])${#protected[@]} pinned"
+    assert_eq "$overlap, preview: nothing was written" "$T5B_BEFORE" "$(tree_fingerprint "$T5B")"
+
+    run_installed_resync "$T5B"
+    assert_eq "$overlap, apply: exits 0" "0" "$RS_RC"
+    assert_eq "$overlap, apply: exactly one dead-pin warning" "1" "$(grep -c "pin had no effect" <<<"$RS_OUT")"
+    assert_contains "$overlap, apply: the warning names the typo" "$RS_OUT" "pin had no effect: '$TYPO_DST'"
+    assert_matches "$overlap, apply: one protection decision per pinned command" "$RS_OUT" "(^|[^0-9])${#protected[@]} pinned"
+    if has_local_mark "$T5B/$SKILL_DST"; then
+        no "$overlap, apply: an unrelated unpinned edit is still refreshed" \
+           "SKILL.md kept its local edit — the apply did not run, so the warning count above proves nothing"
+    else
+        ok "$overlap, apply: an unrelated unpinned edit is still refreshed"
+    fi
+
+    do_install "$SRC" "$T5B" --skills=help,tidy --no-codex
+    assert_eq "$overlap, reinstall: exits 0" "0" "$IN_RC"
+    assert_eq "$overlap, reinstall: exactly one dead-pin warning" "1" "$(grep -c "pin had no effect" <<<"$IN_OUT")"
+    assert_contains "$overlap, reinstall: the warning names the typo" "$IN_OUT" "pin had no effect: '$TYPO_DST'"
+    for p in "${protected[@]}"; do
+        assert_eq "$overlap, reinstall: $p is reported pinned once" "1" \
+            "$(grep -cF "Pinned (repo-owned, left alone): $p" <<<"$IN_OUT")"
+        if has_local_mark "$T5B/$p"; then
+            ok "$overlap: $p keeps its edit through preview, apply and reinstall"
+        else
+            no "$overlap: $p keeps its edit through preview, apply and reinstall"
+        fi
+    done
+done
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "6. A pinned path that no longer exists upstream is not an error"
 # ---------------------------------------------------------------------------
 # The curator's named edge case: pinning a file this tool used to ship must
@@ -579,14 +702,6 @@ LEGACY_LOADED="$( source "$SRC_LEGACY/lib/resync-ignore.sh"; resync_ignore_load 
                  printf '%s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"} )"
 assert_eq "fixture: the legacy-only loader reads the legacy list and drops the .repo one" \
     "$TIDY_DST" "$LEGACY_LOADED"
-
-# <target> [updater args...] — the updater the target INSTALLED, run the way a
-# consumer runs it (cwd = target); output in RS_OUT, status in RS_RC.
-run_installed_resync() {
-    local tgt="$1"; shift
-    RS_OUT="$( cd "$tgt" && HOME="$FAKE_HOME" bash "$tgt/.claude/skills/repo/scripts/resync-installed.sh" "$@" 2>&1 )"
-    RS_RC=$?
-}
 
 # <label> <target> [updater args...] — fingerprint the consumer, run the
 # installed updater, and assert the refusal left it untouched.
