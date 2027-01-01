@@ -24,7 +24,9 @@
 #       "did the installed surface move without a marker saying the move need
 #       not be released?" That is a release due. scripts/cut-release.sh asks
 #       it, merge by merge, and .github/workflows/tag-version.yml cuts the
-#       release; `./scripts/version.sh bump` makes the heading.
+#       release; `./scripts/version.sh bump` makes the heading. VERSION is
+#       not read: cut-release.sh decides which commits are releases and asks
+#       this only about the others (#1669).
 #
 # This mirrors loom's own `defaults/` VERSION-bump CI gate (loom#5874,
 # vendored here as .loom/scripts/check-defaults-version-bump.sh, whose
@@ -39,7 +41,10 @@
 #
 # Usage:
 #   check-installed-surface-version-bump.sh --base <ref> [--head <ref>]
-#     --base <ref>   Git ref/sha to diff FROM. Required.
+#     --base <ref>   Git ref/sha to diff FROM. Required. In the default mode
+#                    it must be an ancestor of --head: the verdict is about
+#                    the commits --head adds to it (scripts/cut-release.sh
+#                    passes a commit's first parent and the commit).
 #     --head <ref>   Git ref/sha to diff TO. Defaults to HEAD.
 #   check-installed-surface-version-bump.sh --forbid-bump --base <ref> [--head <ref>]
 #     --forbid-bump  The pull-request verdict: FAIL (exit 1) when the extracted
@@ -53,8 +58,8 @@
 #                     request that never touched a version file (loom#7823).
 #   check-installed-surface-version-bump.sh --help
 #
-# No-surface-change marker: a change to the watched surface that VERSION did
-# not move with is exempt only where the line
+# No-surface-change marker: a change to the watched surface is exempt only
+# where the line
 #     <!-- loom:no-surface-change -->
 # stands alone (blanks around it aside). Text that only mentions the marker --
 # a sentence, a table row, a quoted or fenced example -- declares nothing: a
@@ -73,28 +78,30 @@
 #     unmarked edit to the same file. A merge commit needs one only when its
 #     resolution itself introduces a watched change; a clean merge carries
 #     already-marked changes without one.
-#   - A watched change in the diff that no commit in that range made (the
-#     base branch moved ahead of the head, or the checkout is shallow) has no
-#     commit to cover it: coverage cannot be attributed, and the gate reports
-#     the change as one still waiting for a release.
+#   - A watched change in the diff that no commit in that range can be shown
+#     to have made has no commit to cover it: coverage cannot be attributed,
+#     and the gate reports the change as one still waiting for a release. A
+#     commit without a parent in the range (a shallow boundary, or the root
+#     of a history that was merged in) leaves every change unattributed.
 #
 # Exit codes (default mode):
-#   0 - nothing under the watched surface changed in the diff, OR VERSION was
-#       changed to a strictly greater value, OR the PR body carries the
-#       marker, OR every watched change in the diff is covered by a marker on
-#       a commit that made it.
-#   1 - the watched surface changed without a value-increasing VERSION bump
-#       (VERSION untouched, rewritten to an equal value, or moved DOWN) and at
-#       least one watched change is not covered: an unmarked commit made it,
-#       or no commit in the range could be identified as its author.
-#   2 - bad usage (missing/invalid --base or --head).
+#   0 - nothing under the watched surface changed in the diff, OR the PR body
+#       carries the marker, OR every watched change in the diff is covered by
+#       a marker on a commit that made it.
+#   1 - the watched surface changed and at least one watched change is not
+#       covered: an unmarked commit made it, or no commit in the range could
+#       be identified as its author. Whatever the same diff does to VERSION
+#       (raises it, lowers it (#835), adds or repairs it) changes nothing.
+#   2 - bad usage (missing/invalid --base or --head), or --base is not an
+#       ancestor of --head (the refs diverged, or a shallow checkout holds no
+#       history between them).
 #
 # Exit codes (--forbid-bump):
 #   0 - no version value differs between merge-base(--base, --head) and --head.
 #   1 - VERSION's or package.json's version value differs (raised, lowered or
 #       removed).
-#   2 - bad usage (same as above), or a package.json whose version cannot be
-#       read (it is not valid JSON, or jq is not installed).
+#   2 - bad usage (missing/invalid --base or --head), or a package.json whose
+#       version cannot be read (it is not valid JSON, or jq is not installed).
 
 set -euo pipefail
 
@@ -161,7 +168,7 @@ fi
 # A separate code path, not a modifier on the default logic below: it asks a
 # different question ("does this diff change a version value at all", whatever
 # the watched paths did) than the default mode's ("did a watched path move
-# without a release or a marker").
+# without a marker").
 if [[ "$FORBID_BUMP" == true ]]; then
   # Compare against merge-base($BASE, $HEAD), not $BASE itself (loom#7823).
   # CI wires --base to the base branch's live tip, which differs from the point
@@ -240,12 +247,19 @@ if [[ "$FORBID_BUMP" == true ]]; then
   exit 1
 fi
 
-# Deliberately a direct two-ref diff, not a merge-base-narrowed one -- this
-# script may be invoked from a shallow CI checkout where the base and head
-# shallow histories may not share enough depth to resolve a merge-base. A
-# direct diff answers the question this check actually cares about ("does
-# applying head's changes touch the installed surface without touching
-# VERSION") without requiring ancestry.
+# --- default mode: the verdict on main ---------------------------------------
+#
+# The verdict is about the commits --head adds to --base, so --base must be an
+# ancestor of --head: scripts/cut-release.sh passes a commit's first parent and
+# the commit. Between diverged refs the diff also holds the base's own movement
+# in reverse, which no commit of the head made and no marker there can cover,
+# and a shallow checkout with no history between the two reads the same. Both
+# are refused, not judged on weaker coverage (#1669).
+if ! git merge-base --is-ancestor "$BASE" "$HEAD" 2>/dev/null; then
+  echo "check-installed-surface-version-bump: base '$BASE' is not an ancestor of head '$HEAD': the refs diverged (merge the base into the head), or the checkout is shallow (fetch full history)." >&2
+  exit 2
+fi
+
 # --no-renames: a rename is a delete plus an add, so the old name stays a path
 # of its own and the commit that edited it is still held to it (#1091).
 # Pathnames are read NUL-delimited (-z) so Git never quotes them: a name with
@@ -258,36 +272,11 @@ if [[ -z "$CHANGED_FILES" ]]; then
   exit 0
 fi
 
-VERSION_CHANGED="$(git diff --name-only "$BASE" "$HEAD" -- VERSION 2>/dev/null || true)"
-
-# A VERSION change only satisfies the gate if the value actually moved UP: a
-# downgrade must not pass (#835). On main a downgrade is a hand edit that moved
-# VERSION backwards, and a name-only presence test on the VERSION path used to
-# accept that as a "bump".
-DOWNGRADE=""
-if [[ -n "$VERSION_CHANGED" ]]; then
-  BASE_VERSION="$(git show "$BASE:VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
-  HEAD_VERSION="$(git show "$HEAD:VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
-
-  if [[ -z "$BASE_VERSION" ]]; then
-    # VERSION is newly added at HEAD (absent at the base): no pre-existing
-    # value to regress.
-    echo "check-installed-surface-version-bump: OK — installed surface changed and VERSION was added."
-    exit 0
-  fi
-
-  if [[ -z "$HEAD_VERSION" ]]; then
-    DOWNGRADE="VERSION removed"
-  elif [[ "$BASE_VERSION" != "$HEAD_VERSION" ]] && \
-       [[ "$(printf '%s\n%s\n' "$BASE_VERSION" "$HEAD_VERSION" | sort -V | tail -n1)" == "$HEAD_VERSION" ]]; then
-    echo "check-installed-surface-version-bump: OK — installed surface changed and VERSION was bumped ($BASE_VERSION -> $HEAD_VERSION)."
-    exit 0
-  elif [[ "$HEAD_VERSION" != "$BASE_VERSION" ]]; then
-    DOWNGRADE="$BASE_VERSION -> $HEAD_VERSION"
-  fi
-  # Equal-value rewrite (VERSION touched but not increased): falls through to
-  # the marker checks, then the plain no-bump failure below.
-fi
+# VERSION is not compared here. A pass for a value that went up, or that
+# appeared where there was none, is what let a merge repair a damaged VERSION
+# and change the installed surface without a release ever being cut for it
+# (#1669). A commit that raised VERSION is a release, and
+# scripts/cut-release.sh does not ask about those.
 
 # --- no-surface-change marker check -----------------------------------------
 
@@ -296,13 +285,6 @@ fi
 list_has() {
   local nl=$'\n'
   [[ "$nl$1$nl" == *"$nl$2$nl"* ]]
-}
-
-# path_entry <rev> <path>: the Git tree entry (mode, type, object id) the path
-# has at <rev>, empty when absent. Comparing entries rather than file bytes is
-# what lets a mode-only change (an added executable bit) register as a change.
-path_entry() {
-  git ls-tree "$1" -- "$2" 2>/dev/null | cut -f1 || true
 }
 
 # merge_own_paths <merge-sha> <parent> <parent>
@@ -317,8 +299,8 @@ path_entry() {
 # agreed on) is a change the merge commit authored, and it is held to the
 # marker like any other commit. A Git too old to write the merge tree cannot
 # say what a clean merge would be, so every watched path the merge differs
-# from its first parent on is reported: a marker or a bump is asked for rather
-# than the change waved through.
+# from its first parent on is reported: a marker is asked for rather than the
+# change waved through.
 merge_own_paths() {
   local sha="$1" p1="$2" p2="$3" out mtree
   # Exit 1 means conflicts; the tree id on the first line is still the
@@ -394,46 +376,15 @@ fi
 # Coverage is only established over a complete history. A parentless commit in
 # the range is a shallow boundary (or an unrelated root): the commits before it
 # are unknown, so a later marked commit must not be taken as vouching for the
-# file when an unseen one edited it. No merge base between the two refs says
-# the same. Either way nothing is attributed, and every change is reported.
-MERGE_BASE="$(git merge-base "$BASE" "$HEAD" 2>/dev/null || true)"
-if [[ -z "$MERGE_BASE" ]]; then
-  RANGE=""
-elif [[ -n "$RANGE" ]]; then
+# file when an unseen one edited it. Nothing is then attributed, and every
+# change is reported.
+if [[ -n "$RANGE" ]]; then
   while read -r sha parents; do
     if [[ -z "$parents" ]]; then
       RANGE=""
       break
     fi
   done <<<"$RANGE"
-fi
-
-# A path the base branch moved on since the head forked is not attributable:
-# base..head shows that movement in reverse, which no commit of the head made,
-# and a topic that edited the path and undid it leaves the movement as the
-# whole difference. Merge the base into the head to settle it. Movement the
-# topic already carries -- some commit of the head has the very entry the base
-# has -- is not base-only: the head made that change too.
-BASE_MOVED=$'\n'
-if [[ -n "$MERGE_BASE" ]]; then
-  TOPIC_COMMITS="$(git rev-list "${BASE}..${HEAD}" 2>/dev/null || true)"
-  while IFS= read -r f; do
-    [[ -z "$f" ]] && continue
-    base_entry="$(path_entry "$BASE" "$f")"
-    if [[ "$base_entry" != "$(path_entry "$MERGE_BASE" "$f")" ]]; then
-      incorporated=""
-      if [[ -n "$base_entry" ]]; then
-        while IFS= read -r c; do
-          [[ -z "$c" ]] && continue
-          if [[ "$(path_entry "$c" "$f")" == "$base_entry" ]]; then
-            incorporated=1
-            break
-          fi
-        done <<<"$TOPIC_COMMITS"
-      fi
-      [[ -z "$incorporated" ]] && BASE_MOVED+="$f"$'\n'
-    fi
-  done <<<"$CHANGED_FILES"
 fi
 
 # Commits are walked newest first so that a rename can be followed back to the
@@ -491,8 +442,7 @@ while read -r sha parents; do
     [[ -z "$t" ]] && continue
     while IFS= read -r f; do
       [[ -z "$f" ]] && continue
-      if list_has "$CHANGED_FILES" "$f" && ! list_has "$BASE_MOVED" "$f" \
-         && ! list_has "$touched_final" "$f"; then
+      if list_has "$CHANGED_FILES" "$f" && ! list_has "$touched_final" "$f"; then
         touched_final+="$f"$'\n'
         ATTRIBUTED+="$f"$'\n'
       fi
@@ -536,11 +486,7 @@ if [[ -z "$UNCOVERED" && -z "$UNATTRIBUTED" ]]; then
   exit 0
 fi
 
-if [[ -n "$DOWNGRADE" ]]; then
-  echo "check-installed-surface-version-bump: FAIL — installed surface changed and VERSION was a downgrade ($DOWNGRADE); a bump must increase it:" >&2
-else
-  echo "check-installed-surface-version-bump: FAIL — installed surface changed without a VERSION bump:" >&2
-fi
+echo "check-installed-surface-version-bump: FAIL — installed surface changed without a VERSION bump:" >&2
 echo "" >&2
 if [[ -n "$UNCOVERED" ]]; then
   echo "Watched changes made by commits that carry no marker (a marker exempts" >&2
@@ -551,9 +497,10 @@ fi
 if [[ -n "$UNATTRIBUTED" ]]; then
   echo "Watched changes that no commit in" >&2
   echo "  ${BASE}..${HEAD}" >&2
-  echo "made. Coverage could not be attributed to a marker: the base branch moved" >&2
-  echo "ahead of this head (merge it into this head), or the checkout is shallow" >&2
-  echo "(fetch full history):" >&2
+  echo "made. Coverage could not be attributed to a marker. A commit without a" >&2
+  echo "parent in that range leaves every change unattributed: the checkout is" >&2
+  echo "shallow (fetch full history), or a history with a root of its own was" >&2
+  echo "merged in:" >&2
   printf '%s' "$UNATTRIBUTED" | sed 's/^/  /' >&2
   echo "" >&2
 fi

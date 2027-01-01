@@ -127,15 +127,18 @@ assert_contains "no watched change prints OK" "$OUT" "OK"
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "-- case 2: watched-surface change + VERSION bump passes --"
+echo "-- case 2: a VERSION bump does not cover a watched-surface change (#1669) --"
 # ---------------------------------------------------------------------------
+# The gate does not read VERSION: scripts/cut-release.sh decides which commits
+# are releases, and asks the gate only about the others.
 make_fixture
 echo "changed" >> "$REPO/commands/repo/foo.md"
 echo "1.0.1" > "$REPO/VERSION"
 git -C "$REPO" commit -q -am "bump"
-OUT="$(cd "$REPO" && "$SCRIPT" --base base 2>&1)"
-STATUS=$?
-assert_eq "watched change + VERSION bump exits 0" "0" "$STATUS"
+RC=0
+ERR_OUT="$(cd "$REPO" && "$SCRIPT" --base base 2>&1)" || RC=$?
+assert_eq "watched change + VERSION bump exits 1" "1" "$RC"
+assert_contains "watched change + VERSION bump lists the changed file" "$ERR_OUT" "commands/repo/foo.md"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -185,7 +188,7 @@ assert_contains "failure output lists scripts/repo/resync-installed.sh" "$ERR_OU
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "-- case 6: scripts/repo/*.sh change + VERSION bump passes --"
+echo "-- case 6: scripts/repo/*.sh change + VERSION bump still fails --"
 # ---------------------------------------------------------------------------
 make_fixture
 mkdir -p "$REPO/scripts/repo"
@@ -193,9 +196,9 @@ echo "changed" >> "$REPO/scripts/repo/resync-installed.sh"
 echo "1.0.1" > "$REPO/VERSION"
 git -C "$REPO" add -A
 git -C "$REPO" commit -q -m "scripts/repo change + bump"
-OUT="$(cd "$REPO" && "$SCRIPT" --base base 2>&1)"
-STATUS=$?
-assert_eq "scripts/repo/*.sh change + VERSION bump exits 0" "0" "$STATUS"
+RC=0
+ERR_OUT="$(cd "$REPO" && "$SCRIPT" --base base 2>&1)" || RC=$?
+assert_eq "scripts/repo/*.sh change + VERSION bump exits 1" "1" "$RC"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -280,8 +283,6 @@ git -C "$REPO" commit -q -am "downgrade"
 RC=0
 ERR_OUT="$(cd "$REPO" && "$SCRIPT" --base base 2>&1)" || RC=$?
 assert_eq "downgraded VERSION exits 1" "1" "$RC"
-assert_contains "downgrade failure names the downgrade" "$ERR_OUT" "downgrade"
-assert_contains "downgrade failure names both values" "$ERR_OUT" "1.0.0 -> 0.9.9"
 assert_contains "downgrade failure lists the changed file" "$ERR_OUT" "commands/repo/foo.md"
 
 # ---------------------------------------------------------------------------
@@ -313,28 +314,33 @@ assert_contains "equal-value rewrite uses the plain no-bump failure text" "$ERR_
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "-- case 15: VERSION newly added at head (absent at base) counts as a bump --"
+echo "-- case 15: VERSION newly added at head (absent at base) does not cover the change (#1669) --"
 # ---------------------------------------------------------------------------
+# A merge that restored a missing VERSION and changed the installed surface
+# used to pass as "VERSION was added", and no release was cut for the change.
 make_fixture_version none
 echo "changed" >> "$REPO/commands/repo/foo.md"
 echo "1.0.0" > "$REPO/VERSION"
 git -C "$REPO" add -A
 git -C "$REPO" commit -q -am "add VERSION"
-OUT="$(cd "$REPO" && "$SCRIPT" --base base 2>&1)"
-STATUS=$?
-assert_eq "newly added VERSION exits 0" "0" "$STATUS"
+RC=0
+ERR_OUT="$(cd "$REPO" && "$SCRIPT" --base base 2>&1)" || RC=$?
+assert_eq "newly added VERSION exits 1" "1" "$RC"
+assert_contains "newly added VERSION lists the changed file" "$ERR_OUT" "commands/repo/foo.md"
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "-- case 16: numeric (not lexical) bump ordering --"
+echo "-- case 16: a VERSION repaired from a malformed value does not cover the change (#1669) --"
 # ---------------------------------------------------------------------------
-make_fixture_version 1.0.9
+# 1.0 -> 1.0.0 sorts as an increase, so the repair used to pass as a bump.
+make_fixture_version 1.0
 echo "changed" >> "$REPO/commands/repo/foo.md"
-echo "1.0.10" > "$REPO/VERSION"
-git -C "$REPO" commit -q -am "bump"
-OUT="$(cd "$REPO" && "$SCRIPT" --base base 2>&1)"
-STATUS=$?
-assert_eq "1.0.9 -> 1.0.10 (numeric order) exits 0" "0" "$STATUS"
+echo "1.0.0" > "$REPO/VERSION"
+git -C "$REPO" commit -q -am "repair VERSION"
+RC=0
+ERR_OUT="$(cd "$REPO" && "$SCRIPT" --base base 2>&1)" || RC=$?
+assert_eq "1.0 -> 1.0.0 (a repair) exits 1" "1" "$RC"
+assert_contains "repaired VERSION lists the changed file" "$ERR_OUT" "commands/repo/foo.md"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -447,7 +453,7 @@ assert_not_contains "collision failure does not report the covered test edit" "$
 assert_not_contains "collision failure does not blame the unwatched conflict resolution" "$OUT" "CHANGELOG.md"
 set_version 1.0.2 "chore: bump version to 1.0.2"
 run_gate main topic ''
-assert_eq "a strictly greater head VERSION passes after a fresh bump" "0" "$RC"
+assert_eq "a strictly greater head VERSION does not cover the installed change either" "1" "$RC"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -531,7 +537,7 @@ git -C "$REPO" checkout -q -b group main
 git -C "$REPO" merge -q --no-ff --no-edit pr-a >/dev/null 2>&1
 git -C "$REPO" merge -q --no-ff --no-edit pr-b >/dev/null 2>&1
 run_gate main group ''
-assert_eq "merge group with an uncovered watched edit fails when VERSION has not increased" "1" "$RC"
+assert_eq "merge group with an uncovered watched edit fails" "1" "$RC"
 assert_contains "merge-group failure names the uncovered change" "$OUT" "hooks/repo/guard.sh"
 assert_contains "merge-group failure names the commit that made it" "$OUT" "$(short_sha pr-b)"
 assert_not_contains "merge-group failure does not report the covered change" "$OUT" "commands/repo/tests/inner.sh"
@@ -571,27 +577,32 @@ git -C "$REPO" checkout -q -b group main
 git -C "$REPO" merge -q --no-ff --no-edit pr-a >/dev/null 2>&1
 git -C "$REPO" merge -q --no-ff --no-edit pr-b >/dev/null 2>&1
 run_gate main group ''
-assert_eq "merge group whose VERSION increased passes on the bump" "0" "$RC"
-assert_contains "bumped merge group passes on the VERSION bump" "$OUT" "bumped"
+assert_eq "merge group whose VERSION increased still fails on the uncovered edit" "1" "$RC"
+assert_contains "bumped merge group names the uncovered change" "$OUT" "hooks/repo/guard.sh"
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "-- case 26: a watched change no commit in base..head made cannot be attributed to a marker --"
+echo "-- case 26: a base that is not an ancestor of the head is refused (#1669) --"
 # ---------------------------------------------------------------------------
 # main moved ahead of the topic; the base..topic diff shows main's installed
-# change in reverse, and no commit on the topic carries a marker for it.
+# change in reverse, which no commit on the topic made. The verdict is about
+# the commits a head adds to its base, so diverged refs get none.
 make_fixture
 git -C "$REPO" checkout -q -b topic
 commit_line "commands/repo/tests/inner.sh" "# test-only" "test: edit a test" marked
 git -C "$REPO" checkout -q main
 commit_line "hooks/repo/guard.sh" "landed on main" "fix(guard): landed on main"
-set_version 1.0.1 "chore: bump version to 1.0.1"
 git -C "$REPO" checkout -q topic
 run_gate main topic ''
-assert_eq "watched change made only on the base side exits 1" "1" "$RC"
-assert_contains "unattributed failure names the file" "$OUT" "hooks/repo/guard.sh"
-assert_contains "unattributed failure says coverage could not be attributed" "$OUT" "could not be attributed"
-assert_not_contains "unattributed failure does not blame the covered commit" "$OUT" "$(short_sha topic)"
+assert_eq "diverged refs exit 2" "2" "$RC"
+assert_contains "the refusal says the base is not an ancestor" "$OUT" "not an ancestor"
+assert_not_contains "diverged refs get no verdict" "$OUT" "FAIL"
+run_gate main base ''
+assert_eq "a base ahead of the head exits 2" "2" "$RC"
+# The refusal says to merge the base into the head.
+git -C "$REPO" merge -q --no-edit main >/dev/null 2>&1
+run_gate main topic ''
+assert_eq "the same topic with the base merged in exits 0" "0" "$RC"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -650,30 +661,42 @@ assert_contains "mode failure names the file" "$OUT" "commands/repo/foo.md"
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "-- case 30: edits that net to zero do not vouch for the base's own change --"
+echo "-- case 30: a shallow boundary inside the range cannot establish coverage --"
 # ---------------------------------------------------------------------------
+# A pull request of an unmarked edit and then a marked one, landed by a merge
+# commit that carries the marker. A depth-2 clone holds the merge and both its
+# parents, so the base is an ancestor of the head, but the pull request's tip
+# is the shallow boundary: the unmarked commit behind it is not there to be
+# held to its edit, and the marked merge must not be taken as covering it.
 make_fixture
 git -C "$REPO" checkout -q -b topic
-commit_line "commands/repo/foo.md" "temporary" "doc: temporary" marked
-git -C "$REPO" revert --no-edit HEAD >/dev/null 2>&1
-git -C "$REPO" commit -q --amend -m "revert temporary
-
-$MARKER"
+commit_line "commands/repo/foo.md" "unmarked" "fix: unmarked edit"
+commit_line "commands/repo/foo.md" "marked" "doc: marked edit" marked
 git -C "$REPO" checkout -q main
-commit_line "commands/repo/foo.md" "main-only line" "doc: main-only line"
-git -C "$REPO" checkout -q topic
-run_gate main topic ''
-assert_eq "a net-zero topic over a base-side edit exits 1" "1" "$RC"
-assert_contains "net-zero failure reports the path as unattributed" "$OUT" "could not be attributed"
-assert_contains "net-zero failure names the file" "$OUT" "commands/repo/foo.md"
+git -C "$REPO" merge -q --no-ff -m "Merge topic
+
+$MARKER" topic >/dev/null 2>&1
+run_gate 'main^' main ''
+assert_eq "full history: a marked merge of an unmarked edit exits 1" "1" "$RC"
+assert_contains "full history names the unmarked commit" "$OUT" "$(short_sha 'topic^')  commands/repo/foo.md"
+SHALLOW="$WORKDIR/shallow"
+rm -rf "$SHALLOW"
+git clone -q --depth 2 "file://$REPO" -b main "$SHALLOW" 2>/dev/null
+RC=0
+OUT="$(cd "$SHALLOW" && PR_BODY="" "$SCRIPT" --base 'HEAD^' --head HEAD 2>&1)" || RC=$?
+assert_eq "a shallow boundary in the range exits 1" "1" "$RC"
+assert_contains "shallow-boundary failure reports the path as unattributed" "$OUT" "could not be attributed"
+assert_contains "shallow-boundary failure names the file" "$OUT" "commands/repo/foo.md"
+assert_contains "shallow-boundary failure says to fetch the history" "$OUT" "fetch full history"
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "-- case 31: shallow history cannot establish coverage --"
+echo "-- case 31: a shallow history that does not reach the base is refused (#1669) --"
 # ---------------------------------------------------------------------------
 # An unmarked edit, then a marked edit to the same file. In a depth-2 clone
-# the unmarked commit is the shallow boundary, so the marked one must not be taken as
-# covering the whole change.
+# the unmarked commit is the shallow boundary, so nothing leads from the head
+# back to the base: the marked one must not be taken as covering the whole
+# change, and the gate does not answer.
 make_fixture
 git -C "$REPO" checkout -q -b topic
 commit_line "commands/repo/foo.md" "unmarked" "fix: unmarked edit"
@@ -686,7 +709,9 @@ git clone -q --depth 2 "file://$REPO" -b topic "$SHALLOW" 2>/dev/null
 git -C "$SHALLOW" fetch -q --depth 1 origin "refs/tags/base:refs/tags/base" 2>/dev/null
 RC=0
 OUT="$(cd "$SHALLOW" && PR_BODY="" "$SCRIPT" --base base --head HEAD 2>&1)" || RC=$?
-assert_eq "shallow history with the same edits exits 1" "1" "$RC"
+assert_eq "shallow history with the same edits exits 2" "2" "$RC"
+assert_contains "the shallow refusal says the base is not an ancestor" "$OUT" "not an ancestor"
+assert_contains "the shallow refusal says to fetch the history" "$OUT" "fetch full history"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -747,32 +772,36 @@ assert_eq "a merge resolving only README.md exits 0" "0" "$RC"
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- case 35: non-ASCII pathnames are compared literally --"
+# The diff and each commit name the path byte for byte. A quoted display name
+# on either side would match nothing: the marked edit would go unattributed.
 make_fixture
 git -C "$REPO" checkout -q -b topic
-commit_line "lib/café.txt" "temp" "feat: temp" marked
-git -C "$REPO" revert --no-edit HEAD >/dev/null 2>&1
-git -C "$REPO" commit -q --amend -m "revert temp
-
-$MARKER"
-git -C "$REPO" checkout -q main
-commit_line "lib/café.txt" "main-only" "feat: main-only"
-git -C "$REPO" checkout -q topic
-run_gate main topic ''
-assert_eq "a UTF-8 path with a base-only change exits 1" "1" "$RC"
-assert_contains "it is reported as unattributed" "$OUT" "could not be attributed"
+commit_line "lib/café.txt" "marked" "feat: marked" marked
+run_gate base topic ''
+assert_eq "a UTF-8 path covered by its commit's marker exits 0" "0" "$RC"
+commit_line "lib/café.txt" "unmarked" "feat: unmarked"
+run_gate base topic ''
+assert_eq "an unmarked edit to a UTF-8 path exits 1" "1" "$RC"
+assert_contains "it is named literally against the commit that made it" "$OUT" "$(short_sha topic)  lib/café.txt"
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "-- case 36: a base change the topic already carries does not block coverage --"
+echo "-- case 36: a root commit merged into the range cannot establish coverage --"
+# A history with a root of its own is merged in; the root and the merge both
+# carry the marker. What a parentless commit changed is not listed, so no
+# commit in the range can be shown to have made the change.
 make_fixture
-git -C "$REPO" checkout -q -b topic
-commit_line "lib/note.txt" "same" "feat: note (topic)" marked
+git -C "$REPO" checkout -q --orphan other
+git -C "$REPO" rm -rfq .
+commit_line "lib/imported.sh" "imported" "feat: import" marked
 git -C "$REPO" checkout -q main
-commit_line "lib/note.txt" "same" "feat: note (main)"
-git -C "$REPO" checkout -q topic
-commit_line "lib/note.txt" "more" "feat: more" marked
-run_gate main topic ''
-assert_eq "an incorporated base change plus a marked edit exits 0" "0" "$RC"
+git -C "$REPO" merge -q --allow-unrelated-histories -m "Merge other
+
+$MARKER" other >/dev/null 2>&1
+run_gate base main ''
+assert_eq "a merged-in root exits 1" "1" "$RC"
+assert_contains "merged-in root failure reports the path as unattributed" "$OUT" "could not be attributed"
+assert_contains "merged-in root failure names the file" "$OUT" "lib/imported.sh"
 
 # ---------------------------------------------------------------------------
 echo ""

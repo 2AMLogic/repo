@@ -615,6 +615,20 @@ commit_edits "chore: repair VERSION"
 run_cut
 assert_eq "a repaired VERSION does not hide the merge before it" "1.0.1" "$(version)"
 
+# The repair arrives in the merge that changes the installed surface: restoring
+# VERSION to the value it had is not the release for that change (#1669).
+for broken in "" "1.0"; do
+    make_main
+    echo "$broken" > "$REPO/VERSION"
+    commit_edits "chore: break VERSION"
+    pr_branch r
+    echo "1.0.0" > "$REPO/VERSION"
+    surface_change
+    land r
+    run_cut
+    assert_eq "a repair from '$broken' releases its own installed change" "1.0.1" "$(version)"
+done
+
 # VERSION lowered below a tagged release: the next version is taken, so the
 # change would stay unreleased behind a tag that does not hold it.
 make_main
