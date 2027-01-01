@@ -627,6 +627,42 @@ assert_eq "uninstall keeps the hand-made foo/"       "foo"  "$(cat "$T15/.agents
 assert_absent "uninstall removed our repo-tidy/"     "$T15/.agents/skills/repo-tidy"
 assert_absent "uninstall removed the umbrella repo/" "$T15/.agents/skills/repo"
 
+# A marker in another checkout does not give us ownership of a directory
+# link here. An empty destination must not acquire a SKILL.md either (#1667).
+T_LINK="$(new_target percmd-links)"
+LINK_SKILLS="$T_LINK/.agents/skills"
+OTHER_TIDY="$T2/.agents/skills/repo-tidy"
+EMPTY_DIR="$SCRATCH/empty"
+printf '\nLocal edit\n' >>"$OTHER_TIDY/SKILL.md"
+OTHER_BEFORE="$(fingerprint "$OTHER_TIDY")"
+mkdir -p "$LINK_SKILLS" "$EMPTY_DIR"
+ln -s "$OTHER_TIDY" "$LINK_SKILLS/repo-tidy"
+ln -s "$EMPTY_DIR" "$LINK_SKILLS/repo-reset"
+
+LINK_DRY="$(install_into "$T_LINK" --skills=tidy,reset --dry-run)"
+for verb in tidy reset; do
+    assert_contains "dry-run skips the repo-$verb link" "$LINK_DRY" \
+        "(skipped — .agents/skills/repo-$verb is a symlink)"
+    assert_not_contains "dry-run promises no write through repo-$verb" "$LINK_DRY" \
+        "$LINK_SKILLS/repo-$verb/SKILL.md"
+done
+LINK_OUT="$(install_into "$T_LINK" --skills=tidy,reset)"
+assert_eq "install succeeds with linked command directories" "0" "$?"
+assert_file "install still writes help" "$LINK_SKILLS/repo-help/SKILL.md"
+assert_contains "only help counts as installed" "$LINK_OUT" "Installed 1 per-command Codex skills"
+assert_contains "both links count as left alone" "$LINK_OUT" "2 left alone"
+assert_eq "install keeps the tidy link" "$OTHER_TIDY" "$(readlink "$LINK_SKILLS/repo-tidy")"
+assert_eq "install keeps the reset link" "$EMPTY_DIR" "$(readlink "$LINK_SKILLS/repo-reset")"
+assert_eq "install preserves the other checkout's edit" "$OTHER_BEFORE" "$(fingerprint "$OTHER_TIDY")"
+assert_eq "install leaves the empty directory empty" "" "$(fingerprint "$EMPTY_DIR")"
+
+# Both file and directory pins still match selected paths behind links.
+printf '%s\n' .agents/skills/repo-tidy/SKILL.md .agents/skills/repo-reset/ typo \
+    >"$T_LINK/.claude/skills/repo/resync-ignore"
+LINK_PINNED="$(install_into "$T_LINK" --skills=tidy,reset)"
+assert_contains "reinstall warns about the typo" "$LINK_PINNED" "pin had no effect: 'typo'"
+assert_eq "neither link triggers a dead pin warning" "1" "$(grep -cF 'pin had no effect' <<<"$LINK_PINNED")"
+
 # Resync: no phantom drift, repairs drift, drops stale verbs after a filtered install.
 bash "$T12/.claude/skills/repo/scripts/resync-installed.sh" --dry-run --target "$T12" >/dev/null 2>&1
 assert_eq "resync reports no phantom drift for per-command skills" "0" "$?"

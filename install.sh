@@ -1843,6 +1843,53 @@ codex_target_is_foreign() {
   fi
 }
 
+# Preview and install the same selected repo-<verb> skills. Only the umbrella
+# can be a channel link. A marker reached through a command directory link
+# belongs to the other checkout, even when we generated it (#1667).
+install_codex_command_skills() {
+  local cmd rel dir tmp written=0 left=0
+  while IFS= read -r cmd; do
+    [[ -n "$cmd" ]] || continue
+    rel="$(codex_command_skill_rel "$cmd")"
+    dir="$TARGET/$rel"
+    if [[ -L "$dir" ]]; then
+      if [[ "$DRY_RUN" == true ]]; then
+        echo "  (skipped — $rel is a symlink)"
+      else
+        # The selected path still matches a pin without inspecting the link target.
+        resync_ignore_is_pinned "$rel/SKILL.md" || true
+        warning "$rel is a symlink. Leaving it untouched"
+      fi
+    elif [[ -f "$dir/SKILL.md" ]] && ! codex_command_skill_is_managed "$dir"; then
+      if [[ "$DRY_RUN" == true ]]; then
+        echo "  (skipped — $rel/SKILL.md exists and is not managed by Repo Skills)"
+      else
+        warning "$rel/SKILL.md exists but carries no Repo Skills marker; leaving it untouched"
+      fi
+    elif [[ "$DRY_RUN" == true ]]; then
+      # The preview lists pins separately below the planned payload paths.
+      echo "  $dir/SKILL.md"
+      continue
+    elif ! resync_ignore_is_pinned "$rel/SKILL.md"; then
+      # Generate a copy even under --dev so the skill has Codex frontmatter.
+      tmp="$(mktemp)"
+      if ! codex_command_skill_render "$SOURCE_ROOT/commands/repo/$cmd.md" >"$tmp"; then
+        rm -f "$tmp"
+        error "Could not render $rel/SKILL.md: commands/repo/$cmd.md needs a 'description' in its frontmatter and a valid skill name."
+      fi
+      assert_no_placeholders "$tmp" "$rel/SKILL.md"
+      mkdir -p "$dir"
+      mv "$tmp" "$dir/SKILL.md"
+      written=$((written + 1))
+      continue
+    fi
+    left=$((left + 1))
+  done <<<"$COMMANDS"
+  if [[ "$DRY_RUN" != true ]]; then
+    success "Installed $written per-command Codex skills ($CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/)$([[ "$left" -gt 0 ]] && echo " ($left left alone: pinned or not ours)")"
+  fi
+}
+
 report_legacy_reference() {
   if [[ "$1" == pinned ]]; then
     # Dry run lists the pin declarations together below.
@@ -1919,20 +1966,7 @@ if [[ "$DRY_RUN" == true ]]; then
       echo "  $TARGET/$CODEX_REFERENCES_REL/${_ref##*/}"
     done
     echo "  $TARGET/$CODEX_SKILL_REL/install-metadata.json"
-    # One concrete path per selected command (repo#1305): the `<verb>` placeholder
-    # this line used to carry could not be checked against what the real run
-    # creates. A repo-<verb> dir someone else authored is named as skipped, the
-    # same way the umbrella above is; a pinned SKILL.md is listed here like any
-    # other payload path and reported as NOT written with the pins further down.
-    while IFS= read -r _cmd; do
-      [[ -n "$_cmd" ]] || continue
-      _cmd_rel="$(codex_command_skill_rel "$_cmd")"
-      if [[ -f "$TARGET/$_cmd_rel/SKILL.md" ]] && ! codex_skill_is_managed "$TARGET/$_cmd_rel/SKILL.md" --include-pinned; then
-        echo "  (skipped — $_cmd_rel/SKILL.md exists and is not managed by Repo Skills)"
-      else
-        echo "  $TARGET/$_cmd_rel/SKILL.md"
-      fi
-    done <<<"$COMMANDS"
+    install_codex_command_skills
     # GUARD_HOOK_INSTALLED is assigned only after this dry-run block exits, so
     # re-derive it here with the same predicate (policy, then coexistence).
     _dry_guard=true
@@ -2624,35 +2658,7 @@ else
   done
   success "Installed $_ref_count reference guides into $CODEX_REFERENCES_REL/"
 
-  # Per-command skills (repo#676): each selected command is also its own
-  # `repo-<verb>` skill so Codex lists the verbs individually. Generated (never
-  # symlinked) like SKILL.md. Ownership is per directory: a `repo-<verb>` dir
-  # whose SKILL.md carries no marker is someone else's and is left alone.
-  CODEX_CMD_WRITTEN=0
-  CODEX_CMD_LEFT=0
-  while IFS= read -r cmd; do
-    [[ -n "$cmd" ]] || continue
-    cmd_rel="$(codex_command_skill_rel "$cmd")"
-    cmd_md="$TARGET/$cmd_rel/SKILL.md"
-    if [[ -f "$cmd_md" ]] && ! codex_skill_is_managed "$cmd_md" --include-pinned; then
-      warning "$cmd_rel/SKILL.md exists but carries no Repo Skills marker; leaving it untouched"
-      CODEX_CMD_LEFT=$((CODEX_CMD_LEFT + 1))
-    elif resync_ignore_is_pinned "$cmd_rel/SKILL.md"; then
-      CODEX_CMD_LEFT=$((CODEX_CMD_LEFT + 1))
-    else
-      CODEX_CMD_TMP="$(mktemp)"
-      if codex_command_skill_render "$SOURCE_ROOT/commands/repo/$cmd.md" >"$CODEX_CMD_TMP"; then
-        assert_no_placeholders "$CODEX_CMD_TMP" "$cmd_rel/SKILL.md"
-        mkdir -p "$TARGET/$cmd_rel"
-        mv "$CODEX_CMD_TMP" "$cmd_md"
-        CODEX_CMD_WRITTEN=$((CODEX_CMD_WRITTEN + 1))
-      else
-        rm -f "$CODEX_CMD_TMP"
-        error "Could not render $cmd_rel/SKILL.md: commands/repo/$cmd.md needs a 'description' in its frontmatter and a valid skill name."
-      fi
-    fi
-  done <<<"$COMMANDS"
-  success "Installed $CODEX_CMD_WRITTEN per-command Codex skills ($CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/)$([[ "$CODEX_CMD_LEFT" -gt 0 ]] && echo " ($CODEX_CMD_LEFT left alone: pinned or not ours)")"
+  install_codex_command_skills
 
   # Same tracked-metadata emitter and same C5 guarantees as the Claude surface,
   # so the Codex surface is self-describing and the resync can tell an install
@@ -2809,7 +2815,8 @@ run_gitignore_sweep() {
   if [[ "$CODEX_INSTALLED" == true ]]; then
     local d
     for d in "$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/; do
-      [[ -f "${d}SKILL.md" ]] && codex_skill_is_managed "${d}SKILL.md" --include-pinned && payload_dirs+=("${d%/}")
+      d="${d%/}"
+      [[ ! -L "$d" ]] && codex_command_skill_is_managed "$d" && payload_dirs+=("$d")
     done
   fi
   warn_gitignored_payload "$TARGET" "${payload_dirs[@]}"
