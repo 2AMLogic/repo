@@ -338,6 +338,12 @@ codex_skill_linked_parent() {
   fi
 }
 
+# codex_skill_has_marker <skill-md-path>
+# True when the path is a regular file that carries the ownership marker. Only a
+# regular file is opened: reading a FIFO would block until something wrote to it.
+# This is the marker alone. Permission to write or remove is the check below.
+codex_skill_has_marker() { [[ -f "$1" ]] && grep -qF "$CODEX_MANAGED_MARKER" "$1"; }
+
 # codex_skill_is_managed <skill-md-path> [--include-pinned]
 # True when <skill-md-path> carries the ownership marker and is not reached
 # through one of the links above. Every writer and remover asks this one
@@ -353,7 +359,7 @@ codex_skill_linked_parent() {
 # A pin takes precedence over its managed marker. Callers that handle pins
 # separately can request the marker check alone.
 codex_skill_is_managed() {
-  [[ -f "$1" ]] && grep -qF "$CODEX_MANAGED_MARKER" "$1" || return 1
+  codex_skill_has_marker "$1" || return 1
   ! codex_skill_linked_parent "$1" >/dev/null || return 1
   [[ "${2:-}" != --include-pinned && -n "${RESYNC_IGNORE_FILE:-}" ]] || return 0
   local root="${RESYNC_IGNORE_FILE%/"$RESYNC_IGNORE_REL"}"

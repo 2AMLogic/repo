@@ -109,6 +109,41 @@ copy_install() {  # <target> [install.sh args...] — the default, copy mode
     (cd "$tgt" && HOME="$FAKE_HOME" bash "$INSTALL_SH" -y "$@" "$tgt" >/dev/null 2>&1 </dev/null)
 }
 
+# run_bounded <seconds> <command...> — its status, or 124 once the limit passes.
+# macOS ships no timeout(1). The whole process group goes, so that a child left
+# blocked on a read cannot hold the caller's pipe open.
+run_bounded() {
+    python3 -c '
+import os, signal, subprocess, sys
+p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=float(sys.argv[1])))
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, signal.SIGKILL)
+    sys.exit(124)
+' "$@"
+}
+
+# uninstall_during_prompt <target> <function> — uninstall without -y, and run
+# <function> <target> after the preview but before the confirmation is answered.
+# Output in UN_OUT, status in UN_RC. The prompt is read from a pipe, which this
+# side writes only once the preview is complete: its last line is the link root.
+uninstall_during_prompt() {
+    local tgt="$1" change="$2" tick out="$SCRATCH/prompt.out" answer="$SCRATCH/prompt.in"
+    rm -f "$out" "$answer"; mkfifo "$answer"
+    HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$tgt" >"$out" 2>&1 <"$answer" &
+    local pid=$!
+    exec 7>"$answer"
+    for ((tick=0; tick<600; tick++)); do
+        grep -q "Will NOT touch the link root" "$out" && break
+        sleep 0.05
+    done
+    "$change" "$tgt"
+    echo y >&7; exec 7>&-
+    wait "$pid"; UN_RC=$?
+    UN_OUT="$(cat "$out")"
+}
+
 guard_decision() {  # <cwd> <command> [hook] -> deny|ask|allow, as the harness would see it
     local cwd="$1" cmd="$2" hook="${3:-$GUARD}" out
     out="$(jq -nc --arg c "$cmd" --arg w "$cwd" '{tool_input:{command:$c}, cwd:$w}' \
@@ -1274,6 +1309,32 @@ if [[ ! -e "$PAIR_B/.claude/skills/repo" && ! -e "$PAIR_B/.claude/commands/repo"
 else
     no "...while the linking checkout's own Claude surface is removed"
 fi
+# The file behind the link may not be a regular one. Opening a FIFO blocks until
+# something writes to it, so the resync must decide without reading it.
+PAIR_E="$SCRATCH/pair-e"; PAIR_F="$SCRATCH/pair-f"
+new_target "$PAIR_E"; copy_install "$PAIR_E" --no-codex --skills=help
+mkdir -p "$PAIR_E/.agents" "$PAIR_F/.agents/skills/repo"
+rm -rf "$PAIR_E/.agents/skills"
+ln -s "$PAIR_F/.agents/skills" "$PAIR_E/.agents/skills"
+mkfifo "$PAIR_F/.agents/skills/repo/SKILL.md"
+for mode in --dry-run ""; do
+    PAIR_OUT="$(cd "$PAIR_E" && run_bounded 60 bash "$PAIR_E/.claude/skills/repo/scripts/resync-installed.sh" --source "$REPO_ROOT" $mode 2>&1)"; PAIR_RC=$?
+    assert_eq "resync ${mode:-apply} returns when the skill behind the link is a FIFO (exit 0)" "0" "$PAIR_RC"
+done
+if [[ -p "$PAIR_F/.agents/skills/repo/SKILL.md" ]]; then ok "...and leaves the FIFO in place"; else no "...and leaves the FIFO in place"; fi
+# A router link that is not a channel link is named too, whatever its marker
+# says, and the command skills beside it are still this checkout's to remove.
+PAIR_G="$SCRATCH/pair-g"; new_target "$PAIR_G"
+copy_install "$PAIR_G" --skills=help
+rm -rf "$PAIR_G/.agents/skills/repo"
+ln -s "$PAIR_A/.agents/skills/repo" "$PAIR_G/.agents/skills/repo"
+PAIR_UN="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$PAIR_G" 2>&1)"; PAIR_RC=$?
+assert_eq "uninstalling beside a linked router exits 0" "0" "$PAIR_RC"
+assert_contains "the preview names the router link" "$PAIR_UN" "Will NOT follow .agents/skills/repo (a symlink -> $PAIR_A/.agents/skills/repo)"
+assert_contains "...and so does the removal" "$PAIR_UN" "Left .agents/skills/repo in place: it is a symlink"
+assert_not_contains "...without claiming its marker is missing" "$PAIR_UN" "carries no Repo Skills marker"
+assert_eq "only the router link remains under .agents/skills" "repo" "$(ls -A "$PAIR_G/.agents/skills")"
+assert_eq "...and the skill it points at is as it was" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
 # One level higher, .agents itself is the link: hooks.json and the local ignore
 # file behind it are the other checkout's as well.
 PAIR_C="$SCRATCH/pair-c"; new_target "$PAIR_C"
@@ -1451,6 +1512,39 @@ done
 for rel in "${preserved[@]}"; do mv "$RD/$rel" "$SCRATCH/saved-${rel//\//-}"; done
 HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$RD" >/dev/null
 assert_eq "cleanup after moving the directories removes the receipt" "" "$(find "$RD/.repo" -type f 2>/dev/null)"
+
+# The same directories may arrive while the prompt is open. The preview did not
+# see them, so the record has to come from the tree as it is once confirmed.
+# Without it the second run takes them for a copy install and deletes the notes.
+real_codex_dir() {  # <target> <slug> — a marked skill directory with local notes
+    rm -f "$1/.agents/skills/$2"; mkdir -p "$1/.agents/skills/$2"
+    cp "$ROOT/repo/stable/codex-skills/$2/SKILL.md" "$1/.agents/skills/$2/SKILL.md"
+    printf 'notes for %s\n' "$2" >"$1/.agents/skills/$2/team-notes.md"
+}
+swap_router() { real_codex_dir "$1" repo; }
+add_command() { real_codex_dir "$1" repo-help; }
+for change in swap_router:repo add_command:repo-help; do
+    slug="${change#*:}"; PW="$SCRATCH/prompt-$slug"; new_target "$PW"
+    link_install "$PW" --link --root "$ROOT" -y
+    uninstall_during_prompt "$PW" "${change%:*}"
+    assert_eq "uninstall with $slug made real during the prompt exits 0" "0" "$UN_RC"
+    assert_contains "...and reports it as left in place" "$UN_OUT" "Left .agents/skills/$slug/ in place"
+    if [[ -f "$PW/.repo/linked-uninstall-preserved" ]]; then ok "...and records that it was preserved"; else no "...and records that it was preserved" "$UN_OUT"; fi
+    assert_eq "...and removes every link" "" "$(find "$PW/.claude" "$PW/.agents" -type l 2>/dev/null)"
+    HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$PW" >/dev/null 2>&1
+    assert_eq "a second uninstall keeps the notes in $slug" "notes for $slug" "$(cat "$PW/.agents/skills/$slug/team-notes.md" 2>/dev/null)"
+done
+# The parent can become a link in that window as well. Nothing behind it is then
+# removed or recorded, although the preview listed this checkout's own link.
+link_parent() { mv "$1/.agents/skills" "$1/skills-aside"; ln -s "$PW_SHARED" "$1/.agents/skills"; }
+PW_SHARED="$SCRATCH/prompt-shared"; mkdir -p "$PW_SHARED"
+ln -s "$ROOT/repo/stable/codex-skills" "$PW_SHARED/repo"
+PW="$SCRATCH/prompt-parent"; new_target "$PW"
+link_install "$PW" --link --root "$ROOT" -y
+uninstall_during_prompt "$PW" link_parent
+assert_eq "uninstall with .agents/skills linked during the prompt exits 0" "0" "$UN_RC"
+assert_contains "...and names the link it left" "$UN_OUT" "Left .agents/skills in place: it is a symlink"
+assert_eq "...and keeps the channel link behind it" "$ROOT/repo/stable/codex-skills" "$(readlink "$PW_SHARED/repo")"
 
 # A remaining link still proves the mode if the metadata disappeared first.
 # Creating a receipt must not replace an unrelated consumer file at its path.

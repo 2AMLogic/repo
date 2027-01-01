@@ -616,8 +616,8 @@ if [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SKIL
       plan "commands/repo/$cmd.md" "$_cmd_dir/SKILL.md" 0 codex-command
     fi
   done <<<"$COMMANDS"
-elif [[ "$CODEX_EMITTER" == true ]] && declare -F codex_skill_linked_parent >/dev/null &&
-     grep -qF "$CODEX_MANAGED_MARKER" "$TARGET/$CODEX_SKILL_REL/SKILL.md" 2>/dev/null; then
+elif [[ "$CODEX_EMITTER" == true ]] && declare -F codex_skill_has_marker >/dev/null &&
+     codex_skill_has_marker "$TARGET/$CODEX_SKILL_REL/SKILL.md"; then
   # The marker is there, and the check above still said no: the skill is reached
   # through a linked `.agents`, `.agents/skills` or router directory, so it is
   # not this repository's (lib/codex-skill.sh, repo#1692). Nothing is planned,

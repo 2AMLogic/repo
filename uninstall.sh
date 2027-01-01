@@ -213,6 +213,16 @@ agents_link() {
 }
 AGENTS_LINK="$(agents_link)"
 
+# The link that keeps this uninstall away from the router skill, or empty: the
+# one above, or a link at the router that is not this install's channel link.
+codex_unfollowed_link() {
+  if [[ -n "$AGENTS_LINK" ]]; then
+    printf '%s\n' "$AGENTS_LINK"
+  elif [[ -L "$CODEX_SKILL_DIR" ]] && ! linked_surface_channel "$TARGET" "$CODEX_SKILL_REL" >/dev/null; then
+    printf '%s\n' "$CODEX_SKILL_REL"
+  fi
+}
+
 # The three links of the layout (lib/metadata.sh REPO_SKILLS_LINKED_LAYOUT_VERSION).
 linked_links_present() {
   local rel sub
@@ -239,9 +249,9 @@ fi
 # check the installer and the resync also use (lib/codex-skill.sh). A `repo`
 # skill someone else hand-authored under the shared .agents/skills/ namespace is
 # reported and left alone rather than deleted on a name collision, and so is one
-# reached through a link. Asked once here for the preview, and again at removal.
-CODEX_DIR_OURS=false
-if codex_skill_is_managed "$CODEX_SKILL_MD"; then CODEX_DIR_OURS=true; fi
+# reached through a link. Asked here for the preview, and again once confirmed.
+codex_dir_ours() { if codex_skill_is_managed "$CODEX_SKILL_MD"; then echo true; else echo false; fi; }
+CODEX_DIR_OURS="$(codex_dir_ours)"
 
 # Per-command skills (repo#676): every `.agents/skills/repo-*/` whose SKILL.md
 # carries the marker. Unmarked ones (hand-made, or another tool's) are foreign.
@@ -355,8 +365,8 @@ if [[ "$CODEX_DIR_OURS" == true && "$LINKED" == true ]]; then
   echo "  $CODEX_SKILL_REL/"
 elif [[ "$CODEX_DIR_OURS" == true ]]; then
   echo "  $CODEX_SKILL_REL/ (the Codex skill: SKILL.md, install-metadata.json)"
-elif [[ -n "$AGENTS_LINK" ]]; then
-  echo "Will NOT follow $AGENTS_LINK (a symlink -> $(readlink "$TARGET/$AGENTS_LINK" 2>/dev/null || echo '?')): what is behind it belongs to wherever it points"
+elif _link="$(codex_unfollowed_link)" && [[ -n "$_link" ]]; then
+  echo "Will NOT follow $_link (a symlink -> $(readlink "$TARGET/$_link" 2>/dev/null || echo '?')): what is behind it belongs to wherever it points"
 elif [[ -L "$CODEX_SKILL_DIR" ]]; then
   : # a linked Codex surface — already listed among the symlinks above
 elif [[ -d "$CODEX_SKILL_DIR" ]]; then
@@ -397,6 +407,14 @@ if [[ "$YES" != true ]]; then
   read -r -p "Proceed? [y/N] " reply
   [[ "$reply" =~ ^[Yy] ]] || { info "Uninstall cancelled"; exit 0; }
 fi
+
+# The prompt can sit open while the tree changes, so ask again before anything is
+# recorded or removed. A linked install deletes no real directory, so every
+# command directory present now counts towards the record below. A copy install
+# keeps to the list the preview showed, and re-checks each one as it removes it.
+AGENTS_LINK="$(agents_link)"
+CODEX_DIR_OURS="$(codex_dir_ours)"
+if [[ "$LINKED" == true ]]; then CODEX_CMD_OURS="$(codex_command_dirs managed)"; fi
 
 # A link is removed AS A LINK (`rm -f` — never `rm -rf <dir>/`, which would
 # follow it into the link root and delete the shared version tree), a copied
@@ -448,12 +466,12 @@ fi
 
 # The Codex surface. Only ever this package's own directory — never
 # `.agents/skills/` itself, which other tools' skills share — and only when the
-# marker proves it is ours. Ownership is asked again here: the preview's answer
-# predates the confirmation prompt. The parents are pruned with rmdir, not
-# rm -rf, so a sibling skill keeps its home. A linked surface is a symlink and
-# goes as one; in a linked install a copied (real) directory is left and
-# reported. Nothing behind a linked `.agents` or `.agents/skills` is touched.
-AGENTS_LINK="$(agents_link)"
+# marker proves it is ours, by the answers taken after the prompt. The parents
+# are pruned with rmdir, not rm -rf, so a sibling skill keeps its home. A linked
+# surface is a symlink and goes as one; in a linked install a copied (real)
+# directory is left and reported. Nothing behind a linked `.agents` or
+# `.agents/skills`, or behind a router link that is not our channel link, is
+# touched.
 if [[ -n "$CODEX_CMD_OURS" ]]; then
   _removed_cmd=false
   while IFS= read -r _d; do
@@ -464,14 +482,14 @@ if [[ -n "$CODEX_CMD_OURS" ]]; then
     success "Removed per-command Codex skills ($CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/)"
   fi
 fi
-if [[ -n "$AGENTS_LINK" ]]; then
-  warning "Left $AGENTS_LINK in place: it is a symlink, and what is behind it belongs to wherever"
+if _link="$(codex_unfollowed_link)" && [[ -n "$_link" ]]; then
+  warning "Left $_link in place: it is a symlink, and what is behind it belongs to wherever"
   warning "it points. Remove the link by hand if you do want it gone."
 elif linked_surface_channel "$TARGET" "$CODEX_SKILL_REL" >/dev/null 2>&1; then
   linked_agents_manifest "$TARGET" false || true
   rm -f -- "$CODEX_SKILL_DIR"
   success "Removed $CODEX_SKILL_REL symlink"
-elif codex_skill_is_managed "$CODEX_SKILL_MD"; then
+elif [[ "$CODEX_DIR_OURS" == true ]]; then
   remove_installed_path "$CODEX_SKILL_REL"
   [[ "$LINKED" == true ]] || success "Removed $CODEX_SKILL_REL/"
 elif [[ -d "$CODEX_SKILL_DIR" ]]; then
