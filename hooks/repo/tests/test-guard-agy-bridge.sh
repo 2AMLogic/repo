@@ -427,6 +427,17 @@ T_INVALID_HOOKS="$(new_target agy-invalid-hooks)"
 install_into "$T_INVALID_HOOKS" >/dev/null
 printf '%s\n' '{"mine":{}}' '{"repo-skills-handoff":{}}' '' >"$SCRATCH/invalid-hooks.json"
 cp "$SCRATCH/invalid-hooks.json" "$T_INVALID_HOOKS/.agents/hooks.json"
+# The preview refuses what the real run refuses (#1697): it carries the
+# diagnostic and never promises the merge the install then declines.
+INVALID_PREVIEW_OUT="$(install_into "$T_INVALID_HOOKS" --dry-run)"; INVALID_PREVIEW_RC=$?
+assert_eq "--dry-run exits 0 over a hook file with multiple JSON objects" "0" "$INVALID_PREVIEW_RC"
+assert_contains "--dry-run diagnoses a hook file with multiple JSON objects" "$INVALID_PREVIEW_OUT" "must contain one JSON object"
+assert_not_contains "--dry-run promises no merge of an invalid hook file" "$INVALID_PREVIEW_OUT" "merge repo-skills-handoff"
+INVALID_NOCODEX_PREVIEW_OUT="$(install_into "$T_INVALID_HOOKS" --dry-run --no-codex)"
+assert_contains "--dry-run --no-codex diagnoses a hook file with multiple JSON objects" "$INVALID_NOCODEX_PREVIEW_OUT" "must contain one JSON object"
+assert_not_contains "--dry-run --no-codex promises no removal from an invalid hook file" "$INVALID_NOCODEX_PREVIEW_OUT" "drop repo-skills-guard and repo-skills-handoff"
+cmp -s "$SCRATCH/invalid-hooks.json" "$T_INVALID_HOOKS/.agents/hooks.json"
+assert_eq "the previews leave an invalid hook file byte for byte" "0" "$?"
 INVALID_INSTALL_OUT="$(install_into "$T_INVALID_HOOKS")"
 assert_contains "install diagnoses a hook file with multiple JSON objects" "$INVALID_INSTALL_OUT" "must contain one JSON object"
 INVALID_UNINSTALL_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_INVALID_HOOKS" 2>&1)"
@@ -882,6 +893,7 @@ T_L1="$(new_target agy-link-fresh)"
 printf '# Agents\n' > "$T_L1/AGENTS.md"
 link_into "$T_L1" --dry-run
 assert_contains "linked dry run previews Antigravity discovery" "$LINK6_OUT" "register linked Repo Skills for Antigravity discovery"
+assert_contains "linked dry run previews the hooks.json merge" "$LINK6_OUT" "merge repo-skills-handoff + repo-skills-guard"
 assert_absent "linked dry run creates no discovery manifest" "$T_L1/.agents/skills.json"
 link_into "$T_L1"
 assert_eq "fresh --link exits 0" "0" "$LINK6_RC"
@@ -931,6 +943,34 @@ for mode in copy linked; do
     assert_file "$mode clone gets the bridge" "$target-clone/.claude/skills/repo/hooks/guard-agy-bridge.sh"
     assert_absent "$mode clone lacks the ignored wiring" "$target-clone/.agents/hooks.json"
 done
+
+# The linked preview refuses what the real link refuses (#1697). A hook file
+# holding more than one JSON object is diagnosed in the plan, never promised
+# as a merge, and the link that follows still declines it and keeps every byte.
+T_LINK_INVALID="$(new_target agy-link-invalid-hooks)"
+mkdir -p "$T_LINK_INVALID/.agents"
+printf '%s\n' '{"mine":{}}' '{"repo-skills-handoff":{}}' '' >"$T_LINK_INVALID/.agents/hooks.json"
+cp "$T_LINK_INVALID/.agents/hooks.json" "$SCRATCH/linked-invalid-hooks.json"
+LINK_INVALID_STATUS="$(git -C "$T_LINK_INVALID" status --porcelain)"
+link_into "$T_LINK_INVALID" --dry-run
+assert_eq "linked dry run exits 0 over a hook file with multiple JSON objects" "0" "$LINK6_RC"
+assert_contains "linked dry run diagnoses a hook file with multiple JSON objects" "$LINK6_OUT" "must contain one JSON object"
+assert_not_contains "linked dry run promises no merge of an invalid hook file" "$LINK6_OUT" "merge repo-skills-handoff"
+assert_eq "linked dry run leaves the invalid hook consumer untouched" "$LINK_INVALID_STATUS" "$(git -C "$T_LINK_INVALID" status --porcelain)"
+cmp -s "$SCRATCH/linked-invalid-hooks.json" "$T_LINK_INVALID/.agents/hooks.json"
+assert_eq "linked dry run leaves the invalid hook file byte for byte" "0" "$?"
+link_into "$T_LINK_INVALID"
+assert_eq "fresh --link exits 0 over a hook file with multiple JSON objects" "0" "$LINK6_RC"
+assert_contains "linked install diagnoses a hook file with multiple JSON objects" "$LINK6_OUT" "must contain one JSON object"
+assert_not_contains "linked install claims no update of an invalid hook file" "$LINK6_OUT" "Updated Repo Skills hooks"
+cmp -s "$SCRATCH/linked-invalid-hooks.json" "$T_LINK_INVALID/.agents/hooks.json"
+assert_eq "linked install leaves the invalid hook file byte for byte" "0" "$?"
+link_into "$T_LINK_INVALID" --no-codex --dry-run
+assert_contains "linked --no-codex dry run diagnoses a hook file with multiple JSON objects" "$LINK6_OUT" "must contain one JSON object"
+assert_not_contains "linked --no-codex dry run promises no removal from an invalid hook file" "$LINK6_OUT" "drop repo-skills-guard and repo-skills-handoff"
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_LINK_INVALID" >/dev/null 2>&1
+cmp -s "$SCRATCH/linked-invalid-hooks.json" "$T_LINK_INVALID/.agents/hooks.json"
+assert_eq "linked uninstall leaves the invalid hook file byte for byte" "0" "$?"
 
 T_HIDDEN_LINK="$(new_target agy-hidden-link)"
 printf '# Consumer instructions\n' > "$T_HIDDEN_LINK/AGENTS.md"

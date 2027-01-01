@@ -1223,11 +1223,15 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
       echo "  $TARGET/$rel -> $LINK_ROOT/repo/$LINK_CHANNEL/$sub"
     done < <(linked_link_specs)
     echo "  $TARGET/.repo/install-metadata.json (mode: linked, channel: $LINK_CHANNEL, min_version: $LINKED_MIN_VERSION)"
+    # The guard decision linked_apply makes for the Antigravity keys is the one
+    # made for settings.json: preview it with the same predicate.
+    local agy_guard=false
     if [[ "$GUARD_POLICY" == disabled ]]; then
       echo "  (guard policy: disabled via $GUARD_POLICY_REASON — no PreToolUse dispatcher; install-metadata.json records \"guardHook\": \"disabled\")"
     elif linked_hook_other_wired "$SETTINGS_JSON" PreToolUse 'guard-destructive\.sh' Bash; then
       echo "  (guard policy: auto — another destructive-command guard is already wired; no linked dispatcher added)"
     else
+      agy_guard=true
       echo "  $TARGET/.claude/settings.json (merge PreToolUse→Bash fail-closed dispatcher; idempotent, coexistence-aware)"
     fi
     echo "  $TARGET/.claude/settings.json (merge SessionStart→${SESSIONSTART_SOURCES[*]} fail-closed dispatcher; idempotent, coexistence-aware)"
@@ -1242,9 +1246,9 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     if [[ "$CODEX" == true ]]; then
       linked_agents_manifest "$TARGET" true true || true
       remove_agents_local_ignore "$TARGET" true
-      if ! agents_hooks_skip_symlink "$TARGET/.agents/hooks.json"; then
-        echo "  $TARGET/.agents/hooks.json (merge repo-skills-handoff$([[ "$GUARD_POLICY" != disabled ]] && echo " + repo-skills-guard unless another guard is wired" || echo "; drop repo-skills-guard"); idempotent)"
-      fi
+      merge_agents_hooks_json true "$agy_guard" shareable \
+        "$(linked_cmd agy:PreToolUse "the destructive-command guard")" \
+        "$(linked_cmd agy:HandoffPointer "the session-start handoff hook")"
       if agents_pointer_visible "$CODEX_SKILL_REL"; then
         echo "  $TARGET/AGENTS.md (marker-bounded REPO-SKILLS block; states no version)"
       else
@@ -1471,85 +1475,12 @@ AGY_BRIDGE_INSTALL_REL=".claude/skills/repo/hooks/guard-agy-bridge.sh"
 AGY_HOOK_CMD="../${AGY_BRIDGE_INSTALL_REL}"
 AGY_HANDOFF_INSTALL_REL=".claude/skills/repo/hooks/agy-handoff.sh"
 
-# Idempotently wire repo-skills-handoff (SessionStart) and, when our guard is
-# installed, repo-skills-guard (PreToolUse) into <target>/.agents/hooks.json
-# for Antigravity CLI (agy). Preserves all unrelated keys; removes both
-# entries if the surface is skipped, or just the guard if disabled or deferred.
-# Commands execute with cwd
-# `.agents/`, so paths resolve relative to `.agents/`. <want-guard> is the caller's
-# resolved policy: copy mode passes GUARD_HOOK_INSTALLED, linked mode the same
-# decision made for its settings.json (policy not disabled, no other guard wired)
-# along with the two channel dispatcher commands. The sharing mode determines
-# whether Git ignoring the hook file is expected.
-# Defined before link_mode runs, which also calls it.
-merge_agents_hooks_json() {
-  local want_handoff="$1" want_guard="$2" sharing="${3:-local}"
-  local guard_cmd="${4:-$AGY_HOOK_CMD}" handoff_cmd="${5:-../$AGY_HANDOFF_INSTALL_REL}"
-  local hooks_json="$TARGET/.agents/hooks.json" hooks='{}' tmp
-  if agents_hooks_skip_symlink "$hooks_json"; then return 0; fi
-  if ! command -v jq >/dev/null 2>&1; then
-    warning "Skipping .agents/hooks.json wiring: jq not found"
-    return
-  fi
-  if [[ -e "$hooks_json" ]] && ! hooks="$(agents_json_read_object "$hooks_json")"; then
-    warning "Skipping .agents/hooks.json wiring: $hooks_json must contain one JSON object"
-    return
-  fi
-  mkdir -p "$TARGET/.agents"
-  if ! tmp="$(mktemp "$TARGET/.agents/.hooks.XXXXXX")"; then
-    warning "Could not stage an update to $hooks_json"
-    return 0
-  fi
-  if jq --arg guard "$guard_cmd" --arg handoff "$handoff_cmd" \
-        --argjson want_handoff "$want_handoff" --argjson want_guard "$want_guard" '
-      if $want_handoff then
-        .["repo-skills-handoff"] = {
-          "SessionStart": [{"type": "command", "command": $handoff}]
-        }
-      else
-        del(.["repo-skills-handoff"])
-      end |
-      if $want_guard then
-        .["repo-skills-guard"] = {
-          "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": $guard}]}]
-        }
-      else
-        del(.["repo-skills-guard"])
-      end
-    ' <<<"$hooks" >"$tmp"; then
-    if [[ -f "$hooks_json" ]] && cmp -s "$tmp" "$hooks_json"; then
-      rm -f "$tmp"
-      info ".agents/hooks.json already up to date (no change)"
-    elif [[ "$want_handoff" == false ]] && jq -e 'length == 0' "$tmp" >/dev/null; then
-      rm -f "$tmp" "$hooks_json"
-      success "Removed .agents/hooks.json (no remaining hooks)"
-    elif agents_json_replace "$tmp" "$hooks_json"; then
-      success "Updated Repo Skills hooks in .agents/hooks.json"
-    else
-      rm -f "$tmp"
-      warning "Failed to replace $hooks_json — left unchanged"
-      return 0
-    fi
-    if [[ "$sharing" == shareable ]] && git -C "$TARGET" check-ignore -q .agents/hooks.json 2>/dev/null; then
-      warn_gitignored_payload "$TARGET" "$hooks_json"
-    fi
-  else
-    rm -f "$tmp"
-    warning "Failed to update $hooks_json — left unchanged"
-  fi
-}
-
-clear_agents_hooks() {
-  local hooks_json="$TARGET/.agents/hooks.json"
-  if agents_hooks_skip_symlink "$hooks_json"; then return 0; fi
-  if agents_json_read_object "$hooks_json" | agents_hooks_has_owned_entries 2>/dev/null; then
-    if [[ "$DRY_RUN" == true ]]; then
-      echo "  $hooks_json (drop repo-skills-guard and repo-skills-handoff)"
-    else
-      merge_agents_hooks_json false false
-    fi
-  fi
-}
+# The copy-mode Antigravity wiring in <target>/.agents/hooks.json is written by
+# merge_agents_hooks_json (lib/gitignore-check.sh), which also previews it
+# under --dry-run and removes both keys. <want-guard> is the caller's resolved
+# policy: copy mode passes GUARD_HOOK_INSTALLED, linked mode the same decision
+# made for its settings.json (policy not disabled, no other guard wired) along
+# with the two channel dispatcher commands.
 
 # Antigravity has one workspace hooks file. Only add machine-local commands
 # to an ignored file, or protect a new file before writing any commands to it.
@@ -1586,17 +1517,13 @@ configure_copy_agents_hooks() {
     sharing=local
     if ! prepare_local_agents_hooks; then
       warning "Skipping local Antigravity hooks in shareable .agents/hooks.json. To share the hooks, use a copy install with trackable hook scripts. For private hooks, Git must ignore .agents/hooks.json."
-      clear_agents_hooks
+      merge_agents_hooks_json false false
       return 0
     fi
   else
     remove_agents_local_ignore "$TARGET" "$DRY_RUN"
   fi
-  if [[ "$DRY_RUN" == true ]]; then
-    echo "  $hooks (merge repo-skills-handoff$([[ "$guard" == true ]] && echo " + repo-skills-guard" || echo "; drop repo-skills-guard"); idempotent)"
-  else
-    merge_agents_hooks_json true "$guard" "$sharing"
-  fi
+  merge_agents_hooks_json true "$guard" "$sharing" "$AGY_HOOK_CMD" "../$AGY_HANDOFF_INSTALL_REL"
 }
 
 clear_agents_md_block() {
@@ -1615,7 +1542,7 @@ clear_agents_md_block() {
 }
 
 clear_agents_wiring() {
-  clear_agents_hooks
+  merge_agents_hooks_json false false
   remove_agents_local_ignore "$TARGET" "$DRY_RUN"
   clear_agents_md_block
 }

@@ -148,6 +148,98 @@ agents_hooks_only_owned() {
     jq -e 'length > 0 and (del(.["repo-skills-handoff", "repo-skills-guard"]) == {})' >/dev/null
 }
 
+# merge_agents_hooks_json <want-handoff:true|false> <want-guard:true|false> [sharing] [guard-cmd] [handoff-cmd]
+#
+# The one editor of the two Repo Skills keys in $TARGET/.agents/hooks.json
+# (Antigravity CLI, repo#1143): repo-skills-handoff (SessionStart) and
+# repo-skills-guard (PreToolUse). A true flag writes that key, a false one
+# deletes it; every other key — the consumer's own hooks, another tool's
+# bundle such as loom-guards — is kept as written. Hook commands run with cwd
+# `.agents/`, so both paths are relative to it. The sharing mode says whether
+# Git ignoring the hook file is expected (shareable) or the point (local).
+#
+# Every refusal comes before anything is created or staged, and the preview
+# ($DRY_RUN, install.sh) comes after them, so the plan never promises a write
+# the real run would decline: a symlink is skipped, and a file that does not
+# hold exactly one JSON object is diagnosed and left alone. A removal rechecks
+# ownership against the object it read, after the uninstaller's confirmation,
+# and the file is deleted only when removing our keys leaves an empty object.
+merge_agents_hooks_json() {
+  local want_handoff="$1" want_guard="$2" sharing="${3:-local}"
+  local guard_cmd="${4:-}" handoff_cmd="${5:-}"
+  # shellcheck disable=SC2153 # $TARGET is the installer's / uninstaller's global.
+  local hooks_json="$TARGET/.agents/hooks.json" hooks='{}' tmp
+  local dry_run="${DRY_RUN:-false}" action=wiring
+  if agents_hooks_skip_symlink "$hooks_json"; then return 0; fi
+  if [[ "$want_handoff" == false ]]; then action=cleanup; fi
+  if ! command -v jq >/dev/null 2>&1; then
+    warning "Skipping .agents/hooks.json $action: jq not found"
+    return 0
+  fi
+  if [[ -e "$hooks_json" ]] && ! hooks="$(agents_json_read_object "$hooks_json")"; then
+    warning "Skipping .agents/hooks.json $action: $hooks_json must contain one JSON object"
+    return 0
+  fi
+  if [[ "$want_handoff" == false ]] && ! agents_hooks_has_owned_entries <<<"$hooks" 2>/dev/null; then
+    return 0
+  fi
+  if [[ "$dry_run" == true ]]; then
+    if [[ "$want_handoff" == false ]]; then
+      echo "  $hooks_json (drop repo-skills-guard and repo-skills-handoff)"
+    else
+      echo "  $hooks_json (merge repo-skills-handoff$([[ "$want_guard" == true ]] && echo " + repo-skills-guard" || echo "; drop repo-skills-guard"); idempotent)"
+    fi
+    return 0
+  fi
+  mkdir -p "$TARGET/.agents"
+  if ! tmp="$(mktemp "$TARGET/.agents/.hooks.XXXXXX")"; then
+    warning "Could not stage an update to $hooks_json"
+    return 0
+  fi
+  if jq --arg guard "$guard_cmd" --arg handoff "$handoff_cmd" \
+        --argjson want_handoff "$want_handoff" --argjson want_guard "$want_guard" '
+      if $want_handoff then
+        .["repo-skills-handoff"] = {
+          "SessionStart": [{"type": "command", "command": $handoff}]
+        }
+      else
+        del(.["repo-skills-handoff"])
+      end |
+      if $want_guard then
+        .["repo-skills-guard"] = {
+          "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": $guard}]}]
+        }
+      else
+        del(.["repo-skills-guard"])
+      end
+    ' <<<"$hooks" >"$tmp"; then
+    if [[ -f "$hooks_json" ]] && cmp -s "$tmp" "$hooks_json"; then
+      rm -f "$tmp"
+      info ".agents/hooks.json already up to date (no change)"
+    elif [[ "$want_handoff" == false ]] && jq -e 'length == 0' "$tmp" >/dev/null; then
+      rm -f "$tmp" "$hooks_json"
+      success "Removed .agents/hooks.json (no remaining hooks)"
+    elif agents_json_replace "$tmp" "$hooks_json"; then
+      if [[ "$want_handoff" == false ]]; then
+        success "Removed Repo Skills hooks from .agents/hooks.json"
+      else
+        success "Updated Repo Skills hooks in .agents/hooks.json"
+      fi
+    else
+      rm -f "$tmp"
+      warning "Failed to replace $hooks_json — left unchanged"
+      return 0
+    fi
+    if [[ "$sharing" == shareable ]] && git -C "$TARGET" check-ignore -q .agents/hooks.json 2>/dev/null; then
+      warn_gitignored_payload "$TARGET" "$hooks_json"
+    fi
+  else
+    rm -f "$tmp"
+    warning "Failed to update $hooks_json — left unchanged"
+  fi
+  return 0
+}
+
 remove_agents_local_ignore() {
   local target="$1" hooks="$1/.agents/hooks.json" ignore="$1/.agents/.gitignore"
   [[ -f "$ignore" && ! -L "$ignore" ]] && cmp -s "$ignore" <(agents_local_ignore_contents) || return 0
