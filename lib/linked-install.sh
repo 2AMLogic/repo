@@ -8,13 +8,16 @@ linked_link_specs() {
   printf '%s\tcodex-skills\n' "$CODEX_SKILL_REL"
 }
 
-# Read a top-level string from either install metadata file. Without jq,
+# Read a top-level string from either install metadata file. $(...) drops NULs
+# and trailing newlines, so a value holding either prints nothing: it must not
+# reach a caller as the different string "linked" or "disabled". Without jq,
 # handle the flat, one-field-per-line format emitted by the installer.
 linked_metadata_field() {  # <file> <field>
   local f="$1" k="$2"
   [[ -f "$f" ]] || return 0
   if command -v jq >/dev/null 2>&1; then
-    jq -r --arg k "$k" 'if (.[$k]? | type) == "string" then .[$k] else empty end' "$f" 2>/dev/null || true
+    jq -rs --arg k "$k" 'select(length == 1) | .[0][$k]? | strings
+      | select(explode | (any(. == 0) or .[-1] == 10) | not)' "$f" 2>/dev/null || true
   else
     sed -n "s/.*\"$k\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$f" | head -n1
   fi

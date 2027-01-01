@@ -1348,6 +1348,32 @@ else
 fi
 assert_eq "the switch to copy leaves the link root untouched" "$ROOT_FP" "$(tree_fingerprint "$ROOT")"
 
+# A mode that only becomes "linked" once Bash drops its trailing newline or NUL
+# is not a linked receipt: it supplies no policy, and neither script deletes it.
+i=0
+for mode in 'linked\n' 'li\u0000nked'; do
+    i=$((i + 1))
+    NM="$SCRATCH/nonmatching-mode-$i"; new_target "$NM"; mkdir -p "$NM/.repo"
+    receipt="{\"mode\":\"$mode\",\"guardHook\":\"disabled\"}"
+    printf '%s' "$receipt" >"$NM/.repo/install-metadata.json"
+    link_install "$NM" --dry-run
+    assert_eq "copy preview succeeds beside mode $mode" "0" "$LINK_RC"
+    assert_not_contains "copy preview takes no opt-out from mode $mode" "$LINK_OUT" "disabled via saved"
+    copy_install "$NM"
+    assert_eq "copy install succeeds beside mode $mode" "0" "$?"
+    assert_eq "copy install keeps the receipt with mode $mode" "$receipt" "$(cat "$NM/.repo/install-metadata.json" 2>/dev/null)"
+    assert_eq "copy install wires the guard beside mode $mode" "1" "$(wired_count "$NM" "guard-destructive.sh")"
+    assert_eq "copy metadata records the guard beside mode $mode" "true" "$(jq -r .guardHookInstalled "$NM/.claude/skills/repo/install-metadata.json" 2>/dev/null)"
+    HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$NM" >/dev/null 2>&1
+    assert_eq "uninstall succeeds beside mode $mode" "0" "$?"
+    assert_eq "uninstall keeps the receipt with mode $mode" "$receipt" "$(cat "$NM/.repo/install-metadata.json" 2>/dev/null)"
+done
+# The saved policy is matched as exactly, in a receipt whose mode does match.
+printf '%s' '{"mode":"linked","guardHook":"disabled\n"}' >"$NM/.repo/install-metadata.json"
+link_install "$NM" --dry-run
+assert_eq "copy preview succeeds beside a nonmatching policy" "0" "$LINK_RC"
+assert_not_contains "a nonmatching policy is not an opt-out" "$LINK_OUT" "disabled via saved"
+
 # L8: what stays in the consumer states no version and is committed.
 assert_not_contains "settings.json states no version" "$(cat "$CS/.claude/settings.json")" "v$VER"
 assert_not_contains "the CLAUDE.md block states no version" "$(cat "$CS/CLAUDE.md")" "v$VER"
