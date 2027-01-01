@@ -507,6 +507,32 @@ assert_eq "the absolute destination loses just the installed rules" "local/" "$(
 assert_eq "the shorter notes file stays intact" "$NOTES_BEFORE" "$(cksum < "$T6L/notes")"
 assert_eq "the shorter ignore file stays intact" "$IGNORE_BEFORE" "$(cksum < "$T6L/ignore.")"
 
+# macOS readlink adds no extra newline when the destination already ends in
+# one. Model that on GNU hosts too. With no shorter file, a truncated path can
+# leave the rules behind without even a warning.
+T6B="$SCRATCH/linked-no-shorter-file"
+BSD_NOTES="$T6B/"$'notes\n'
+BSD_IGNORE=$'ignore\n'
+mkdir -p "$T6B/.agents/skills"
+cp -R "$T6N_SRC/.agents/skills/repo-help" "$T6B/.agents/skills/"
+printf 'Notes\n<!-- BEGIN REPO-SKILLS -->\ninstalled\n<!-- END REPO-SKILLS -->\n' > "$BSD_NOTES"
+cp "$T6N_SRC/.gitignore" "$T6B/$BSD_IGNORE"
+printf 'local/\n' >> "$T6B/$BSD_IGNORE"
+ln -s "$BSD_NOTES" "$T6B/CLAUDE.md"
+ln -s "$BSD_IGNORE" "$T6B/.gitignore"
+cat > "$SCRATCH/macos-readlink.sh" <<'EOF'
+readlink() {
+    case "$1" in
+        */CLAUDE.md|*/.gitignore) command readlink -n "$1" ;;
+        *) command readlink "$@" ;;
+    esac
+}
+EOF
+BASH_ENV="$SCRATCH/macos-readlink.sh" HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T6B" >/dev/null 2>&1
+assert_eq "macOS readlink: uninstall exits 0" "0" "$?"
+assert_eq "macOS readlink: removes the linked block" "Notes" "$(cat "$BSD_NOTES")"
+assert_eq "macOS readlink: removes the linked rules" "local/" "$(cat "$T6B/$BSD_IGNORE")"
+
 T7="$(new_target uninstall-prunes)"
 install_into "$T7" >/dev/null
 HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T7" >/dev/null 2>&1

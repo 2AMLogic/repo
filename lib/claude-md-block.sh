@@ -128,13 +128,13 @@ claude_md_block_rewrite() {  # <file> <begin> <end> [block-file]
   # below would strip trailing newlines from the checkout path (repo#1676).
   [[ "$file" == */* ]] || file="./$file"
   while [[ -L "$file" ]]; do
-    # Protect trailing newlines from command substitution, then strip only
-    # readlink's output newline and our sentinel (repo#1676).
-    if ! link="$(readlink "$file" && printf '.')"; then
+    # GNU and macOS readlink differ when the destination ends in a newline.
+    # Use -n for the exact path and a dot to protect it from $(...) (repo#1676).
+    if ! link="$(readlink -n "$file" && printf '.')"; then
       CLAUDE_MD_BLOCK_ERROR="could not read the symlink $file"
       return 1
     fi
-    link="${link%$'\n.'}"
+    link="${link%.}"
     case "$link" in
       /*) file="$link" ;;
       *)  file="${file%/*}/$link" ;;

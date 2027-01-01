@@ -181,12 +181,13 @@ gitignore_rules_remove() {
   # Keep the parent path intact even when it ends in a newline (repo#1676).
   [[ "$file" == */* ]] || file="./$file"
   while [[ -L "$file" ]]; do
-    # Preserve every newline in the destination except the one readlink adds.
-    if ! link="$(readlink "$file" && printf '.')"; then
+    # GNU and macOS readlink differ when the destination ends in a newline.
+    # Use -n for the exact path and a dot to protect it from $(...) (repo#1676).
+    if ! link="$(readlink -n "$file" && printf '.')"; then
       GITIGNORE_RULES_ERROR="could not read the symlink $file"
       return 1
     fi
-    link="${link%$'\n.'}"
+    link="${link%.}"
     case "$link" in
       /*) file="$link" ;;
       *)  file="${file%/*}/$link" ;;
