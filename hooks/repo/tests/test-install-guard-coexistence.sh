@@ -305,6 +305,66 @@ assert_contains "the saved policy survives the plain reinstall" "$(cat "$T3/$MET
 assert_eq "permissions still unchanged after reinstall" "$PERMS3_BEFORE" "$(jq -c '.permissions' "$T3/$SETTINGS")"
 
 echo ""
+echo "-- a sidecar linked to the tracked metadata does not cost the opt-out (repo#1682) --"
+# The installer redirected onto the sidecar, and a redirect follows a link: the
+# tracked file ended up holding the source path and a timestamp, and the next
+# install, finding no saved policy there, wired the guard. Compared with cmp
+# and not a captured string, which would hide a missing final newline.
+SIDECAR=".claude/skills/repo/.install-local.json"
+same_file() {  # <label> <actual> <expected>
+    if cmp -s "$2" "$3"; then ok "$1"; else no "$1" "$(cat "$2" 2>&1)"; fi
+}
+cp "$T3/$META" "$SCRATCH/optout-claude-meta"
+cp "$T3/$CODEX_META" "$SCRATCH/optout-codex-meta"
+ln -sf install-metadata.json "$T3/$SIDECAR"
+OUT3L="$(bash "$INSTALL_SH" -y "$T3" 2>&1)"; RC3L=$?
+assert_eq "reinstall over the linked sidecar exits 0" "0" "$RC3L"
+same_file "the Claude metadata is byte-identical after the reinstall" "$T3/$META" "$SCRATCH/optout-claude-meta"
+same_file "the Codex metadata is byte-identical after the reinstall" "$T3/$CODEX_META" "$SCRATCH/optout-codex-meta"
+if [[ -f "$T3/$SIDECAR" && ! -L "$T3/$SIDECAR" ]]; then
+    ok "the sidecar link is replaced by a regular file"
+else
+    no "the sidecar link is replaced by a regular file" "$(ls -l "$T3/$SIDECAR" 2>&1)"
+fi
+assert_contains "the new sidecar holds the source pointer" "$(cat "$T3/$SIDECAR")" '"source": "'
+assert_not_contains "the tracked metadata holds no source pointer" "$(cat "$T3/$META")" '"source"'
+assert_contains "the replaced link is reported" "$OUT3L" "Replacing the symlink $SIDECAR with a regular file"
+if [[ -f "$RESYNC_SH" ]]; then
+    bash "$RESYNC_SH" --target "$T3" --source "$REPO_ROOT" --dry-run >/dev/null 2>&1
+    assert_eq "a resync preview finds the install in sync" "0" "$?"
+else
+    skip "a resync preview finds the install in sync" "resync-installed.sh not found"
+fi
+bash "$INSTALL_SH" -y "$T3" >/dev/null 2>&1
+assert_eq "a second reinstall exits 0" "0" "$?"
+if [[ ! -e "$T3/$GUARD_DEST" ]]; then
+    ok "a second reinstall still does not copy guard-destructive.sh"
+else
+    no "a second reinstall still does not copy guard-destructive.sh"
+fi
+assert_not_contains "a second reinstall still does not wire the guard" "$(cat "$T3/$SETTINGS")" "guard-destructive.sh"
+same_file "the Claude metadata still records the opt-out" "$T3/$META" "$SCRATCH/optout-claude-meta"
+
+echo ""
+echo "-- a failed metadata render leaves all three files as they were (repo#1682) --"
+# `paste` joins the command list inside the emitter. The installer rendered the
+# tracked metadata once per copy, straight onto the file: a failure emptied the
+# Claude copy, and one in the second render left the two copies recording
+# different installs. Only the emitter's own invocation fails here.
+FAIL_BIN="$SCRATCH/failing-paste"
+mkdir -p "$FAIL_BIN"
+printf '%s\n' '#!/bin/sh' '[ "$*" = "-sd, -" ] && exit 41' "exec '$(command -v paste)' \"\$@\"" >"$FAIL_BIN/paste"
+chmod +x "$FAIL_BIN/paste"
+cp "$T3/$SIDECAR" "$SCRATCH/optout-sidecar"
+OUT3F="$(PATH="$FAIL_BIN:$PATH" bash "$INSTALL_SH" -y "$T3" 2>&1)"; RC3F=$?
+assert_eq "the install fails" "1" "$RC3F"
+assert_contains "the failure names the render and its exit status" \
+    "$OUT3F" "Could not render install-metadata.json (exit status 41)"
+same_file "the Claude metadata is untouched" "$T3/$META" "$SCRATCH/optout-claude-meta"
+same_file "the Codex metadata is untouched" "$T3/$CODEX_META" "$SCRATCH/optout-codex-meta"
+same_file "the sidecar is untouched" "$T3/$SIDECAR" "$SCRATCH/optout-sidecar"
+
+echo ""
 echo "-- dry-run with a SAVED opt-out writes nothing and claims no guard --"
 FP3B="$(tree_fingerprint "$T3")"
 DRY3B="$(bash "$INSTALL_SH" -y --dry-run "$T3" 2>&1)"

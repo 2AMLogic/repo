@@ -2035,6 +2035,15 @@ done <<<"$_retired_output"
 # on which writer ran is the bug this list exists to fix (repo#511).
 INSTALL_FILE_SKIPPED=false
 INSTALL_FILE_LINK_NOTED=false
+# Rename a staged file over a link itself, even when the link points to a
+# directory (a plain `mv` would move the file into that directory).
+replace_link() {  # <staged-abs> <link-abs>
+  case "$OSTYPE" in
+    darwin*|*bsd*) /bin/mv -fh -- "$1" "$2" ;;
+    *) mv -fT -- "$1" "$2" ;;
+  esac
+}
+
 # Keep the old link usable until its replacement has been fully prepared.
 replace_payload_link() (  # <source-abs> <dest-abs> <label> [mode]
   local staged
@@ -2044,11 +2053,7 @@ replace_payload_link() (  # <source-abs> <dest-abs> <label> [mode]
   assert_no_placeholders "$staged" "$3"
   # With no 'who' in the symbolic mode, chmod honors the install umask.
   chmod "${4:-=rw}" "$staged" || error "could not set permissions on the rendered copy of $3"
-  # Replace the destination itself even when its link points to a directory.
-  case "$OSTYPE" in
-    darwin*|*bsd*) /bin/mv -fh -- "$staged" "$2" ;;
-    *) mv -fT -- "$staged" "$2" ;;
-  esac || error "could not replace the symlink $3 with a rendered copy"
+  replace_link "$staged" "$2" || error "could not replace the symlink $3 with a rendered copy"
 )
 
 install_file() {  # <source-abs> <dest-abs> <label> [mode for a staged replacement]
@@ -2364,10 +2369,39 @@ success "Installed $CMD_WRITTEN commands into .claude/commands/repo/$([[ "$CMD_P
 #
 # The field list itself lives in lib/metadata.sh so the resync writes the same
 # shape — see that file for why one emitter matters here.
-metadata_tracked_json "$VERSION" "$COMMIT" "$DEV" \
+#
+# Rendered ONCE, for the Claude copy here and the Codex copy in step 3f, so the
+# two tracked files cannot record different installs. Rendered before any
+# bookkeeping file is touched: a failed render stops the install with the
+# tracked files and the sidecar exactly as the last install left them.
+TRACKED_METADATA_JSON="$(metadata_tracked_json "$VERSION" "$COMMIT" "$DEV" \
   "$([[ -n "$SKILLS_FILTER" ]] && echo true || echo false)" "$COMMANDS" "$GUARD_HOOK_INSTALLED" \
-  "$GUARD_POLICY" "$TAG" \
-  >"$TARGET/.claude/skills/repo/install-metadata.json"
+  "$GUARD_POLICY" "$TAG")" ||
+  error "Could not render install-metadata.json (exit status $?). The install metadata and .install-local.json were left as they were; re-run the installer once that is fixed."
+
+# The one writer of the bookkeeping files (the two tracked copies and the
+# sidecar): staged beside its destination and renamed into place, never
+# redirected onto it. A redirect follows a link at the destination and
+# overwrites what the link points to, so a sidecar linked to the tracked
+# metadata replaced the saved guard policy with a source path and a timestamp
+# (repo#1682). A link is replaced by a regular file and its target is left
+# alone; an existing regular file keeps its access mode.
+write_install_record() (  # <dest-abs> <json>
+  local rel="${1#"$TARGET"/}" staged
+  staged="$(mktemp "${1%/*}/.repo-record.XXXXXX")" || error "could not stage $rel"
+  trap 'rm -f -- "$staged"' EXIT
+  # The capture that produced <json> dropped its final newline.
+  printf '%s\n' "$2" >"$staged" || error "could not stage $rel"
+  # With no 'who' in the symbolic mode, chmod honors the install umask.
+  chmod '=rw' "$staged" || error "could not set permissions on the staged $rel"
+  if [[ -L "$1" ]]; then
+    info "Replacing the symlink $rel with a regular file — what it points at is left as it is"
+    replace_link "$staged" "$1"
+  else
+    agents_json_replace "$staged" "$1"
+  fi || error "could not replace $rel"
+)
+write_install_record "$TARGET/.claude/skills/repo/install-metadata.json" "$TRACKED_METADATA_JSON"
 success "Wrote install-metadata.json"
 
 # Machine-local sidecar (gitignored): the absolute source-clone path and the
@@ -2375,8 +2409,8 @@ success "Wrote install-metadata.json"
 # must never be committed. /repo:update-tools reads `source` from here to prefer
 # the local source clone; this mirrors the existing .loom/loom-source-path
 # precedent for the identical Loom-self-install problem.
-metadata_sidecar_json "$SOURCE_ROOT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  >"$TARGET/.claude/skills/repo/.install-local.json"
+write_install_record "$TARGET/.claude/skills/repo/.install-local.json" \
+  "$(metadata_sidecar_json "$SOURCE_ROOT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")"
 success "Wrote .install-local.json (machine-local, gitignored)"
 
 # A previously-tracked sidecar (pre-split installs, or a repo that accidentally
@@ -2654,17 +2688,15 @@ else
   done <<<"$COMMANDS"
   success "Installed $CODEX_CMD_WRITTEN per-command Codex skills ($CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/)$([[ "$CODEX_CMD_LEFT" -gt 0 ]] && echo " ($CODEX_CMD_LEFT left alone: pinned or not ours)")"
 
-  # Same tracked-metadata emitter and same C5 guarantees as the Claude surface,
-  # so the Codex surface is self-describing and the resync can tell an install
-  # that predates it from one the operator declined with --no-codex. There is
-  # deliberately no SECOND machine-local sidecar: the sidecar's only job is to
-  # point at the source clone, one pointer per install is enough, and a second
+  # The same tracked metadata as the Claude surface, byte for byte (rendered
+  # once, in step 3) and with the same C5 guarantees, so the Codex surface is
+  # self-describing and the resync can tell an install that predates it from
+  # one the operator declined with --no-codex. There is deliberately no SECOND
+  # machine-local sidecar: the sidecar's only job is to point at the source
+  # clone, one pointer per install is enough, and a second
   # gitignored-and-untracked file would double the C6 bookkeeping for no extra
   # information.
-  metadata_tracked_json "$VERSION" "$COMMIT" "$DEV" \
-    "$([[ -n "$SKILLS_FILTER" ]] && echo true || echo false)" "$COMMANDS" "$GUARD_HOOK_INSTALLED" \
-    "$GUARD_POLICY" "$TAG" \
-    >"$CODEX_SKILL_DIR/install-metadata.json"
+  write_install_record "$CODEX_SKILL_DIR/install-metadata.json" "$TRACKED_METADATA_JSON"
   success "Wrote $CODEX_SKILL_REL/install-metadata.json"
 
   configure_copy_agents_hooks "$GUARD_HOOK_INSTALLED"

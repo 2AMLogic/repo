@@ -812,6 +812,32 @@ run_resync "$TGT" --dry-run
 assert_contains "a dry run does not re-stamp the version" \
     "$(cat "$TGT/.claude/skills/repo/install-metadata.json")" '"version": "99.9.9"'
 
+# Nor may a failed render (repo#1682). `paste` joins the command list inside the
+# shared emitter, which printed a complete document with an empty list and
+# exited 0: the stamp then replaced the recorded selection in both tracked
+# files. Only the emitter's own invocation fails here.
+FAIL_BIN="$SCRATCH/failing-paste"
+mkdir -p "$FAIL_BIN"
+printf '%s\n' '#!/bin/sh' '[ "$*" = "-sd, -" ] && exit 41' "exec '$(command -v paste)' \"\$@\"" >"$FAIL_BIN/paste"
+chmod +x "$FAIL_BIN/paste"
+cp "$TGT/.claude/skills/repo/install-metadata.json" "$SCRATCH/stamp-claude-meta"
+cp "$TGT/.agents/skills/repo/install-metadata.json" "$SCRATCH/stamp-codex-meta"
+RS_OUT="$( cd "$TGT" && HOME="$FAKE_HOME" PATH="$FAIL_BIN:$PATH" bash "$RESYNC_SRC" 2>&1 )"
+assert_contains "a failed render skips the Claude stamp with a warning" "$RS_OUT" \
+    "Could not write staged .claude/skills/repo/install-metadata.json"
+assert_contains "a failed render skips the Codex stamp with a warning" "$RS_OUT" \
+    "Could not write staged .agents/skills/repo/install-metadata.json"
+if cmp -s "$TGT/.claude/skills/repo/install-metadata.json" "$SCRATCH/stamp-claude-meta"; then
+    ok "a failed render leaves the Claude metadata as it was"
+else
+    no "a failed render leaves the Claude metadata as it was" "$(cat "$TGT/.claude/skills/repo/install-metadata.json")"
+fi
+if cmp -s "$TGT/.agents/skills/repo/install-metadata.json" "$SCRATCH/stamp-codex-meta"; then
+    ok "a failed render leaves the Codex metadata as it was"
+else
+    no "a failed render leaves the Codex metadata as it was" "$(cat "$TGT/.agents/skills/repo/install-metadata.json")"
+fi
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- --quiet --"

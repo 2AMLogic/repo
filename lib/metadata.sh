@@ -12,8 +12,9 @@
 # machine-local value in a tracked file, wrong on every machine but one. One
 # emitter, two callers.
 #
-# Both functions write JSON to stdout; the caller decides where it lands (and
-# resync stages + renames rather than writing in place).
+# Both functions write JSON to stdout; the caller decides where it lands. The
+# installer and the resync each stage it beside the destination and rename it
+# into place, never redirecting onto a file that may be a link.
 
 # Bumped when the on-disk layout of an install changes in a way a consumer must
 # notice — a moved destination, a renamed/removed metadata field, a changed
@@ -113,7 +114,10 @@ metadata_linked_json() {
 metadata_tracked_json() {
   local version="$1" commit="$2" dev="$3" filtered="$4" commands="$5" \
         guard_hook_installed="${6:-true}" guard_hook_policy="${7:-}" tag="${8:-}" commands_json
-  commands_json="$(printf '%s\n' "$commands" | sed '/^$/d; s/.*/"&"/' | paste -sd, -)"
+  # Return the formatter's failure. Without it the function prints a complete
+  # document with an empty command list and exits 0, and errexit does not help:
+  # bash ignores `set -e` inside a capture whose caller tests the result.
+  commands_json="$(printf '%s\n' "$commands" | sed '/^$/d; s/.*/"&"/' | paste -sd, -)" || return
   echo "{"
   echo "  \"version\": \"$version\","
   echo "  \"commit\": \"$commit\","
