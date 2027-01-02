@@ -84,23 +84,42 @@ linked_uninstall_receipt_present() {
   [[ -f "$file" && ! -L "$file" ]] && [[ "$(cat "$file")" == "$LINKED_UNINSTALL_MESSAGE" ]]
 }
 
-# Recover the channel from the exact link shape written for this surface.
-# This is lexical on purpose: an unmounted channel still belongs to us.
+# literal_readlink <path> <output-variable> — keep the literal target. The
+# dot protects trailing newlines from command substitution. -n matters: BSD
+# readlink adds no newline of its own when the target already ends in one.
+literal_readlink() {
+  local raw
+  [[ -L "$1" ]] || return 1
+  raw="$(readlink -n "$1" && printf .)" || return 1
+  printf -v "$2" '%s' "${raw%.}"
+}
+
+# channel_link_target <link> <channel-subdirectory> — the target when it has
+# the exact shape this installer writes, per repository or user-level:
+# <root>/repo/<channel>/<subdirectory>. This is lexical on purpose: an
+# unmounted channel still belongs to us.
+channel_link_target() {
+  local dest dir channel tool_dir
+  literal_readlink "$1" dest || return 1
+  [[ "$dest" == /* && "$dest" == */"$2" ]] || return 1
+  dir="${dest%/"$2"}"
+  channel="${dir##*/}"
+  tool_dir="${dir%/*}"
+  [[ "$dir" != "$dest" && "$tool_dir" == */repo && "$channel" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$channel" != versions ]] || return 1
+  printf '%s\n' "$dest"
+}
+
+# Recover the channel directory from this surface's per-repository link.
 linked_surface_channel() {  # <consumer-root> <consumer-relative-path>
-  local sub dest channel_dir channel tool_dir
+  local sub dest
   case "$2" in
     .claude/commands/repo) sub=commands/repo ;;
     .claude/skills/repo) sub=skills/repo ;;
     "$CODEX_SKILL_REL") sub=codex-skills ;;
     *) return 1 ;;
   esac
-  dest="$(readlink "$1/$2")" || return 1
-  channel_dir="${dest%/"$sub"}"
-  channel="${channel_dir##*/}"
-  tool_dir="${channel_dir%/*}"
-  [[ "$dest" == /* && "$dest" != "$channel_dir" && "$tool_dir" == */repo &&
-     "$channel" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$channel" != versions ]] || return 1
-  printf '%s\n' "$channel_dir"
+  dest="$(channel_link_target "$1/$2" "$sub")" || return 1
+  printf '%s\n' "${dest%/"$sub"}"
 }
 
 # Match the dispatcher assignment and invocation emitted by linked_cmd. Older
@@ -181,36 +200,12 @@ global_spec_sub() {
   return 1
 }
 
-# global_readlink <path> <output-variable> — keep the literal target. The
-# dot protects trailing newlines from command substitution. -n matters: BSD
-# readlink adds no newline of its own when the target already ends in one.
-global_readlink() {
-  local raw
-  [[ -L "$1" ]] || return 1
-  raw="$(readlink -n "$1" && printf .)" || return 1
-  printf -v "$2" '%s' "${raw%.}"
-}
-
-# global_owned_target <absolute-link> <channel-subdirectory> — the target
-# when it has the exact shape this installer writes. Lexical on purpose,
-# like linked_surface_channel: an unmounted channel still belongs to us.
-global_owned_target() {
-  local dest dir channel tool_dir
-  global_readlink "$1" dest || return 1
-  [[ "$dest" == /* && "$dest" == */"$2" ]] || return 1
-  dir="${dest%/"$2"}"
-  channel="${dir##*/}"
-  tool_dir="${dir%/*}"
-  [[ "$dir" != "$dest" && "$tool_dir" == */repo && "$channel" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$channel" != versions ]] || return 1
-  printf '%s\n' "$dest"
-}
-
 global_link_matches() {  # <absolute-path> <expected-target or empty for absent>
   local actual
   if [[ -z "$2" ]]; then
     [[ ! -e "$1" && ! -L "$1" ]]
   else
-    global_readlink "$1" actual && [[ "$actual" == "$2" ]]
+    literal_readlink "$1" actual && [[ "$actual" == "$2" ]]
   fi
 }
 
@@ -431,7 +426,7 @@ global_receipt_created_now() {
 global_links_now() {
   local rel sub surface target
   while IFS=$'\t' read -r rel sub surface; do
-    if target="$(global_owned_target "$GLOBAL_HOME/$rel" "$sub")"; then
+    if target="$(channel_link_target "$GLOBAL_HOME/$rel" "$sub")"; then
       printf '%s\t%s\n' "$rel" "$target"
     fi
   done < <(global_link_specs)
@@ -633,7 +628,7 @@ global_scan() {
     esac
     if [[ "$wanted" == skip ]]; then continue; fi
     if [[ -L "$p" ]]; then
-      if ! target="$(global_owned_target "$p" "$sub")"; then
+      if ! target="$(channel_link_target "$p" "$sub")"; then
         if [[ "$wanted" == true ]]; then
           GLOBAL_FOREIGN+="$p"$'\t'"a symlink to '$(readlink "$p")'"$'\n'
         fi
@@ -830,7 +825,7 @@ global_uninstall() {
   # receipt records that still points where the installer put it.
   while IFS=$'\t' read -r rel sub surface; do
     p="$GLOBAL_HOME/$rel"
-    if target="$(global_owned_target "$p" "$sub")"; then
+    if target="$(channel_link_target "$p" "$sub")"; then
       global_plan_link "$p" "$target" ""
     elif [[ -e "$p" || -L "$p" ]]; then
       leave+="  $p"$'\n'
