@@ -648,11 +648,9 @@ else
     skip "the skill total still counts it" "no Codex surface installed in this fixture"
 fi
 
-# A mixed install keeps three answers apart. Ownership is asked before the pin:
-# a repo-<verb> skill with no marker is someone else's, so it gets the "no Repo
-# Skills marker" warning and never a pin report. The total counts both kinds of
-# skip, a pin that matches nothing is still a dead pin, and the one skill nobody
-# claimed is written.
+# Pin the hand-authored tidy skill too, so checking pins before ownership would
+# replace its ownership warning with a pin report. The total counts both skips
+# (tidy and scrub), the typo is still a dead pin, and help is written.
 CODEX_TIDY=".agents/skills/repo-tidy/SKILL.md"
 CODEX_TYPO=".agents/skills/repo-scrubb/SKILL.md"
 T10M="$SCRATCH/t10m"; new_target "$T10M"
@@ -660,7 +658,7 @@ mkdir -p "$T10M/.repo" "$T10M/${CODEX_TIDY%/*}"
 printf '%s\n' '---' 'name: repo-tidy' 'description: our own tidy skill' '---' '' 'Hand-authored.' \
     >"$T10M/$CODEX_TIDY"
 T10M_HAND="$(cksum <"$T10M/$CODEX_TIDY")"
-printf '%s\n' "$CODEX_REF" "$CODEX_TYPO" >"$T10M/$REPO_IGNORE_REL"
+printf '%s\n' "$CODEX_REF" "$CODEX_TIDY" "$CODEX_TYPO" >"$T10M/$REPO_IGNORE_REL"
 do_install "$SRC" "$T10M" --skills=scrub,tidy
 assert_eq "a mixed Codex install exits 0" "0" "$IN_RC"
 assert_eq "the hand-authored skill is byte-identical afterwards" "$T10M_HAND" "$(cksum <"$T10M/$CODEX_TIDY")"
