@@ -389,6 +389,51 @@ assert_eq "a conflicting destination refuses publication" "1" "$HOST_RC"
 assert_contains "the failure occurs when publishing the staged tree" "$HOST_OUT" "could not move the staged tree into place"
 assert_eq "failed publication removes the staging tree" "" "$(find "$COLLISION_ROOT" -name '.staging-*')"
 
+# A failed staging step stops the run before the tree is compared, published or
+# activated. Each shim fails one operation and passes every other call through.
+FAULT_BIN="$SCRATCH/fault-bin"; FAULT_TMP="$SCRATCH/fault-tmp"
+mkdir -p "$FAULT_BIN/chmod" "$FAULT_BIN/sort" "$FAULT_TMP"
+cat >"$FAULT_BIN/chmod/chmod" <<SHIM
+#!/bin/sh
+case "\$1 \$2" in "+x "*/hooks/dispatch.sh) exit 1 ;; esac
+exec "$(command -v chmod)" "\$@"
+SHIM
+cat >"$FAULT_BIN/sort/sort" <<SHIM
+#!/bin/sh
+if [ "\$*" = "-u" ]; then exit 1; fi
+exec "$(command -v sort)" "\$@"
+SHIM
+chmod +x "$FAULT_BIN/chmod/chmod" "$FAULT_BIN/sort/sort"
+host_install "$ROOT" --activate "$VER" --channel stable
+for fault in chmod sort; do
+    case "$fault" in
+        chmod) fault_error="hooks/dispatch.sh executable" ;;
+        sort)  fault_error="could not list the commands to stage" ;;
+    esac
+    for mode in preview apply verify; do
+        fault_root="$SCRATCH/fault-$fault-$mode"; fault_args=(--channel stable)
+        case "$mode" in
+            preview) new_root "$fault_root"; fault_args+=(--dry-run) ;;
+            apply)   new_root "$fault_root" ;;
+            verify)  fault_root="$ROOT" ;;
+        esac
+        before="$(tree_fingerprint "$fault_root")"
+        PATH="$FAULT_BIN/$fault:$PATH" TMPDIR="$FAULT_TMP" host_install "$fault_root" "${fault_args[@]}"
+        assert_eq "$mode with a failing $fault exits 1" "1" "$HOST_RC"
+        assert_contains "$mode with a failing $fault names the failed step" "$HOST_OUT" "$fault_error"
+        assert_not_contains "$mode with a failing $fault never reaches the comparison" "$HOST_OUT" "differs"
+        assert_not_contains "$mode with a failing $fault moves no pointer" "$HOST_OUT" "stable ->"
+        assert_eq "$mode with a failing $fault leaves the published files and channel as they were" \
+            "$before" "$(tree_fingerprint "$fault_root")"
+        assert_eq "$mode with a failing $fault leaves no staging directory" "" \
+            "$(find "$FAULT_TMP" "$fault_root" \( -name 'repo-skills-host.*' -o -name '.staging-*' \))"
+    done
+done
+rm "$ROOT/repo/stable"
+TMPDIR="$FAULT_TMP" host_install "$SCRATCH/fault-sort-preview" --dry-run
+TMPDIR="$FAULT_TMP" host_install "$ROOT"
+assert_eq "a successful preview and verification remove their staging directories" "" "$(ls -A "$FAULT_TMP")"
+
 # --dry-run prints the tree and the pointer it would move, changing nothing.
 DRY_ROOT="$SCRATCH/dryroot"; new_root "$DRY_ROOT"
 DRY_BEFORE="$(tree_fingerprint "$DRY_ROOT")"
