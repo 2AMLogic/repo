@@ -132,7 +132,7 @@ Codex CLI scans `.agents/skills` in every directory from your working directory 
 
 **`$repo` is a router.** The umbrella skill keeps the canonical help body and a list of the `$repo-<verb>` skills; it no longer carries per-verb procedure copies.
 
-**Migration from per-command copies.** Older installs kept command procedures in `.agents/skills/repo/references/`. If `.agents/skills/repo/SKILL.md` carries the Repo Skills marker, reinstall and resync remove the old copies and refresh the shared guides from `skills/repo/references/`. [Check for local notes before refreshing](#updating-an-existing-install).
+**Migration from per-command copies.** Older installs kept command procedures in `.agents/skills/repo/references/`. If `.agents/skills/repo/SKILL.md` carries the Repo Skills marker, reinstall and resync remove the old copies and refresh the shared guides from `skills/repo/references/`. Only a file named after one of those commands (`tidy.md`, `help.md` and so on) counts as a copy; any other file you keep there is left alone. [Check the preview before refreshing](#updating-an-existing-install).
 
 If you customized and pinned an old command copy, move your edits before the pin. A pin protects a file but does not copy its content. Changing the pin first lets the migration delete your edited copy.
 
@@ -263,18 +263,20 @@ consumer repository before applying them.
 ```
 
 **Check the preview for `would drop` before applying.** Resync can remove
-retired files, obsolete managed Codex skills and old command copies. Although
-[C7](INSTALLER-CONTRACT.md#c7--consumer-side-resync) requires preserving files
-with no source counterpart, the Codex migration in 0.31.19 can mistake local
-Markdown notes in `.agents/skills/repo/references/` for old command copies
-([#1657](https://github.com/2AMLogic/repo/issues/1657)). Before reinstalling or
-resyncing, move those notes outside the managed directory or pin their paths
-as described below.
+retired files, obsolete managed Codex skills and old command copies. In
+`.agents/skills/repo/references/`, a file named after an old command copy, such
+as `tidy.md`, counts as one even if you wrote or edited it. Before reinstalling
+or resyncing, move such a file outside the managed directory or pin its path as
+described below. Notes under other names stay, as
+[C7](INSTALLER-CONTRACT.md#c7--consumer-side-resync) requires. A source clone
+from before the fix for [#1657](https://github.com/2AMLogic/repo/issues/1657)
+can remove those too, so update the clone first.
 
 To apply the changes, rerun the command without `--dry-run`.
 Resync is idempotent and reports per-file outcomes. It does not write through
 symlinked (`--dev`) destinations, but the Codex migration can remove an unpinned
-Markdown symlink in `.agents/skills/repo/references/`. The link's target is kept.
+symlink named after an old command copy in `.agents/skills/repo/references/`.
+The link's target is kept.
 Resync exits with `0` when in sync, `2` when `--dry-run` finds drift and `1` on
 error. Add `--quiet` for a one-line summary.
 
@@ -290,8 +292,8 @@ trailing `/` to pin a subtree. Blank lines and `#` comments are ignored.
 # keep our allowlist-drift wiring in /repo:scrub
 .claude/commands/repo/scrub.md
 .agents/skills/repo-scrub/SKILL.md
-# keep a local note during Codex migration
-.agents/skills/repo/references/team.md
+# keep an edited old command copy until its edits are moved
+.agents/skills/repo/references/tidy.md
 ```
 
 `install.sh` and `resync-installed.sh` read the same list through

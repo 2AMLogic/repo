@@ -74,12 +74,30 @@ CODEX_SKILL_REL="$CODEX_SKILLS_ROOT_REL/$CODEX_SKILL_SLUG"
 # shellcheck disable=SC2034
 CODEX_REFERENCES_REL="$CODEX_SKILL_REL/references"
 
-# Shared reference guides the umbrella SKILL.md and command skills point at
-# (skills/repo/references/). Unlike the pre-#676 per-verb copies, these are
-# current payload: the legacy-references migration must never treat them as
-# stale. Keep in sync with skills/repo/references/*.md.
-# shellcheck disable=SC2034
-SHIPPED_REFERENCE_NAMES="all-reference.md branches-commit-lookup.md branches-deletion.md deps-ecosystems.md deps-reference.md followups-confirmation.md followups-dedup.md followups-filing.md followups-routing.md followups-scrub.md followups-source-confidentiality.md guard-config.md handoff-runtimes.md links-install-templates.md links-sibling-repos.md optimize-ci-fixes.md optimize-ci-survey.md release-reference.md sudo-reference.md tidy-reference.md update-tools-discovery.md update-tools-landing.md update-tools-report.md update-tools-update.md update-tools-versions.md"
+# _codex_is_legacy_reference_name <basename>
+# True for a name the pre-#676 installer could have written into references/:
+# one flat copy per command. These 24 names are every top-level
+# commands/repo/*.md that existed from the commit that first packaged the Codex
+# surface (a5fe4341) through v0.25.11, the last release to write the copies:
+#
+#   git ls-tree --name-only v0.25.11:commands/repo | grep '[.]md$'
+#
+# The list is history, so it is closed. Never add a command or a guide to it:
+# the migration deletes only these names, and any other file in references/
+# belongs to the current guides or to the consumer (contract C7, repo#1657).
+# `[ = ]` compares bytes, so the match stays case-sensitive under nocasematch,
+# which changes `[[ == ]]` and `case`. Spelling the names in the loop keeps the
+# match independent of the caller's IFS.
+_codex_is_legacy_reference_name() {
+  local name
+  for name in all.md audit.md branches.md browser.md decide.md deps.md docs.md \
+              followups.md gitignore.md handoff.md help.md host-optimize.md links.md \
+              optimize-ci.md org-policy.md orphans.md readme.md release.md remote.md \
+              reset.md scrub.md sudo.md tidy.md update-tools.md; do
+    [ "$1" = "$name" ] && return 0
+  done
+  return 1
+}
 
 # Ownership token. `.agents/skills/` is a SHARED, standardized namespace — other
 # tools, and the consumer themselves, legitimately keep skills there — so both
@@ -221,9 +239,11 @@ codex_migrate_unpinned_references() {
       retained=true
       continue
     fi
-    if [[ "${entry##*/}" == "$keep" || "$entry" != *.md || ( ! -f "$entry" && ! -L "$entry" ) ]] ||
-       [[ -n "${SOURCE_ROOT:-}" && -f "$SOURCE_ROOT/skills/repo/references/${entry##*/}" ]] ||
-       [[ " $SHIPPED_REFERENCE_NAMES " == *" ${entry##*/} "* ]]; then
+    # Anything but a legacy command name stays, and so does a current guide
+    # that takes one of those names.
+    if [[ "${entry##*/}" == "$keep" || ( ! -f "$entry" && ! -L "$entry" ) ]] ||
+       ! _codex_is_legacy_reference_name "${entry##*/}" ||
+       [[ -n "${SOURCE_ROOT:-}" && -f "$SOURCE_ROOT/skills/repo/references/${entry##*/}" ]]; then
       retained=true
       continue
     fi
