@@ -1233,6 +1233,116 @@ for saved in without with; do
     assert_eq "...and no staged settings are left" "" "$(find "$T_SAVE/.claude" -name '.settings.*')"
 done
 
+# The same race on .agents/hooks.json: another tool saves the file while the
+# editor computes its change. The save must survive, whether the edit would
+# have deleted the file or replaced it. The shims save at the ownership check
+# or at staging; `churn` saves new contents at every staging.
+SAVE_BIN="$SCRATCH/hooks-save-bin"
+mkdir -p "$SAVE_BIN"
+cat >"$SAVE_BIN/save" <<EOF
+#!/usr/bin/env bash
+if [[ "\$SAVE_AT" == churn ]]; then
+    echo x >>"$SCRATCH/hooks-saved"
+    printf '{"repo-skills-handoff":{},"save":%s}\n' "\$(wc -l <"$SCRATCH/hooks-saved")" >"$SCRATCH/hooks-save.json"
+else
+    : >"$SCRATCH/hooks-saved"
+fi
+cp "$SCRATCH/hooks-save.json" "$SCRATCH/hooks-save.tmp"
+mv -f "$SCRATCH/hooks-save.tmp" "\$SAVE_TARGET/.agents/hooks.json"
+EOF
+cat >"$SAVE_BIN/jq" <<EOF
+#!/usr/bin/env bash
+"$(command -v jq)" "\$@"
+rc=\$?
+if [[ "\$SAVE_AT" == check && \$rc == 0 && "\$*" == *'has("repo-skills-handoff") or has("repo-skills-guard")'* ]]; then
+    "$SAVE_BIN/save"
+fi
+exit \$rc
+EOF
+cat >"$SAVE_BIN/mktemp" <<EOF
+#!/usr/bin/env bash
+if [[ "\$SAVE_AT" == stage || "\$SAVE_AT" == churn ]] && [[ "\$*" == *"/.agents/.hooks."* ]]; then "$SAVE_BIN/save"; fi
+exec "$(command -v mktemp)" "\$@"
+EOF
+chmod +x "$SAVE_BIN/save" "$SAVE_BIN/jq" "$SAVE_BIN/mktemp"
+save_during() {  # <check|stage|churn> <copy|linked|uninstall> <target> [install.sh args...] — SAVE_RC / SAVE_OUT
+    local at="$1" run="$2" t="$3"; shift 3
+    local -a cmd=(bash "$SRC_REFS/install.sh" -y)
+    case "$run" in
+        linked) cmd+=(--link --root "$LINK_ROOT6") ;;
+        uninstall) cmd=(bash "$UNINSTALL_SH" -y) ;;
+    esac
+    rm -f "$SCRATCH/hooks-saved"
+    SAVE_OUT="$(SAVE_AT="$at" SAVE_TARGET="$t" HOME="$FAKE_HOME" PATH="$SAVE_BIN:$PATH" \
+        "${cmd[@]}" "$@" "$t" 2>&1 </dev/null)"
+    SAVE_RC=$?
+}
+hook_keys() { jq -rs 'map(keys | join(" ")) | join(" | ")' "$1/.agents/hooks.json" 2>&1; }
+
+T_RACE_COPY="$(new_target agy-hooks-save-copy)"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_RACE_COPY" >/dev/null 2>&1 </dev/null
+T_RACE_LINKED="$(new_target agy-hooks-save-linked)"
+link_into "$T_RACE_LINKED"
+for run in copy linked uninstall; do
+    fixture="$T_RACE_COPY"; args=(--no-codex)
+    if [[ "$run" == linked ]]; then fixture="$T_RACE_LINKED"; fi
+    if [[ "$run" == uninstall ]]; then args=(); fi
+    for at in check stage; do
+        for saved in only beside invalid; do
+            T_RACE="$SCRATCH/agy-hooks-save-$run-$at-$saved"
+            cp -R "$fixture" "$T_RACE"
+            case "$saved" in
+                only)   # our keys alone: the edit would delete the file
+                    jq '.["loom-guards"] = {}' "$fixture/.agents/hooks.json" >"$SCRATCH/hooks-save.json"
+                    want="loom-guards" ;;
+                beside) # a sibling is already there: the edit would replace the file
+                    jq '.mine = {}' "$fixture/.agents/hooks.json" >"$T_RACE/.agents/hooks.json"
+                    jq '.["loom-guards"] = {}' "$T_RACE/.agents/hooks.json" >"$SCRATCH/hooks-save.json"
+                    want="loom-guards mine" ;;
+                invalid)
+                    cp "$SCRATCH/invalid-hooks.json" "$SCRATCH/hooks-save.json"
+                    want="mine | repo-skills-handoff" ;;
+            esac
+            save_during "$at" "$run" "$T_RACE" ${args[@]+"${args[@]}"}
+            label="$run removal, save at $at ($saved)"
+            assert_eq "$label: exits 0" "0" "$SAVE_RC"
+            assert_file "$label: the fixture did save" "$SCRATCH/hooks-saved"
+            assert_eq "$label: keeps what was saved" "$want" "$(hook_keys "$T_RACE")"
+            if [[ "$saved" == invalid ]]; then
+                cmp -s "$SCRATCH/invalid-hooks.json" "$T_RACE/.agents/hooks.json"
+                assert_eq "$label: leaves the saved file byte for byte" "0" "$?"
+                assert_contains "$label: diagnoses it" "$SAVE_OUT" "must contain one JSON object"
+            fi
+            assert_eq "$label: leaves no staged file" "" "$(find "$T_RACE/.agents" -name '.hooks.*')"
+        done
+    done
+done
+
+# An install merges into what was saved, also when there was no file to read.
+for run in copy linked; do
+    for before in absent present; do
+        T_RACE="$(new_target "agy-hooks-save-merge-$run-$before")"
+        mkdir -p "$T_RACE/.agents"
+        if [[ "$before" == present ]]; then printf '{"mine":{}}\n' >"$T_RACE/.agents/hooks.json"; fi
+        printf '{"loom-guards":{},"mine":{}}\n' >"$SCRATCH/hooks-save.json"
+        save_during stage "$run" "$T_RACE"
+        assert_eq "$run install, save at staging (hook file $before): exits 0" "0" "$SAVE_RC"
+        assert_file "...and the fixture did save" "$SCRATCH/hooks-saved"
+        assert_eq "...and both the save and our keys are there" \
+            "loom-guards mine repo-skills-guard repo-skills-handoff" "$(hook_keys "$T_RACE")"
+    done
+done
+
+# A file that never settles is left as last saved, with a warning.
+T_RACE="$SCRATCH/agy-hooks-save-churn"
+cp -R "$T_RACE_COPY" "$T_RACE"
+save_during churn copy "$T_RACE" --no-codex
+assert_eq "a hook file saved at every attempt: exits 0" "0" "$SAVE_RC"
+assert_contains "...and says so" "$SAVE_OUT" "kept changing during the edit"
+cmp -s "$SCRATCH/hooks-save.json" "$T_RACE/.agents/hooks.json"
+assert_eq "...and keeps the last save byte for byte" "0" "$?"
+assert_eq "...and leaves no staged file" "" "$(find "$T_RACE/.agents" -name '.hooks.*')"
+
 # Settings the link refuses are refused in the preview too, guard or no guard.
 printf '%s\n' '{"env":{}}' '{"hooks":{}}' >"$T_FAULT/.claude/settings.json"
 FAULT_STATE="$(consumer_state "$T_FAULT")"
