@@ -199,7 +199,7 @@ json_bool() {  # <file> <key> -> true|false, or empty
   if have_jq; then
     jq -r --arg k "$2" 'if (.[$k]? | type) == "boolean" then (.[$k] | tostring) else empty end' "$1" 2>/dev/null
   else
-    sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p" "$1" | head -n1
+    sed -nE "s/.*\"$2\"[[:space:]]*:[[:space:]]*(true|false).*/\1/p" "$1" | head -n1
   fi
 }
 
@@ -483,17 +483,12 @@ VERSION="$(cat "$SOURCE_ROOT/VERSION" 2>/dev/null || echo unknown)"
 COMMIT="$(git -C "$SOURCE_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 # The release tag HEAD sits exactly on, if any (repo#669); empty otherwise.
 TAG="$(git -C "$SOURCE_ROOT" describe --tags --exact-match --match 'v[0-9]*' HEAD 2>/dev/null || true)"
-# The install-date token is stamped once, at install time. Re-deriving it as
-# "today" would make every rendered file differ on every calendar day, turning a
-# no-op resync into permanent phantom drift — so reuse the recorded install date
-# and only fall back to today when there is none to reuse. (This file is itself
-# rendered on the way into a consumer repo, which is why the token is described
-# rather than spelled out here: a literal one in a comment would be substituted.)
-INSTALL_DATE="$(json_string "$SIDECAR" installed_at)"
-INSTALL_DATE="${INSTALL_DATE%%T*}"
-[[ -n "$INSTALL_DATE" ]] || INSTALL_DATE="$(json_string "$METADATA" installed_at)"
-INSTALL_DATE="${INSTALL_DATE%%T*}"
-[[ -n "$INSTALL_DATE" ]] || INSTALL_DATE="$(date -u +%Y-%m-%d)"
+# Save the full timestamp for the sidecar before stamp_metadata drops the
+# legacy inline field. Render just its date so later resyncs see no drift.
+INSTALLED_AT="$(json_string "$SIDECAR" installed_at)"
+[[ -n "$INSTALLED_AT" ]] || INSTALLED_AT="$(json_string "$METADATA" installed_at)"
+[[ -n "$INSTALLED_AT" ]] || INSTALLED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+INSTALL_DATE="${INSTALLED_AT%%T*}"
 render_repo_identity "$TARGET"
 
 INSTALLED_VERSION="$(json_string "$METADATA" version)"
@@ -1295,11 +1290,8 @@ stamp_metadata() {  # <installed metadata path> <known layout>
   "${put[@]}" >/dev/null 2>&1 || { rm -f "$tmp"; warn "Could not update $rel — version stamp skipped"; }
 }
 
-stamp_sidecar() {
-  local tmp installed_at
-  installed_at="$(json_string "$SIDECAR" installed_at)"
-  [[ -n "$installed_at" ]] || installed_at="$(json_string "$METADATA" installed_at)"
-  [[ -n "$installed_at" ]] || installed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+stamp_sidecar() {  # <installed_at>
+  local installed_at="$1" tmp
   tmp="$(mktemp "$SKILL_ROOT/.install-local.XXXXXX")" || { warn "Could not stage the sidecar — last_resync not recorded"; return; }
   metadata_sidecar_json "$SOURCE_ROOT" "$installed_at" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$tmp"
   mv -f "$tmp" "$SIDECAR" 2>/dev/null || { rm -f "$tmp"; warn "Could not update the sidecar — last_resync not recorded"; }
@@ -1312,7 +1304,7 @@ if [[ "$DRY_RUN" != true && "$N_FAILED" -eq 0 ]]; then
   if [[ -n "$CODEX_LAYOUT" ]] && recheck_codex_root && [[ -f "$CODEX_ROOT/install-metadata.json" ]]; then
     stamp_metadata "$CODEX_ROOT/install-metadata.json" "$CODEX_LAYOUT"
   fi
-  stamp_sidecar
+  stamp_sidecar "$INSTALLED_AT"
 fi
 
 SUMMARY="$(printf '%s synced, %s added, %s unchanged, %s skipped' "$N_UPDATED" "$N_CREATED" "$N_UNCHANGED" "$N_SKIPPED")"
