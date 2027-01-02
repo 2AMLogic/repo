@@ -1,0 +1,1 @@
+- **`repo-org-policy.py check-app` checks only the Renovate App (#1727).** The unused `--app-slug` option is gone: for any other App, it printed Renovate's install link. Passing it now fails as an unknown argument. Output for Renovate is unchanged.
