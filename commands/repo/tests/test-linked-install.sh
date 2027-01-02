@@ -1957,8 +1957,10 @@ assert_eq "...through the link, which it keeps (repo#1710)" "shared.json" "$(rea
 # through its own link or through .claude, even if it comes back from there; one
 # reached through a copied directory the switch removes, wherever the file itself
 # is (the scan lets config.json through as the tool's own) and whatever the links
-# on the way are called; one behind a link that cannot be read, which might do the
-# same; and one the run writes for its own use, even if neither name exists yet.
+# on the way are called; one reached through a link of ours that the run removes
+# (unlinked) or points at another channel (relinked-*); one behind a link that
+# cannot be read, which might do the same; and one the run writes for its own use,
+# even if neither name exists yet, or only once such a link has moved.
 SL_OUTSIDE="$SCRATCH/settings-outside"; mkdir "$SL_OUTSIDE"
 printf '%s' '{"model":"outside"}' >"$SL_OUTSIDE/shared.json"
 # unreadable_link <suffix> <command...> — run <command> with a readlink that fails
@@ -1989,11 +1991,26 @@ SHIM
     chmod +x "$bin/readlink"
     REAL_READLINK="$(command -v readlink)" PATH="$bin:$PATH" "$@"
 }
-for kind in outside parent parent-empty parent-back removed through through-newline through-newline-bsd unreadable dotdot metadata agents-hooks claude-md; do
+# climb <dir> — the ../ steps that lead from <dir>, past any link, to $SCRATCH.
+climb() {
+    local up=""
+    while [[ "${#up}" -lt 60 && ! "$1/$up" -ef "$SCRATCH" ]]; do up+=../; done
+    printf '%s' "$up"
+}
+# A root one level deeper than $ROOT: the same climb out of its channel ends elsewhere.
+DEEP_ROOT="$SCRATCH/deeper/linkroot"; new_root "$DEEP_ROOT"
+host_install "$DEEP_ROOT" --channel stable
+for kind in outside parent parent-empty parent-back removed through through-newline through-newline-bsd unreadable dotdot \
+            unlinked relinked-commands relinked-skills relinked-codex relinked-claude-md metadata agents-hooks claude-md; do
     SL="$SCRATCH/settings-link-$kind"; new_target "$SL"
     SL_SETTINGS="$SL/.claude/settings.json"
-    SL_RUN=()
-    case "$kind" in parent-empty|claude-md) ;; *) copy_install "$SL" -y ;; esac
+    SL_RUN=(); SL_ARGS=(); SL_VIA=""
+    case "$kind" in
+        parent-empty|claude-md) ;;
+        unlinked) link_install "$SL" --link --root "$ROOT" -y ;;
+        relinked-*) link_install "$SL" --link --root "$DEEP_ROOT" -y ;;
+        *) copy_install "$SL" -y ;;
+    esac
     case "$kind" in
         outside)
             what="a settings.json link that leaves the checkout"; why="is not a regular file or a link to one inside $SL"
@@ -2037,6 +2054,22 @@ for kind in outside parent parent-empty parent-back removed through through-newl
         dotdot)
             what="a settings.json link that climbs out of a copied directory"; why="reached through the copied .claude/skills/repo that linking removes"
             mv "$SL_SETTINGS" "$SL/backing.json"; ln -s skills/repo/../../../backing.json "$SL_SETTINGS" ;;
+        unlinked)
+            what="a settings.json link that climbs out of the link --no-codex removes"; SL_ARGS=(--no-codex); SL_VIA=.agents/skills/repo ;;
+        relinked-commands)
+            what="a settings.json link that climbs out of a commands link pointed at another root"; SL_VIA=.claude/commands/repo ;;
+        relinked-skills)
+            # .claude is a link as well, so the path names our link by another directory.
+            what="a settings.json link that climbs out of a skills link pointed at another root"; SL_VIA=.claude/skills/repo
+            mv "$SL/.claude" "$SL/config"; ln -s config "$SL/.claude" ;;
+        relinked-codex)
+            what="a settings.json link that climbs out of a Codex link pointed at another root"; SL_VIA=.agents/skills/repo ;;
+        relinked-claude-md)
+            # It leads nowhere yet: only from the new root does the climb end at the settings.
+            what="a CLAUDE.md link that reaches the settings file once our link is pointed at another root"
+            why="CLAUDE.md is reached through the link .claude/skills/repo that linking removes or points elsewhere"
+            rm -f "$SL/CLAUDE.md"
+            ln -s ".claude/skills/repo/$(climb "$ROOT/repo/stable/skills/repo")${SL##*/}/.claude/settings.json" "$SL/CLAUDE.md" ;;
         metadata)
             what="a settings.json link to the linked metadata file"; why="shares its file with .repo/install-metadata.json, which linking writes for its own use"
             mkdir -p "$SL/.repo"; mv "$SL_SETTINGS" "$SL/.repo/install-metadata.json"
@@ -2048,18 +2081,32 @@ for kind in outside parent parent-empty parent-back removed through through-newl
             what="a CLAUDE.md link to a settings.json that does not exist yet"; why="shares its file with CLAUDE.md, which linking writes for its own use"
             ln -s .claude/settings.json "$SL/CLAUDE.md" ;;
     esac
+    if [[ -n "$SL_VIA" ]]; then
+        why="settings.json is reached through the link $SL_VIA that linking removes or points elsewhere"
+        mv "$SL_SETTINGS" "$SL/backing.json"
+        ln -s "../$SL_VIA/$(climb "$SL/$SL_VIA")${SL##*/}/backing.json" "$SL_SETTINGS"
+        if [[ "$SL_SETTINGS" -ef "$SL/backing.json" ]]; then ok "fixture: $kind settings resolve through $SL_VIA"; else no "fixture: $kind settings resolve through $SL_VIA"; fi
+    fi
     SL_FP="$(tree_fingerprint "$SL")"; SL_OUTSIDE_FP="$(tree_fingerprint "$SL_OUTSIDE")"
-    ${SL_RUN[@]+"${SL_RUN[@]}"} preview_link "$SL"
+    ${SL_RUN[@]+"${SL_RUN[@]}"} preview_link "$SL" ${SL_ARGS[@]+"${SL_ARGS[@]}"}
     assert_eq "the preview over $what exits 0 and writes nothing" "no" "$PREVIEW_WROTE"
     assert_contains "...saying why" "$LINK_OUT" "$why"
     assert_contains "...warning that the real run stops" "$LINK_OUT" "The real run stops there and writes nothing"
     assert_not_contains "...and listing no write" "$LINK_OUT" "Would write:"
-    ${SL_RUN[@]+"${SL_RUN[@]}"} link_install "$SL" --link --root "$ROOT" -y
+    ${SL_RUN[@]+"${SL_RUN[@]}"} link_install "$SL" --link --root "$ROOT" -y ${SL_ARGS[@]+"${SL_ARGS[@]}"}
     assert_eq "...and the run refuses it (exit 1)" "1" "$LINK_RC"
     assert_contains "...for the same reason" "$LINK_OUT" "$why"
     assert_eq "...changing nothing in the consumer" "$SL_FP" "$(tree_fingerprint "$SL")"
     assert_eq "...or outside it" "$SL_OUTSIDE_FP" "$(tree_fingerprint "$SL_OUTSIDE")"
 done
+# A link of ours that the run leaves as it is does not get in the way: the last
+# unlinked case re-links with the Codex surface kept, and --no-guard rewrites the file.
+SL="$SCRATCH/settings-link-unlinked"
+preview_link "$SL" --no-guard
+link_install "$SL" --link --root "$ROOT" -y --no-guard
+assert_eq "a settings.json link through a link of ours that stays is merged into, as previewed" "0/startup resume/startup resume" \
+    "$LINK_RC/$PREVIEWED/$(installed_dispatchers "$SL" "$ROOT/repo/stable/hooks/dispatch.sh")"
+if [[ -L "$SL/.claude/settings.json" && "$SL/.claude/settings.json" -ef "$SL/backing.json" ]]; then ok "...and kept"; else no "...and kept"; fi
 # The path is used exactly as it is: without the newline that ends this directory's
 # name, it is the name of a link to another checkout's settings.
 SN="$SCRATCH/settings-newline"; new_target "$SN"; copy_install "$SN" -y
@@ -2134,16 +2181,17 @@ if [[ ! -e "$SW/.repo/install-metadata.json" ]]; then ok "...or recording a link
 # copy never saw, or block whoever opens it. In each case the run stops and
 # leaves what it found.
 SAVED='{"model":"saved-later","other":"keep"}'
-for kind in relink-retarget relink-fifo relink-save switch-save first-save; do
+for kind in relink-retarget relink-fifo relink-save switch-save first-save-late first-save; do
     SV="$SCRATCH/settings-$kind"; new_target "$SV"; mkdir -p "$SV/.claude"
     SV_LINK="$SV/.claude/settings.json"; SV_BACKING="$SV/project-settings.json"; SV_IN="$SV/.claude/swap-in"
-    if [[ "$kind" != first-save ]]; then
+    if [[ "$kind" != first-save* ]]; then
         echo '{"model":"initial"}' >"$SV_BACKING"; ln -s ../project-settings.json "$SV_LINK"
     fi
     case "$kind" in
         relink-*) link_install "$SV" --link --root "$ROOT" -y ;;
         switch-*) copy_install "$SV" -y ;;
     esac
+    SV_AT=(ln .claude/skills/repo)
     SV_PATH="$SV_BACKING"; SV_WHY="$SV_BACKING changed while the links were written"; SV_NEXT="left as it is. Re-run install.sh --link"
     case "$kind" in
         relink-retarget)
@@ -2157,14 +2205,19 @@ for kind in relink-retarget relink-fifo relink-save switch-save first-save; do
         switch-save)
             what="a switch during which the settings file is saved"; printf '%s' "$SAVED" >"$SV_IN"
             SV_NEXT="Remove its Repo Skills entries by hand" ;;
+        first-save-late)
+            # The last comparison of the run's own two files must not come after
+            # the last look at the consumer's.
+            what="a first link during which settings.json is created after the links"; printf '%s' "$SAVED" >"$SV_IN"
+            SV_AT=(cmp /original.json); SV_PATH="$SV_LINK"; SV_WHY="$SV_LINK changed while the links were written" ;;
         first-save)
             what="a first link during which settings.json is created"; printf '%s' "$SAVED" >"$SV_IN"
             SV_PATH="$SV_LINK"; SV_WHY="$SV_LINK changed while the links were written" ;;
     esac
     SV_META="$(cksum <"$SV/.repo/install-metadata.json" 2>/dev/null || echo none)"
-    LINK_OUT="$(cd "$SV" && swap_after ln .claude/skills/repo "$SV_PATH" "$SV_IN" \
+    LINK_OUT="$(cd "$SV" && swap_after "${SV_AT[@]}" "$SV_PATH" "$SV_IN" \
         run_bounded 60 bash "$INSTALL_SH" --link --root "$ROOT" -y "$SV" 2>&1 </dev/null)"; LINK_RC=$?
-    if [[ "$kind" != first-save ]]; then assert_swapped "$SV_PATH"; fi
+    if [[ "$kind" != first-save* ]]; then assert_swapped "$SV_PATH"; fi
     assert_eq "$what stops (exit 1)" "1" "$LINK_RC"
     assert_contains "...saying what happened to the file" "$LINK_OUT" "$SV_WHY"
     assert_contains "...and what to do next" "$LINK_OUT" "$SV_NEXT"

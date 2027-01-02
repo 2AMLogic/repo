@@ -976,14 +976,23 @@ linked_foreign_files() {
 # written: already a link of ours (re-link), a copied directory of ours (mode
 # switch), or a refusal — a symlink to somewhere that is not a channel, or a
 # directory holding files this tool did not ship (named, per L3).
+# LINKED_MOVED_LINKS gets the links of ours that this run removes or points
+# elsewhere. Unlike a copied directory, one of those does not make it a switch.
 LINKED_SWITCH_FROM_COPY=false
 LINKED_COPY_DIRS=()
+LINKED_MOVED_LINKS=()
 linked_scan_targets() {
   local rel sub p foreign dir unknown=""
   while IFS=$'\t' read -r rel sub; do
     p="$TARGET/$rel"
     if [[ -L "$p" ]]; then
-      if linked_surface_channel "$TARGET" "$rel" >/dev/null; then continue; fi
+      if linked_surface_channel "$TARGET" "$rel" >/dev/null; then
+        if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]] ||
+           [[ "$(readlink "$p")" != "$LINKED_CHANNEL_HOME/$sub" ]]; then
+          LINKED_MOVED_LINKS+=("$p")
+        fi
+        continue
+      fi
       if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]]; then continue; fi
       error "$rel is a symlink to '$(readlink "$p")', which is not a Repo Skills channel directory — refusing to replace it."
     fi
@@ -1141,17 +1150,18 @@ linked_warn_gitignored_links() {
 
 # linked_walk <absolute-path> — set LINKED_WALKED to the physical path that a path
 # leads to, following links one entry at a time as the kernel does; entries at the
-# end may be missing. LINKED_WALKED_COPY names the first copied directory on the
-# way that this link removes: a path can pass through one (a second link in it, or
-# a `..` after it) to a file that survives, and dangles once it is gone. Fails when
-# a link cannot be read. The results are variables because $(...) drops a newline
-# that ends a name, and the shorter name can be another entry.
+# end may be missing. LINKED_WALKED_CHANGED describes the first entry on the way
+# that this run removes or points elsewhere, a copied directory or a link of ours:
+# a path can pass through one (a second link in it, or a `..` after it) to a file
+# that survives, and lead nowhere, or to another file, once the run is done. Fails
+# when a link cannot be read. The results are variables because $(...) drops a
+# newline that ends a name, and the shorter name can be another entry.
 LINKED_WALKED=""
-LINKED_WALKED_COPY=""
+LINKED_WALKED_CHANGED=""
 linked_walk() {
   local rest="$1" part link d hops=0
   LINKED_WALKED=""
-  LINKED_WALKED_COPY=""
+  LINKED_WALKED_CHANGED=""
   while [[ -n "$rest" ]]; do
     part="${rest%%/*}"
     if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
@@ -1161,7 +1171,16 @@ linked_walk() {
     esac
     part="$LINKED_WALKED/$part"
     for d in ${LINKED_COPY_DIRS[@]+"${LINKED_COPY_DIRS[@]}"}; do
-      if [[ -z "$LINKED_WALKED_COPY" && "$part" -ef "$d" ]]; then LINKED_WALKED_COPY="$d"; fi
+      if [[ -z "$LINKED_WALKED_CHANGED" && "$part" -ef "$d" ]]; then
+        LINKED_WALKED_CHANGED="the copied ${d#"$TARGET"/} that linking removes"
+      fi
+    done
+    for d in ${LINKED_MOVED_LINKS[@]+"${LINKED_MOVED_LINKS[@]}"}; do
+      # -ef follows a link, and the channel behind it stays, so look for the link
+      # itself: its directory and its name, in any case as macOS ignores that.
+      if [[ -z "$LINKED_WALKED_CHANGED" && "${part%/*}/" -ef "${d%/*}/" && "${part##*/}" == [Rr][Ee][Pp][Oo] ]]; then
+        LINKED_WALKED_CHANGED="the link ${d#"$TARGET"/} that linking removes or points elsewhere"
+      fi
     done
     if [[ ! -L "$part" ]]; then LINKED_WALKED="$part"; continue; fi
     hops=$((hops + 1))
@@ -1191,8 +1210,9 @@ linked_inside_target() {
 # LINKED_SETTINGS_PROBLEM, where the merge could not last or is not ours to make:
 # .claude is outside the checkout, wherever settings.json leads from there; the
 # file is outside it, or not a regular file; the way there cannot be read, or
-# depends on a copied directory this link removes; or the file is one this link
-# writes for itself, even if neither exists yet.
+# depends on a directory or link that this run removes or points elsewhere; or the
+# file is, or could become, one this link writes for itself, even if neither exists
+# yet.
 LINKED_SETTINGS=""
 LINKED_SETTINGS_PROBLEM=""
 linked_settings_path() {
@@ -1212,13 +1232,17 @@ linked_settings_path() {
     LINKED_SETTINGS_PROBLEM="$SETTINGS_JSON is not a regular file or a link to one inside $TARGET, so its hooks cannot be merged. Point it at a file in this checkout, or replace it with a regular file."
     return 1
   fi
-  if [[ -n "$LINKED_WALKED_COPY" ]]; then
-    LINKED_SETTINGS_PROBLEM="$SETTINGS_JSON is reached through the copied ${LINKED_WALKED_COPY#"$TARGET"/} that linking removes. Point it at a file outside that directory, and move the file there first if it is inside."
+  if [[ -n "$LINKED_WALKED_CHANGED" ]]; then
+    LINKED_SETTINGS_PROBLEM="$SETTINGS_JSON is reached through $LINKED_WALKED_CHANGED. Point it at a file by a path that does not pass through there, and move the file out first if it is inside."
     return 1
   fi
   for rel in .repo/install-metadata.json "$LINKED_AGENTS_MANIFEST_REL" .agents/hooks.json CLAUDE.md AGENTS.md; do
     if ! linked_walk "$TARGET/$rel"; then
       LINKED_SETTINGS_PROBLEM="$rel is, or is reached through, a link that cannot be read, so it might share a file with $SETTINGS_JSON. Repair that link."
+      return 1
+    fi
+    if [[ -n "$LINKED_WALKED_CHANGED" ]]; then
+      LINKED_SETTINGS_PROBLEM="$rel is reached through $LINKED_WALKED_CHANGED, so it might share a file with $SETTINGS_JSON after that. Point it at a file by a path that does not pass through there."
       return 1
     fi
     if [[ "$LINKED_WALKED" == "$path" || "$path" -ef "$TARGET/$rel" ]]; then
@@ -1234,10 +1258,11 @@ linked_settings_path() {
 # The checks run even when there is nothing to write: settings.json may name
 # another file by now, one without the hooks. Resolve it before opening it, as
 # opening a FIFO blocks, then compare it with <original>, so that a save made
-# during the run is kept. agents_json_replace keeps the file's mode and refuses
-# a symlink or a non-file in its place.
+# during the run is kept. That comparison comes last before the write, to leave a
+# save as little time as possible to slip in between. agents_json_replace keeps
+# the file's mode and refuses a symlink or a non-file in its place.
 linked_publish_settings() {
-  local staged="$1" settings="$2" original="$3" unmerged
+  local staged="$1" settings="$2" original="$3" unmerged unchanged=false
   unmerged="its hooks were not merged. The links are in place and the file was left as it is. "
   if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
     # A re-run finds links, not copied directories, so it would keep the
@@ -1246,6 +1271,7 @@ linked_publish_settings() {
   else
     unmerged+="Re-run install.sh --link."
   fi
+  if cmp -s "$staged" "$original"; then unchanged=true; fi
   { linked_settings_path && [[ "$LINKED_SETTINGS" == "$settings" ]]; } ||
     error "$SETTINGS_JSON stopped resolving to $settings while the links were written, so $unmerged"
   if [[ -f "$original" ]]; then
@@ -1253,7 +1279,7 @@ linked_publish_settings() {
   else
     [[ ! -e "$settings" ]]
   fi || error "$settings changed while the links were written, so $unmerged"
-  cmp -s "$staged" "$original" || agents_json_replace "$staged" "$settings" ||
+  [[ "$unchanged" == true ]] || agents_json_replace "$staged" "$settings" ||
     error "could not replace $settings, so $unmerged"
 }
 
