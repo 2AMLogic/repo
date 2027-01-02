@@ -963,28 +963,29 @@ if [[ -f "$LINKED_LIB" ]]; then
     else
         no "managed predicate extractable from both files" "installer=[${INS_MANAGED:0:80}] doc=[${DOC_MANAGED:0:80}]"
     fi
-    # covers ≡ the matcher lines of linked_hook_other_wired ($matcher → $m).
-    INS_COVERS="$(awk '/^linked_hook_other_wired\(\)/{f=1}
-        f && /\(\.matcher \/\/ ""\) as \$pattern/{g=1} g{print} g && /catch false\)\)/{exit}' "$INSTALL" \
-        | norm_l | sed 's/\$matcher/$m/g')"
-    DOC_COVERS="$(handoff_lift_def "$HANDOFF" covers | sed -e 's/^ *def covers(\$m): *//' -e 's/; *$//' | norm_l)"
+    # covers and foreign ≡ the defs of the same names in linked_hook_additions,
+    # the one place the installer decides which dispatchers a link wires: its
+    # --dry-run lists that decision and the real run merges it (repo#1642).
+    INS_ADDITIONS="$(sed -n '/^linked_hook_additions()/,/^}/p' "$INSTALL")"
+    INS_COVERS="$(handoff_lift_def <(printf '%s\n' "$INS_ADDITIONS") covers | norm_l)"
+    DOC_COVERS="$(handoff_lift_def "$HANDOFF" covers | norm_l)"
     if [[ -n "$INS_COVERS" && -n "$DOC_COVERS" ]]; then
         ok "matcher predicate extractable from both files"
-        assert_eq "the doc's per-event matcher is the installer's linked_hook_other_wired matcher" \
+        assert_eq "the doc's per-event matcher is the installer's covers" \
             "$INS_COVERS" "$DOC_COVERS"
     else
         no "matcher predicate extractable from both files" "installer=[${INS_COVERS:0:80}] doc=[${DOC_COVERS:0:80}]"
     fi
-    # foreign ≡ the command test of linked_hook_other_wired.
-    _ins_foreign="$(sed -n '/^linked_hook_other_wired()/,/^}/p' "$INSTALL" | grep 'and ((\.hooks // \[\])')"
-    INS_FOREIGN="${_ins_foreign#*and (}"; INS_FOREIGN="${INS_FOREIGN%))}"
-    DOC_FOREIGN="$(handoff_lift_def "$HANDOFF" foreign | sed -e 's/^ *def foreign(\$re): *//' -e 's/; *$//' | norm_l)"
+    INS_FOREIGN="$(handoff_lift_def <(printf '%s\n' "$INS_ADDITIONS") foreign | norm_l)"
+    DOC_FOREIGN="$(handoff_lift_def "$HANDOFF" foreign | norm_l)"
     if [[ -n "$INS_FOREIGN" && -n "$DOC_FOREIGN" ]]; then
         ok "foreign predicate extractable from both files"
         assert_eq "the doc's foreign predicate is the installer's" "$INS_FOREIGN" "$DOC_FOREIGN"
     else
         no "foreign predicate extractable from both files" "installer=[${INS_FOREIGN:0:80}] doc=[${DOC_FOREIGN:0:80}]"
     fi
+    assert_contains "...and the installer's decision is those two predicates, per wanted matcher" "$INS_ADDITIONS" \
+        'covers($want.matcher) and foreign($want.re)'
 else
     no "lib/linked-install.sh exists" "not found at $LINKED_LIB"
 fi

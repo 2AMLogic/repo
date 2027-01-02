@@ -731,76 +731,75 @@ linked_cmd() {
     "$quoted_path" "$1" "$(jq -nr --arg msg "$message" '$msg | @sh')"
 }
 
-# linked_hook_other_wired <settings> <hook-key> <regex> <matcher> [<dispatch-path> <cmd> <abs-spelling>] —
-# a DIFFERENT hook matching <regex> is wired under that key (another tool's
-# guard, a hand-wired handoff hook): coexistence, so we defer rather than double
-# up. The optional arguments name our own entries, recognized by the predicates
-# that remove them, so settings can be asked before the removal. Returns 1 when
-# there is no such hook and more than 1 when the lookup itself failed.
-linked_hook_other_wired() {
-  local settings="$1" key="$2" re="$3" matcher="$4"
-  [[ -f "$settings" ]] || return 1
-  jq -e --arg key "$key" --arg re "$re" --arg matcher "$matcher" \
-     --arg l "${5:-}" --arg c "${6:-}" --arg abs "${7:-}" "$LINKED_HOOK_JQ"'
-        def others: objects | .hooks = [.hooks[]? |
-          select((.command? | type) == "string" and ((is_ours($c; $l) or is_ours($abs)) | not))];
-        (.hooks[$key] // []) | any(.[]? | others;
-          (.matcher // "") as $pattern |
-          ($pattern == "" or $pattern == "*" or ($matcher | try test("^(" + $pattern + ")$") catch false))
-          and ((.hooks // []) | any(.[]?; ((.command // "") | test($re)))))
-      ' "$settings" >/dev/null 2>&1
-}
-
-# linked_guard_plan <previous-dispatch> — print the one guard decision a link
-# makes for settings.json and the Antigravity keys: "disabled" (policy), "other"
-# (another tool's guard already covers Bash) or "own" (wire the dispatcher).
-# linked_apply acts on it and --dry-run reports it, so the two cannot disagree.
-# It only reads the consumer's file and stages no copy: settings.json can hold
-# secrets, and a preview must leave nothing behind even when it is cancelled.
-# Fails when the settings are not one JSON object or the lookup failed; no
-# decision is known then, so neither caller may go on.
-linked_guard_plan() {
-  local cmd="" abs="" rc=0
-  if [[ -e "$SETTINGS_JSON" || -L "$SETTINGS_JSON" ]]; then
-    [[ -f "$SETTINGS_JSON" ]] || return 1
-    jq -se 'length == 1 and (.[0] | type == "object")' "$SETTINGS_JSON" >/dev/null 2>&1 || return 1
-  fi
-  if [[ "$GUARD_POLICY" == disabled ]]; then echo disabled; return 0; fi
+# linked_hook_additions <settings> <previous-dispatch> — print the dispatchers a
+# link adds to <settings>, in wiring order, as one JSON array of {key, matcher,
+# command}. <settings> is the staged file, after the entries the link replaces
+# were removed from it: what is still wired there is what decides.
+#
+# Coexistence: a matcher is left to a DIFFERENT hook already wired for it
+# (another tool's guard, a hand-wired handoff hook). Fails when an entry the
+# link replaces is still there (the previous channel's dispatcher or, when a
+# copy install is being converted, the copied hook in any of its spellings): a
+# malformed neighbour can defeat the removal, and adding a dispatcher beside
+# the entry it replaces would run the hook twice.
+linked_hook_additions() {
+  local settings="$1" previous="$2" guard=false copy='{}'
+  if [[ "$GUARD_POLICY" != disabled ]]; then guard=true; fi
   if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
-    cmd="$HOOK_CMD"
-    abs="$TARGET/$HOOK_INSTALL_REL"
+    copy="$(jq -nc '{PreToolUse: $ARGS.positional[0:2], SessionStart: $ARGS.positional[2:4]}' --args \
+      "$HOOK_CMD" "$TARGET/$HOOK_INSTALL_REL" "$SESSIONSTART_HOOK_CMD" "$TARGET/$SESSIONSTART_HOOK_INSTALL_REL")"
   fi
-  linked_hook_other_wired "$SETTINGS_JSON" PreToolUse 'guard-destructive\.sh' Bash "$1" "$cmd" "$abs" || rc=$?
-  case "$rc" in
-    0) echo other ;;
-    1) echo own ;;
-    *) return 1 ;;
-  esac
+  jq -c --arg previous "$previous" --argjson guard "$guard" --argjson copy "$copy" \
+     --arg guard_cmd "$(linked_cmd PreToolUse "the destructive-command guard")" \
+     --arg handoff_cmd "$(linked_cmd SessionStart "the session-start handoff hook")" \
+     "$LINKED_HOOK_JQ"'
+        def covers($m): (.matcher // "") as $pattern |
+          ($pattern == "" or $pattern == "*" or ($m | try test("^(" + $pattern + ")$") catch false));
+        def foreign($re): (.hooks // []) | any(.[]?; ((.command // "") | test($re)));
+        def replaced($key): . as $hook | try (linked_dispatch($previous) or
+          any(($copy[$key] // [])[]; . as $c | $hook | is_ours($c))) catch false;
+        def left($key): any((.hooks[$key]? // [])[]? | (.hooks? // [])[]?; replaced($key));
+        . as $settings
+        | if left("PreToolUse") or left("SessionStart")
+          then error("an entry this link replaces could not be removed") else . end
+        | [ (if $guard then {key: "PreToolUse", matcher: "Bash", re: "guard-destructive\\.sh", command: $guard_cmd} else empty end),
+            ($ARGS.positional[] | {key: "SessionStart", matcher: ., re: "session-start-handoff\\.sh", command: $handoff_cmd}) ]
+        | map(. as $want
+            | select((try (($settings.hooks[$want.key] // [])
+                           | any(.[]?; covers($want.matcher) and foreign($want.re)))
+                      catch false) | not)
+            | del(.re))
+      ' "$settings" --args "${SESSIONSTART_SOURCES[@]}"
 }
 
-# linked_add_hook <settings> <hook-key> <matcher> <cmd> — the same
-# temp-file-and-mv JSON merge the copy-mode wiring uses: append to an existing
-# matcher block, else create one; never clobber anything else in the file.
-# Returns 1 (having warned) when the file could not be updated.
-linked_add_hook() {
-  local settings="$1" key="$2" matcher="$3" cmd="$4" tmp
-  tmp="$(mktemp)"
-  if jq --arg key "$key" --arg m "$matcher" --arg c "$cmd" '
-        .hooks //= {} | .hooks[$key] //= [] |
-        if (.hooks[$key] | any(.[]?; .matcher == $m))
-        then .hooks[$key] |= map(
-          if .matcher == $m
-          then .hooks = ((.hooks // []) + [{type: "command", command: $c}])
-          else . end)
-        else .hooks[$key] += [{matcher: $m, hooks: [{type: "command", command: $c}]}]
-        end
-      ' "$settings" >"$tmp"; then
-    mv "$tmp" "$settings" || { rm -f "$tmp"; return 1; }
-    return 0
-  fi
-  rm -f "$tmp"
-  warning "Failed to update $settings — left unchanged"
-  return 1
+# linked_additions_matchers <additions> <hook-key> — the matchers the list wires
+# under that key, space-separated; empty when it wires none.
+linked_additions_matchers() {
+  jq -r --arg key "$2" '[.[] | select(.key == $key) | .matcher] | join(" ")' <<<"$1"
+}
+
+# linked_merge_hooks <additions> — settings on stdin, the same settings with the
+# whole list merged on stdout: each command is appended to its existing matcher
+# block, else the block is created; nothing else in the file is touched. Fails
+# on settings whose hooks are not matcher lists.
+linked_merge_hooks() {
+  jq --argjson additions "$1" '
+        reduce $additions[] as $add (.;
+          .hooks //= {} | .hooks[$add.key] //= [] |
+          if (.hooks[$add.key] | any(.[]?; .matcher == $add.matcher))
+          then .hooks[$add.key] |= map(
+            if .matcher == $add.matcher
+            then .hooks = ((.hooks // []) + [{type: "command", command: $add.command}])
+            else . end)
+          else .hooks[$add.key] += [{matcher: $add.matcher, hooks: [{type: "command", command: $add.command}]}]
+          end)
+      '
+}
+
+# linked_stage_settings points TMPDIR at the directory its caller cleans up.
+# Give mktemp the full template because bare mktemp can ignore TMPDIR on macOS.
+linked_settings_tmp() {
+  mktemp "${TMPDIR:-/tmp}/repo-settings.XXXXXX"
 }
 
 # linked_unwire_settings <settings> <dispatch-path> — remove every entry that
@@ -816,7 +815,7 @@ linked_unwire_settings() {
       ' "$settings" >/dev/null 2>&1; then
     return 0
   fi
-  tmp="$(mktemp)"
+  tmp="$(linked_settings_tmp)" || return 1
   if jq --arg l "$l" "$LINKED_HOOK_JQ"'
         def ours: linked_dispatch($l);
         def strip: [ .[] | if ((.hooks // []) | any(.[]?; ours))
@@ -851,7 +850,7 @@ settings_strip_copy_hook() {
       ' "$settings" >/dev/null 2>&1; then
     return 0
   fi
-  tmp="$(mktemp)"
+  tmp="$(linked_settings_tmp)" || return 1
   if jq --arg key "$key" --arg c "$c" --arg abs "$abs" "$GUARD_IS_OURS_JQ"'
         .hooks[$key] |= [ .[]
           | if ((.hooks // []) | any(.[]?; is_ours($c) or is_ours($abs)))
@@ -871,13 +870,59 @@ settings_strip_copy_hook() {
   return 0
 }
 
+# linked_stage_settings <staged> <previous-dispatch> — build in <staged> the
+# settings.json this link publishes: the consumer's file, without the entries
+# the link replaces, with the dispatchers it adds. linked_apply publishes the
+# result and --dry-run reports it, so the preview cannot disagree with the run.
+# Sets LINKED_ADDITIONS (see linked_hook_additions) and LINKED_UNWIRED (true
+# when entries were removed). Exits through error() on settings a link cannot
+# edit; the consumer's own file is only ever read here.
+LINKED_ADDITIONS='[]'
+LINKED_UNWIRED=false
+linked_stage_settings() {
+  local staged="$1" previous="$2" merged
+  # Keep the removal helpers' mktemp files and the merge in the same private
+  # directory as the staged settings. link_mode owns cleanup even on a signal.
+  local -x TMPDIR="${staged%/*}"
+  local unusable="could not prepare the hooks in $SETTINGS_JSON. It must hold one JSON object whose hooks are lists of matcher blocks, each with a list of hook objects. Fix the file and re-run"
+  # Opening a FIFO or a device can block forever, so look before reading.
+  if [[ -f "$SETTINGS_JSON" ]]; then
+    # Keep mktemp's private, writable mode. A read-only copy makes mv prompt
+    # on a terminal, and the preview hides that prompt.
+    cat <"$SETTINGS_JSON" >"$staged" || error "could not read $SETTINGS_JSON"
+  elif [[ -e "$SETTINGS_JSON" || -L "$SETTINGS_JSON" ]]; then
+    error "$SETTINGS_JSON is not a regular file or a link to one"
+  else
+    echo '{}' >"$staged" || error "could not stage $SETTINGS_JSON"
+  fi
+  jq -se 'length == 1 and (.[0] | type == "object")' "$staged" >/dev/null || error "invalid settings in $SETTINGS_JSON"
+  linked_unwire_settings "$staged" "$previous" || error "$unusable"
+  if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
+    settings_strip_copy_hook "$staged" PreToolUse "$HOOK_CMD" "$TARGET/$HOOK_INSTALL_REL" "PreToolUse guard entry" || error "$unusable"
+    settings_strip_copy_hook "$staged" SessionStart "$SESSIONSTART_HOOK_CMD" "$TARGET/$SESSIONSTART_HOOK_INSTALL_REL" "SessionStart handoff entry" || error "$unusable"
+  fi
+  LINKED_UNWIRED=false
+  if [[ -f "$SETTINGS_JSON" ]] && ! cmp -s "$staged" "$SETTINGS_JSON"; then LINKED_UNWIRED=true; fi
+  LINKED_ADDITIONS="$(linked_hook_additions "$staged" "$previous")" || error "$unusable"
+  [[ "$LINKED_ADDITIONS" != '[]' ]] || return 0
+  merged="$(linked_settings_tmp)" || error "could not stage $SETTINGS_JSON"
+  linked_merge_hooks "$LINKED_ADDITIONS" <"$staged" >"$merged" || error "$unusable"
+  mv "$merged" "$staged" || error "$unusable"
+}
+
 # linked_foreign_files <abs-dir> <consumer-rel> — print every file under a
 # copied directory that Repo Skills did not ship (L3). Payload names come from
 # the same enumeration the host install stages, plus this tool's own
 # bookkeeping and runtime output; a consumer-local command, a hook, or any
 # other file is foreign: a link would hide it, so it must be moved out first.
 linked_foreign_files() {
-  local dir="$1" rel="$2" f
+  local dir="$1" rel="$2" f tree_rel
+  local -a payload_paths=()
+  if [[ "$rel" == .claude/skills/repo ]]; then
+    while IFS=$'\t' read -r _ tree_rel _; do
+      payload_paths+=("$tree_rel")
+    done < <(linked_payload_specs)
+  fi
   (cd "$dir" && find . -mindepth 1 -print0) | while IFS= read -r -d '' f; do
     f="${f#./}"
     if [[ -d "$dir/$f" && ! -L "$dir/$f" ]]; then
@@ -894,8 +939,12 @@ linked_foreign_files() {
         .claude/commands/repo)
           [[ "$f" != */* && "$f" == *.md && -f "$SOURCE_ROOT/commands/repo/$f" ]] && continue ;;
         .claude/skills/repo)
+          # Match the full destination. The host's hooks/dispatch.sh is outside the skill.
+          for tree_rel in "${payload_paths[@]}"; do
+            [[ "$tree_rel" == "skills/repo/$f" ]] && continue 2
+          done
           case "$f" in
-            SKILL.md|hooks/guard-destructive.sh|hooks/session-start-handoff.sh|hooks/guard-agy-bridge.sh|hooks/agy-handoff.sh|scripts/repo-scrub-forks.sh|scripts/repo-org-policy.py|scripts/repo-optimize-ci.py|scripts/resync-installed.sh|install-metadata.json|.install-local.json|config.json|resync-ignore|logs/*) continue ;;
+            install-metadata.json|.install-local.json|config.json|resync-ignore|logs/*) continue ;;
             references/*.md)
               [[ "${f#references/}" != */* && -f "$SOURCE_ROOT/skills/repo/references/${f#references/}" ]] && continue ;;
           esac ;;
@@ -931,6 +980,9 @@ linked_scan_targets() {
     if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]] && ! codex_skill_is_managed "$p/SKILL.md"; then continue; fi
     if [[ -d "$p" ]]; then
       if [[ "$rel" == "$CODEX_SKILL_REL" && -f "$p/SKILL.md" ]] && ! codex_skill_is_managed "$p/SKILL.md"; then
+        if foreign="$(codex_skill_linked_parent "$p/SKILL.md")"; then
+          error "$rel is reached through the symlink ${foreign#"$TARGET"/}, so it belongs to wherever that points. Remove that link before linking the Codex surface, or pass --no-codex."
+        fi
         error "$rel/SKILL.md carries no Repo Skills marker. Move or rename that skill before linking the Codex surface, or pass --no-codex."
       fi
       LINKED_COPY_DIRS+=("$p")
@@ -1077,41 +1129,29 @@ linked_warn_gitignored_links() {
   return 0
 }
 
-# Prepare settings before replacing any payload. Publish them once the links exist.
+# linked_merge_agents_hooks <guard-matchers> — the linked Antigravity wiring, or
+# its preview under --dry-run. The guard key follows the decision made for the
+# staged settings.json: it is wired when that file gets our PreToolUse
+# dispatcher, and dropped on --no-guard or beside another tool's guard.
+linked_merge_agents_hooks() {
+  local want_guard=false
+  if [[ -n "$1" ]]; then want_guard=true; fi
+  merge_agents_hooks_json true "$want_guard" shareable \
+    "$(linked_cmd agy:PreToolUse "the destructive-command guard")" \
+    "$(linked_cmd agy:HandoffPointer "the session-start handoff hook")"
+}
+
+# linked_apply <staged-settings> <guard-matchers> — publish the prepared
+# settings once the links exist.
 linked_apply() {
-  local previous_dispatch="$1" rel sub p d m guard_plan guard_cmd handoff_cmd meta_tmp staged
-  local agy_guard=false agy_discovery=false LINKED_MANIFEST_OWNED=false
-  guard_plan="$(linked_guard_plan "$previous_dispatch")" || error "invalid settings in $SETTINGS_JSON"
+  local staged="$1" guard_matchers="$2" rel sub p d meta_tmp
+  local agy_discovery=false LINKED_MANIFEST_OWNED=false
   if [[ "$CODEX" == true ]] && linked_agents_manifest_owned "$TARGET"; then
     LINKED_MANIFEST_OWNED=true
   fi
-  mkdir -p "$TARGET/.claude"
-  staged="$(mktemp "$TARGET/.claude/.settings.XXXXXX")"
-  trap "rm -f -- $(printf '%q' "$staged")" EXIT
-  if [[ -e "$SETTINGS_JSON" || -L "$SETTINGS_JSON" ]]; then
-    cp -p -- "$SETTINGS_JSON" "$staged"
-  else
-    echo '{}' >"$staged"
-  fi
-  jq -se 'length == 1 and (.[0] | type == "object")' "$staged" >/dev/null || error "invalid settings in $SETTINGS_JSON"
-  linked_unwire_settings "$staged" "$previous_dispatch"
-  if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
-    settings_strip_copy_hook "$staged" PreToolUse "$HOOK_CMD" "$TARGET/$HOOK_INSTALL_REL" "PreToolUse guard entry"
-    settings_strip_copy_hook "$staged" SessionStart "$SESSIONSTART_HOOK_CMD" "$TARGET/$SESSIONSTART_HOOK_INSTALL_REL" "SessionStart handoff entry"
-  fi
-  guard_cmd="$(linked_cmd PreToolUse "the destructive-command guard")"
-  handoff_cmd="$(linked_cmd SessionStart "the session-start handoff hook")"
-  if [[ "$guard_plan" == other ]]; then
+  if [[ -z "$guard_matchers" && "$GUARD_POLICY" != disabled ]]; then
     info "A destructive-command guard is already wired — deferring to it"
-  elif [[ "$guard_plan" == own ]]; then
-    agy_guard=true
-    linked_add_hook "$staged" PreToolUse Bash "$guard_cmd" || error "could not prepare the PreToolUse hook in $SETTINGS_JSON"
   fi
-  for m in "${SESSIONSTART_SOURCES[@]}"; do
-    if ! linked_hook_other_wired "$staged" SessionStart 'session-start-handoff\.sh' "$m"; then
-      linked_add_hook "$staged" SessionStart "$m" "$handoff_cmd" || error "could not prepare the SessionStart hook in $SETTINGS_JSON"
-    fi
-  done
   if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then linked_migrate_copy_state; fi
   for d in ${LINKED_COPY_DIRS[@]+"${LINKED_COPY_DIRS[@]}"}; do
     rm -rf -- "$d"
@@ -1135,8 +1175,6 @@ linked_apply() {
     success "Linked $rel -> $LINK_ROOT/repo/$LINK_CHANNEL/$sub"
   done < <(linked_link_specs)
   if ! cmp -s "$staged" "$SETTINGS_JSON"; then mv -f -- "$staged" "$SETTINGS_JSON"; fi
-  rm -f -- "$staged"
-  trap - EXIT
   if [[ "$CODEX" == true ]] && linked_agents_manifest "$TARGET" true; then
     warn_gitignored_payload "$TARGET" "$TARGET/$LINKED_AGENTS_MANIFEST_REL"
     if ! git -C "$TARGET" check-ignore -q "$LINKED_AGENTS_MANIFEST_REL" 2>/dev/null; then
@@ -1165,9 +1203,7 @@ linked_apply() {
     # Antigravity: apply the same resolved guard policy to the owned
     # .agents/hooks.json entries (adds, or drops on --no-guard / deferral).
     remove_agents_local_ignore "$TARGET"
-    merge_agents_hooks_json true "$agy_guard" shareable \
-      "$(linked_cmd agy:PreToolUse "the destructive-command guard")" \
-      "$(linked_cmd agy:HandoffPointer "the session-start handoff hook")"
+    linked_merge_agents_hooks "$guard_matchers"
     linked_write_agents_md_block "$agy_discovery"
   else
     clear_agents_wiring
@@ -1248,27 +1284,59 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     error "both copy and linked config paths exist. Merge the two by hand at .repo/config.json before linking."
   fi
 
+  # A preview stages outside the consumer. For a real link, stay on the
+  # destination filesystem so publishing settings takes a single rename.
+  local stage_parent="${TMPDIR:-/tmp}" stage_dir staged guard_matchers
+  if [[ "$DRY_RUN" != true ]]; then
+    confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
+    stage_parent="$TARGET/.claude"
+    mkdir -p "$stage_parent"
+  fi
+  stage_dir="$(mktemp -d "$stage_parent/.settings.XXXXXX")" || error "could not create a scratch directory for linked settings"
+  trap "rm -rf -- $(printf '%q' "$stage_dir")" EXIT
+  staged="$(mktemp "$stage_dir/settings.XXXXXX")" || error "could not stage $SETTINGS_JSON"
+
   if [[ "$DRY_RUN" == true ]]; then
-    local guard_plan agy_guard=false
-    if ! guard_plan="$(linked_guard_plan "$previous_dispatch")"; then
-      warning "Cannot read the hooks in $SETTINGS_JSON: expected a regular file holding one JSON object. The link would stop here and change nothing, so there is no plan to show. Fix the file, then preview again."
+    local dry_plan
+    if ! dry_plan="$(linked_stage_settings "$staged" "$previous_dispatch" >/dev/null 2>&1 &&
+                     printf '%s\n' "$LINKED_UNWIRED" "$LINKED_ADDITIONS")"; then
+      warning "The hooks cannot be merged into $SETTINGS_JSON: it must be a regular file holding one JSON object whose hooks are lists of matcher blocks, each with a list of hook objects. The real run stops there and writes nothing. Fix the file, then preview again."
       exit 0
     fi
+    { IFS= read -r LINKED_UNWIRED; IFS= read -r LINKED_ADDITIONS; } <<<"$dry_plan"
+  else
+    linked_stage_settings "$staged" "$previous_dispatch"
+  fi
+  # Only a successful empty lookup lets us drop the Antigravity guard.
+  guard_matchers="$(linked_additions_matchers "$LINKED_ADDITIONS" PreToolUse)" || error "could not determine the linked PreToolUse matchers"
+
+  if [[ "$DRY_RUN" == true ]]; then
+    local dry_handoff dry_source
+    dry_handoff="$(linked_additions_matchers "$LINKED_ADDITIONS" SessionStart)"
     echo "Would write:"
     while IFS=$'\t' read -r rel sub; do
       if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]]; then continue; fi
       echo "  $TARGET/$rel -> $LINK_ROOT/repo/$LINK_CHANNEL/$sub"
     done < <(linked_link_specs)
     echo "  $TARGET/.repo/install-metadata.json (mode: linked, channel: $LINK_CHANNEL, min_version: $LINKED_MIN_VERSION)"
-    if [[ "$guard_plan" == disabled ]]; then
+    if [[ "$LINKED_UNWIRED" == true ]]; then
+      echo "  $TARGET/.claude/settings.json (remove the hook entries of the previous Repo Skills install; only the dispatchers listed below are wired again)"
+    fi
+    if [[ "$GUARD_POLICY" == disabled ]]; then
       echo "  (guard policy: disabled via $GUARD_POLICY_REASON — no PreToolUse dispatcher; install-metadata.json records \"guardHook\": \"disabled\")"
-    elif [[ "$guard_plan" == other ]]; then
+    elif [[ -z "$guard_matchers" ]]; then
       echo "  (guard policy: auto — another destructive-command guard is already wired; no linked dispatcher added)"
     else
-      agy_guard=true
-      echo "  $TARGET/.claude/settings.json (merge PreToolUse→Bash fail-closed dispatcher; idempotent, coexistence-aware)"
+      echo "  $TARGET/.claude/settings.json (merge PreToolUse→$guard_matchers fail-closed dispatcher; idempotent, coexistence-aware)"
     fi
-    echo "  $TARGET/.claude/settings.json (merge SessionStart→${SESSIONSTART_SOURCES[*]} fail-closed dispatcher; idempotent, coexistence-aware)"
+    if [[ -n "$dry_handoff" ]]; then
+      echo "  $TARGET/.claude/settings.json (merge SessionStart→$dry_handoff fail-closed dispatcher; idempotent, coexistence-aware)"
+    fi
+    for dry_source in "${SESSIONSTART_SOURCES[@]}"; do
+      if [[ " $dry_handoff " != *" $dry_source "* ]]; then
+        echo "  (SessionStart→$dry_source: another session-start handoff hook is already wired; no linked dispatcher added)"
+      fi
+    done
     if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
       echo "  (switching copy → linked: removes the copied .claude/commands/repo/, .claude/skills/repo/, $CODEX_SKILL_REL/ and the managed $CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX*/ directories and their copy-mode settings.json entries; moves config.json and logs/ to .repo/)"
     fi
@@ -1280,9 +1348,7 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     if [[ "$CODEX" == true ]]; then
       linked_agents_manifest "$TARGET" true true || true
       remove_agents_local_ignore "$TARGET" true
-      merge_agents_hooks_json true "$agy_guard" shareable \
-        "$(linked_cmd agy:PreToolUse "the destructive-command guard")" \
-        "$(linked_cmd agy:HandoffPointer "the session-start handoff hook")"
+      linked_merge_agents_hooks "$guard_matchers"
       if agents_pointer_visible "$CODEX_SKILL_REL"; then
         echo "  $TARGET/AGENTS.md (marker-bounded REPO-SKILLS block; states no version)"
       else
@@ -1297,8 +1363,7 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     exit 0
   fi
 
-  confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
-  linked_apply "$previous_dispatch"
+  linked_apply "$staged" "$guard_matchers"
   echo ""
   success "Repo Skills linked: $TARGET -> $LINK_ROOT/repo/$LINK_CHANNEL (v$LINKED_MIN_VERSION). Commit the symlinks and .repo/install-metadata.json. Try /repo:help in Claude Code."
   exit 0
@@ -1766,6 +1831,16 @@ existing_guard_wired() {
       ' "$settings" >/dev/null 2>&1
 }
 
+# Resolve once per copy-mode preview or install. GUARD_POLICY distinguishes
+# a persistent opt-out (repo#557) from deferral to another tool's guard.
+resolve_copy_guard() {
+  if [[ "$GUARD_POLICY" == disabled ]] || existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then
+    GUARD_HOOK_INSTALLED=false
+  else
+    GUARD_HOOK_INSTALLED=true
+  fi
+}
+
 GUARD_POLICY=auto
 GUARD_POLICY_REASON=""
 if [[ "$NO_GUARD" == true ]]; then
@@ -1830,6 +1905,7 @@ fi
 echo ""
 
 if [[ "$DRY_RUN" == true ]]; then
+  resolve_copy_guard
   [[ "$DEV" == true ]] && echo "Dev mode: files below are symlinks into $SOURCE_ROOT"
   echo "Template identity: {{REPO_OWNER}}=$REPO_OWNER {{REPO_NAME}}=$REPO_NAME"
   echo "Would write:"
@@ -1840,15 +1916,15 @@ if [[ "$DRY_RUN" == true ]]; then
   echo "  $TARGET/.claude/skills/repo/SKILL.md"
   echo "  $TARGET/.claude/skills/repo/install-metadata.json"
   echo "  $TARGET/.claude/skills/repo/.install-local.json (machine-local, gitignored)"
-  if [[ "$GUARD_POLICY" == disabled ]]; then
-    echo "  (guard policy: disabled via $GUARD_POLICY_REASON — guard-destructive.sh NOT copied or wired;"
-    echo "   install-metadata.json would record \"guardHook\": \"disabled\")"
-  elif existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then
-    echo "  (guard policy: auto — another destructive-command guard is already wired; guard-destructive.sh skipped)"
-  else
+  if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
     echo "  $TARGET/.claude/skills/repo/hooks/guard-destructive.sh"
     [[ "$GUARD_ENGINE_BIN" == true ]] \
       && echo "  $TARGET/$GUARD_ENGINE_BIN_REL (loom-guard $LOOM_GUARD_VERSION, verified against SHA256SUMS; gitignored)"
+  elif [[ "$GUARD_POLICY" == disabled ]]; then
+    echo "  (guard policy: disabled via $GUARD_POLICY_REASON — guard-destructive.sh NOT copied or wired;"
+    echo "   install-metadata.json would record \"guardHook\": \"disabled\")"
+  else
+    echo "  (guard policy: auto — another destructive-command guard is already wired; guard-destructive.sh skipped)"
   fi
   echo "  $TARGET/.claude/skills/repo/hooks/session-start-handoff.sh"
   echo "  $TARGET/.claude/skills/repo/hooks/guard-agy-bridge.sh"
@@ -1863,8 +1939,8 @@ if [[ "$DRY_RUN" == true ]]; then
   echo "  $TARGET/.claude/skills/repo/scripts/repo-org-policy.py"
   echo "  $TARGET/.claude/skills/repo/scripts/repo-optimize-ci.py"
   echo "  $TARGET/.claude/skills/repo/scripts/resync-installed.sh"
-  [[ "$GUARD_POLICY" == disabled ]] \
-    || echo "  $TARGET/.claude/settings.json (merge PreToolUse→Bash guard hook; idempotent, coexistence-aware)"
+  [[ "$GUARD_HOOK_INSTALLED" == true ]] \
+    && echo "  $TARGET/.claude/settings.json (merge PreToolUse→Bash guard hook; idempotent, coexistence-aware)"
   echo "  $TARGET/.claude/settings.json (merge SessionStart→${SESSIONSTART_SOURCES[*]} handoff-note hook; idempotent, coexistence-aware)"
   while IFS= read -r cmd; do
     echo "  $TARGET/.claude/commands/repo/$cmd.md"
@@ -1894,11 +1970,7 @@ if [[ "$DRY_RUN" == true ]]; then
         echo "  $TARGET/$_cmd_rel/SKILL.md"
       fi
     done <<<"$COMMANDS"
-    # GUARD_HOOK_INSTALLED is assigned only after this dry-run block exits, so
-    # re-derive it here with the same predicate (policy, then coexistence).
-    _dry_guard=true
-    if [[ "$GUARD_POLICY" == disabled ]] || existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then _dry_guard=false; fi
-    configure_copy_agents_hooks "$_dry_guard"
+    configure_copy_agents_hooks "$GUARD_HOOK_INSTALLED"
     codex_migrate_unpinned_references "$TARGET" true report_legacy_reference
   fi
   if [[ "$CODEX_MANAGED" != true ]]; then
@@ -1994,6 +2066,12 @@ done <<<"$_retired_output"
 # once, because it is the first install" would make the pin mean something
 # different on install than it means on resync, and a pin whose meaning depends
 # on which writer ran is the bug this list exists to fix (repo#511).
+#
+# The MODE of a pinned destination is the consumer's too (repo#1646): a payload
+# that must be executable passes `=rwx`, and install_file() sets the execute bit
+# itself, below the pin check, so no caller can chmod a path it just reported as
+# left alone. render+copy drops that bit, hence the re-set; on a dev symlink the
+# chmod follows the link to a source that already carries it.
 INSTALL_FILE_SKIPPED=false
 INSTALL_FILE_LINK_NOTED=false
 # Keep the old link usable until its replacement has been fully prepared.
@@ -2012,7 +2090,7 @@ replace_payload_link() (  # <source-abs> <dest-abs> <label> [mode]
   esac || error "could not replace the symlink $3 with a rendered copy"
 )
 
-install_file() {  # <source-abs> <dest-abs> <label> [mode for a staged replacement]
+install_file() {  # <source-abs> <dest-abs> <label> [=rwx for an executable payload]
   local rel="${2#"$TARGET"/}" _d
   INSTALL_FILE_SKIPPED=false
   # Copy mode must never write THROUGH a link: a symlinked parent between the
@@ -2046,6 +2124,9 @@ install_file() {  # <source-abs> <dest-abs> <label> [mode for a staged replaceme
   else
     render <"$1" >"$2"
     assert_no_placeholders "$2" "$3"
+  fi
+  if [[ "${4:-}" == "=rwx" ]]; then
+    chmod +x "$2" 2>/dev/null || true
   fi
 }
 
@@ -2244,22 +2325,9 @@ merge_settings_sessionstart_hook() {
   fi
 }
 
-# Decide, up front, whether hooks/repo/guard-destructive.sh is even going to be
-# copied. Computed here — ahead of both the metadata write (step 3) and the
-# actual copy (step 3b) — so the SAME boolean lands in install-metadata.json
-# for resync-installed.sh to respect on every later refresh (repo#490): a
-# target where another guard is already wired must never receive a copy of a
-# script nothing will ever run.
-#
-# An explicit opt-out (GUARD_POLICY=disabled, repo#557) short-circuits this to
-# false before the coexistence check is even consulted.
-if [[ "$GUARD_POLICY" == disabled ]]; then
-  GUARD_HOOK_INSTALLED=false
-elif existing_guard_wired "$SETTINGS_JSON" "$HOOK_CMD"; then
-  GUARD_HOOK_INSTALLED=false
-else
-  GUARD_HOOK_INSTALLED=true
-fi
+# Decide after any linked-to-copy switch and before recording the copy
+# decision in install-metadata.json for resync-installed.sh (repo#490).
+resolve_copy_guard
 
 # Report an unsatisfied explicit binary request after completing the Bash install.
 GUARD_ENGINE_STATUS=0
@@ -2409,9 +2477,8 @@ fi
 # 3b. Destructive-command guard hook + settings.json wiring.
 # Colocated under the skill's own directory so uninstall's `rm -rf
 # .claude/skills/repo` removes the script for free; only the settings.json entry
-# needs explicit removal. render+copy drops the exec bit (the hook has no
-# template placeholders, so assert_no_placeholders passes), so re-set it; in dev
-# mode install_file symlinks and the chmod is a harmless no-op on the source.
+# needs explicit removal. `=rwx` has install_file() leave the copy executable
+# (the hook has no template placeholders, so assert_no_placeholders passes).
 #
 # Copying is gated on GUARD_HOOK_INSTALLED (computed above, before the metadata
 # write): when another guard is already wired, nothing in the target would ever
@@ -2422,7 +2489,6 @@ mkdir -p "$TARGET/.claude/skills/repo/hooks"
 if [[ "$GUARD_HOOK_INSTALLED" == true ]]; then
   install_file "$SOURCE_ROOT/hooks/repo/guard-destructive.sh" \
     "$TARGET/.claude/skills/repo/hooks/guard-destructive.sh" "hooks/repo/guard-destructive.sh" =rwx
-  chmod +x "$TARGET/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null || true
   success_installed ".claude/skills/repo/hooks/guard-destructive.sh"
   merge_settings_hook
   if [[ "$GUARD_ENGINE_BIN" == true ]]; then
@@ -2458,54 +2524,47 @@ else
 fi
 
 # 3c. SessionStart handoff hook + settings.json wiring. Same colocation and
-# chmod rationale as the guard above. Wired unconditionally, like the guard:
+# `=rwx` rationale as the guard above. Wired unconditionally, like the guard:
 # both the script and its settings entry live entirely inside the target repo,
 # so there is nothing to gate behind a confirm and behaviour is identical with
 # and without --yes.
 for hook_rel in "$SESSIONSTART_HOOK_INSTALL_REL" "$AGY_BRIDGE_INSTALL_REL" "$AGY_HANDOFF_INSTALL_REL"; do
   hook_src="hooks/repo/${hook_rel##*/}"
   install_file "$SOURCE_ROOT/$hook_src" "$TARGET/$hook_rel" "$hook_src" =rwx
-  if [[ "$INSTALL_FILE_SKIPPED" != true ]]; then
-    chmod +x "$TARGET/$hook_rel" 2>/dev/null || true
-    success_installed "$hook_rel"
-  fi
+  success_installed "$hook_rel"
 done
 merge_settings_sessionstart_hook
 
 mkdir -p "$TARGET/.claude/skills/repo/scripts"
 
 # 3d-2. Fork-network sweep script for /repo:scrub --forks. Same colocation +
-# chmod rationale as the hooks above: SKILL.md, README.md, and
+# `=rwx` rationale as the hooks above: SKILL.md, README.md, and
 # commands/repo/scrub.md all document it as installed to
 # .claude/skills/repo/scripts/, so it must actually ship there (repo#298).
 install_file "$SOURCE_ROOT/scripts/repo/repo-scrub-forks.sh" \
   "$TARGET/.claude/skills/repo/scripts/repo-scrub-forks.sh" "scripts/repo/repo-scrub-forks.sh" =rwx
-chmod +x "$TARGET/.claude/skills/repo/scripts/repo-scrub-forks.sh" 2>/dev/null || true
 success_installed ".claude/skills/repo/scripts/repo-scrub-forks.sh"
 
 # Organization-policy deployment runs from a client without a source checkout.
 install_file "$SOURCE_ROOT/scripts/repo/repo-org-policy.py" \
   "$TARGET/.claude/skills/repo/scripts/repo-org-policy.py" "scripts/repo/repo-org-policy.py" =rwx
-chmod +x "$TARGET/.claude/skills/repo/scripts/repo-org-policy.py" 2>/dev/null || true
 success_installed ".claude/skills/repo/scripts/repo-org-policy.py"
 
 # /repo:optimize-ci's deterministic half (workflow parsing, required-check
-# lookup, run-history evidence). Same colocation + chmod rationale as the
+# lookup, run-history evidence). Same colocation + `=rwx` rationale as the
 # helpers above: the command file invokes it from .claude/skills/repo/scripts/.
 install_file "$SOURCE_ROOT/scripts/repo/repo-optimize-ci.py" \
   "$TARGET/.claude/skills/repo/scripts/repo-optimize-ci.py" "scripts/repo/repo-optimize-ci.py" =rwx
-chmod +x "$TARGET/.claude/skills/repo/scripts/repo-optimize-ci.py" 2>/dev/null || true
 success_installed ".claude/skills/repo/scripts/repo-optimize-ci.py"
 
 # 3e. Consumer-side resync script — requirement C7 of INSTALLER-CONTRACT.md.
-# Same colocation + chmod rationale as the scripts above. This is what lets a
+# Same colocation + `=rwx` rationale as the scripts above. This is what lets a
 # consumer repo (or a fleet-wide driver such as 2am/scripts/fleet-resync.sh)
 # refresh the copied surfaces non-destructively without a full installer
 # invocation driven from outside. Installing it is what makes the consumer
 # self-sufficient, so it ships on every install, dev mode included.
 install_file "$SOURCE_ROOT/scripts/repo/resync-installed.sh" \
   "$TARGET/.claude/skills/repo/scripts/resync-installed.sh" "scripts/repo/resync-installed.sh" =rwx
-chmod +x "$TARGET/.claude/skills/repo/scripts/resync-installed.sh" 2>/dev/null || true
 success_installed ".claude/skills/repo/scripts/resync-installed.sh"
 
 # 3f. Codex-side skill surface (.agents/skills/repo/). Codex CLI discovers
@@ -2539,6 +2598,12 @@ if [[ "$CODEX" == true ]]; then
 fi
 if [[ "$CODEX" != true ]]; then
   info "Skipping the Codex skill surface at $CODEX_SKILL_REL/ (--no-codex)"
+elif _codex_link="$(codex_skill_linked_parent "$CODEX_SKILL_MD")" && codex_target_is_foreign; then
+  # Its marker, if it has one, is another checkout's (lib/codex-skill.sh, repo#1692).
+  warning "$CODEX_SKILL_REL is reached through the symlink ${_codex_link#"$TARGET"/}, so it belongs to"
+  warning "wherever that points. Leaving it and everything beside it untouched — the Claude Code"
+  warning "surface installed normally. Replace the link with a real directory and re-run to"
+  warning "install the Codex surface here too, or pass --no-codex to silence this."
 elif codex_target_is_foreign; then
   warning "$CODEX_SKILL_REL/SKILL.md exists but carries no Repo Skills marker, so it is"
   warning "someone else's skill sharing the name 'repo'. Leaving it and everything beside"
@@ -2643,6 +2708,36 @@ fi
 # gitignored destination, normal end) so the warning fires on every one.
 resync_ignore_warn_dead_pins
 
+# Keep the working copy and both helpers' backups together. The subshell
+# cleans them up and restores TMPDIR before confirmation or any real edit.
+preview_shell_wrappers() (  # <rcfile> <shell> <flags>
+  local rc="$1" shell="$2" flags="$3" dir before after
+  preview_error() { warning "shell wrapper: could not prepare a preview: $*"; exit 1; }
+
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/repo-skills-preview.XXXXXX")" \
+    || preview_error "could not create a temporary directory"
+  trap 'rm -rf -- "$dir" || exit 1' EXIT
+  export TMPDIR="$dir"
+  after="$dir/rc"
+  if [[ -f "$rc" ]]; then
+    cp "$rc" "$after" || preview_error "could not copy $rc"
+    # A read-only copy would make the helper's mv prompt before the diff.
+    chmod u+rw "$after" || preview_error "could not make the preview copy writable"
+  fi
+
+  # Claude creates a missing rc and backs up the original (possibly empty)
+  # contents. Save that path before Codex replaces SHELL_WRAPPER_BACKUP.
+  shell_wrapper_install "$after" "$flags" || preview_error "$SHELL_WRAPPER_ERROR"
+  before="$SHELL_WRAPPER_BACKUP"
+  shell_wrapper_install_codex "$after" || preview_error "$SHELL_WRAPPER_ERROR"
+
+  echo ""
+  info "claude + codex shell wrappers ($shell) would change $rc:"
+  # diff returns 1 for pending changes. Any other failure must stop the edit.
+  { diff -u "$before" "$after" || [[ $? == 1 ]]; } | tail -n +3 \
+    || preview_error "could not show the diff for $rc"
+)
+
 # 3g. Optional shell `claude` wrapper — surfaces a pending /repo:handoff note
 # to the HUMAN before Claude starts (the SessionStart hook above is the half
 # Claude itself sees). This is the one thing install.sh writes outside the
@@ -2665,20 +2760,7 @@ else
     if ! shell_wrapper_plan "$SW_RC"; then
       warning "claude shell wrapper: $SHELL_WRAPPER_ERROR"
     else
-      SW_PREVIEW_BEFORE="$(mktemp)"
-      [[ -f "$SW_RC" ]] && cp "$SW_RC" "$SW_PREVIEW_BEFORE" || : >"$SW_PREVIEW_BEFORE"
-      SW_PREVIEW_AFTER="$(mktemp)"
-      cp "$SW_PREVIEW_BEFORE" "$SW_PREVIEW_AFTER"
-      if ! shell_wrapper_install "$SW_PREVIEW_AFTER" "$SHELL_WRAPPER_FLAGS" \
-        || ! shell_wrapper_install_codex "$SW_PREVIEW_AFTER"; then
-        warning "shell wrapper: could not prepare a preview: $SHELL_WRAPPER_ERROR"
-        rm -f "$SW_PREVIEW_BEFORE" "$SW_PREVIEW_AFTER"
-      else
-        echo ""
-        info "claude + codex shell wrappers ($SW_SHELL) would change $SW_RC:"
-        diff -u "$SW_PREVIEW_BEFORE" "$SW_PREVIEW_AFTER" | tail -n +3 || true
-        rm -f "$SW_PREVIEW_BEFORE" "$SW_PREVIEW_AFTER" "$SHELL_WRAPPER_BACKUP"
-
+      if preview_shell_wrappers "$SW_RC" "$SW_SHELL" "$SHELL_WRAPPER_FLAGS"; then
         SW_PROCEED=false
         if [[ "$SHELL_WRAPPER" == true ]]; then
           SW_PROCEED=true

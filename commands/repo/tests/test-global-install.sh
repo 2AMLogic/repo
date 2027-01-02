@@ -15,6 +15,9 @@
 #   - `--dry-run` writes nothing under $HOME, and nothing into the repository
 #     the installer is run from;
 #   - a second run changes nothing;
+#   - the plan lists the directories a run would create, and only the writes
+#     record them: a directory the user creates while the confirmation prompt
+#     is up is never claimed by the receipt, so uninstall leaves it;
 #   - skills and manifest entries the user already had are left alone, on
 #     install and on uninstall, and the home comes back as it was seeded;
 #   - moving the channel surfaces new commands with no re-run;
@@ -143,6 +146,41 @@ guninstall() {  # <home> [uninstall.sh args...] — output in G_OUT, status in G
     G_OUT="$(cd "$WORKSPACE" && HOME="$home" bash "$UNINSTALL_SH" --global "$@" 2>&1 </dev/null)"
     G_RC=$?
 }
+answered_install() {  # <home> <at-the-prompt> — install.sh --global without -y, on a
+    # pseudo-terminal (the confirmation prompt refuses a non-TTY stdin). The
+    # plan is listed before the prompt, so <at-the-prompt> runs at the one point
+    # a user can act on it; the prompt is then answered "y". Output in G_OUT,
+    # status in G_RC.
+    local home="$1" at_prompt="$2"
+    G_OUT="$(cd "$WORKSPACE" && python3 - "$at_prompt" "$WORKSPACE" env "HOME=$home" \
+        bash "$INSTALL_SH" --global --root "${G_ROOT:-$ROOT}" <<'PY' 2>&1
+import os, pty, select, subprocess, sys
+master, slave = pty.openpty()
+proc = subprocess.Popen(sys.argv[3:], cwd=sys.argv[2], stdin=slave, stdout=slave, stderr=slave)
+os.close(slave)
+out, answered = b"", False
+while True:
+    if not select.select([master], [], [], 120)[0]:
+        sys.stderr.write("answered_install: no output for 120s\n")
+        proc.kill()
+        break
+    try:
+        chunk = os.read(master, 65536)
+    except OSError:
+        break
+    if not chunk:
+        break
+    out += chunk
+    if b"Proceed?" in out and not answered:
+        answered = True
+        subprocess.check_call(["bash", "-c", sys.argv[1]])
+        os.write(master, b"y\n")
+sys.stdout.buffer.write(out)
+sys.exit(proc.wait())
+PY
+    )"
+    G_RC=$?
+}
 n_repo_skills() {  # <codex-skills-dir> — how many of its entries are the umbrella or a per-command skill
     local n=0 d
     for d in "$1"/repo*; do
@@ -155,6 +193,9 @@ manifest_entries() {  # <home> — the skills.json "entries", compact, one per l
 }
 receipt_field() {  # <home> <jq filter> — a field of the home's ownership receipt
     jq -r "$2" "$1/.config/repo-skills/global-install.json" 2>/dev/null
+}
+logged_created() {  # <home> <installer output> — the directories the output reports creating, home-relative
+    tr -d '\r\033' <<<"$2" | sed -n "s|^.*Created directory $1/||p" | sed 's/\[0m$//' | LC_ALL=C sort
 }
 
 echo "global install mode suite (install.sh --global / uninstall.sh --global)"
@@ -217,6 +258,8 @@ done
 assert_contains "the dry run names the skills.json registration" "$G_OUT" "$H/.gemini/config/skills.json"
 assert_contains "the dry run names the ownership receipt" "$G_OUT" "$H/.config/repo-skills/global-install.json"
 assert_contains "the dry run names the directories it would create" "$G_OUT" "new directories:"
+assert_contains "exactly the missing parents of the links, the manifest and the receipt, each once" "$G_OUT" \
+    "new directories: .claude, .claude/commands, .claude/skills, .config, .config/repo-skills, .gemini, .gemini/config, .gemini/config/skills"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -262,6 +305,38 @@ assert_eq "the second run leaves \$HOME byte-identical" "$BEFORE" "$(fingerprint
 assert_eq "the second run rewrites neither skills.json nor the receipt" "$MTIMES" \
     "$(mtime_of "$H/.gemini/config/skills.json") $(mtime_of "$RECEIPT")"
 assert_contains "the second run reports the links as unchanged" "$G_OUT" "Unchanged $H/.claude/commands/repo"
+ginstall "$H" --dry-run
+assert_eq "a --dry-run over an installed home exits 0" "0" "$G_RC"
+assert_not_contains "and lists no new directories, now that they all exist" "$G_OUT" "new directories:"
+assert_eq "and writes nothing" "$BEFORE" "$(fingerprint "$H")"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- a directory the user creates while the confirmation prompt is up stays theirs --"
+# The plan is listed before the prompt, and the receipt is written after it. A
+# directory that appears in between is not the installer's: the receipt must
+# not claim it, or uninstall.sh --global would prune it once empty (repo#1668).
+H_C="$SCRATCH/h-at-prompt"; mkdir -p "$H_C"
+answered_install "$H_C" "mkdir -p '$H_C/.claude/commands' '$H_C/.config'"
+assert_eq "install.sh --global answered at the prompt exits 0" "0" "$G_RC"
+assert_contains "the plan listed before the prompt names the directories still missing" "$G_OUT" \
+    "new directories: .claude, .claude/commands, .claude/skills, .config, .config/repo-skills, .gemini, .gemini/config, .gemini/config/skills"
+assert_contains "and the prompt was put" "$G_OUT" "Proceed? [Y/n]"
+assert_eq "the installer logs only the five directories it created itself" \
+    ".claude/skills .config/repo-skills .gemini .gemini/config .gemini/config/skills" \
+    "$(logged_created "$H_C" "$G_OUT" | tr '\n' ' ' | sed 's/ $//')"
+assert_eq "the receipt claims only the directories the installer created" \
+    ".claude/skills .config/repo-skills .gemini .gemini/config .gemini/config/skills" \
+    "$(receipt_field "$H_C" '.created_dirs[]' | tr '\n' ' ' | sed 's/ $//')"
+assert_eq "the links went in as planned" "symlink $CHANNEL/commands/repo" "$(state_of "$H_C/.claude/commands/repo")"
+guninstall "$H_C" -y
+assert_eq "uninstall.sh --global -y exits 0" "0" "$G_RC"
+assert_eq "the directory the user created at the prompt is still there" "directory" "$(state_of "$H_C/.claude/commands")"
+assert_eq "and so is the parent it brought along" "directory" "$(state_of "$H_C/.claude")"
+assert_eq "and the parent of the receipt, created at the prompt as well" "directory" "$(state_of "$H_C/.config")"
+assert_eq "the directory that held the receipt is gone, as the installer created it" "absent" "$(state_of "$H_C/.config/repo-skills")"
+assert_eq "and the directories the installer created are gone" "absent" "$(state_of "$H_C/.gemini")"
+assert_eq "with the links" "absent" "$(state_of "$H_C/.claude/commands/repo")"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -429,6 +504,9 @@ echo ""
 echo "-- skills.json: merged, never replaced; a file it cannot merge into stops the run --"
 H_M="$SCRATCH/h-manifest"; seed_home "$H_M"
 SEED_MANIFEST="$(cat "$H_M/.gemini/config/skills.json")"
+ginstall "$H_M" --dry-run
+assert_contains "the preview over a seeded home lists only the directories still missing" "$G_OUT" \
+    "new directories: .claude/commands, .claude/skills, .config, .config/repo-skills"
 ginstall "$H_M" -y
 assert_eq "install.sh --global over a seeded home exits 0" "0" "$G_RC"
 assert_eq "the user's entries stay, in order, and the channel's is appended" \

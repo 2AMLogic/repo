@@ -20,10 +20,19 @@
 # warn_gitignored_payload <target-abs> <path>...
 #
 # The given regular files and files under the given directories are checked in ONE
-# `git check-ignore --stdin -v` invocation (not one call per file). A match is
-# reported via whichever of `warning` (install.sh) or `warn`
-# (resync-installed.sh) the caller has defined — never via a hard failure, and
-# this function always returns 0 regardless of what it finds.
+# `git check-ignore --stdin -z -v` invocation (not one call per file), fed by
+# ONE `find` over every root. A match is reported via whichever of `warning`
+# (install.sh) or `warn` (resync-installed.sh) the caller has defined — never
+# via a hard failure, and this function always returns 0 regardless of what it
+# finds.
+#
+# Verbose mode names the rule that DECIDED each path, and that rule can be a
+# `!` exception which puts the file back under Git's control: `*.md` followed
+# by `!.claude/**/*.md` leaves every installed guide trackable. Such a record
+# is not a hit (repo#1718). Git reports the excluding rule instead when a
+# parent directory is ignored, since a `!` rule cannot restore a file there, so
+# the leading `!` is the whole test. A rule for a name that really starts with
+# `!` is written `\!name` and is reported like any other exclusion.
 #
 # Files the installer itself deliberately gitignores (the C6 machine-local
 # sidecar, `.install-local.json`) are excluded from the sweep: warning about a
@@ -51,7 +60,8 @@
 warn_gitignored_payload() {
   local target="$1"
   shift
-  local -a roots=("$@")
+  # With no starting point GNU find walks the current directory.
+  [[ $# -gt 0 ]] || return 0
 
   local emit
   if declare -f warning >/dev/null 2>&1; then
@@ -66,40 +76,26 @@ warn_gitignored_payload() {
   # error, so skip rather than print a confusing warning about git internals.
   git -C "$target" rev-parse --git-dir >/dev/null 2>&1 || return 0
 
-  local -a files=()
-  local root f rel
-  for root in "${roots[@]}"; do
-    [[ -e "$root" ]] || continue
-    while IFS= read -r f; do
-      rel="${f#"$target"/}"
-      case "$rel" in
-        */.install-local.json | .install-local.json) continue ;;
-        */logs/* | logs/*) continue ;;
-        # The --guard-engine=rust binary (lib/guard-engine.sh): a download the
-        # installer gitignores on purpose, like the sidecar above.
-        */bin/loom-guard) continue ;;
-      esac
-      files+=("$rel")
-    done < <(find "$root" -type f 2>/dev/null)
-  done
-  [[ ${#files[@]} -gt 0 ]] || return 0
+  # The paths stream from find to git and the records stream back, NUL
+  # separated, so a name is never split or quoted on the way. Nothing here
+  # reads an exit status: find fails on a root that is absent, and git exits 1
+  # when it matched nothing.
+  local source line pattern path record hidden=false
+  while IFS= read -r -d '' source && IFS= read -r -d '' line &&
+    IFS= read -r -d '' pattern && IFS= read -r -d '' path; do
+    [[ "$pattern" != '!'* ]] || continue
+    if [[ "$hidden" == false ]]; then
+      hidden=true
+      "$emit" "Installed file(s) are hidden by this repo's .gitignore (INSTALLER-CONTRACT.md C9)"
+      "$emit" "— they exist on disk but git will never track them:"
+    fi
+    # One line per file, even for a name that holds a line break.
+    record="  $path  <- $source:$line:$pattern"
+    "$emit" "${record//[[:cntrl:]]/?}"
+  done < <(gitignore_sweep_paths "$target" "$@" 2>/dev/null |
+    git -C "$target" check-ignore --stdin -z -v 2>/dev/null)
+  [[ "$hidden" == true ]] || return 0
 
-  # git check-ignore exits 1 when nothing is ignored (not an error condition
-  # here) and 0 when at least one path matched; `|| true` inside the
-  # substitution keeps that from tripping `set -e` in either caller.
-  local hits
-  hits="$(printf '%s\n' "${files[@]}" | git -C "$target" check-ignore --stdin -v 2>/dev/null || true)"
-  [[ -n "$hits" ]] || return 0
-
-  "$emit" "Installed file(s) are hidden by this repo's .gitignore (INSTALLER-CONTRACT.md C9)"
-  "$emit" "— they exist on disk but git will never track them:"
-  local line rule path
-  while IFS= read -r line; do
-    [[ -n "$line" ]] || continue
-    rule="${line%%$'\t'*}"
-    path="${line#*$'\t'}"
-    "$emit" "  $path  <- $rule"
-  done <<<"$hits"
   "$emit" "If the path(s) above are meant to be tracked, fix the matching .gitignore rule"
   "$emit" "(or relocate the file) so they get tracked. Everything under this sweep is"
   "$emit" "installed payload, not runtime output — but double-check before un-ignoring:"
@@ -108,15 +104,42 @@ warn_gitignored_payload() {
   return 0
 }
 
+# gitignore_sweep_paths <target-abs> <path>...
+#
+# The regular files among and under the given paths, relative to the target and
+# NUL separated, without the three kinds warn_gitignored_payload leaves out. A
+# function of its own so that the process substitution above holds no `case`:
+# bash 3.2 only counts parentheses there, and a pattern's `)` would close it.
+gitignore_sweep_paths() {
+  local target="$1" f rel
+  shift
+  find "$@" -type f -print0 |
+    while IFS= read -r -d '' f; do
+      rel="${f#"$target"/}"
+      case "$rel" in
+        */.install-local.json | .install-local.json) continue ;;
+        */logs/* | logs/*) continue ;;
+        # The --guard-engine=rust binary (lib/guard-engine.sh): a download the
+        # installer gitignores on purpose, like the sidecar above.
+        */bin/loom-guard) continue ;;
+      esac
+      printf '%s\0' "$rel"
+    done
+}
+
 # A fresh machine-local Antigravity install can keep both files out of Git
 # without adding a repository-wide ignore rule for teammates.
 agents_local_ignore_contents() {
   printf '%s\n' '# Repo Skills machine-local Antigravity hooks' '/hooks.json' '/.gitignore'
 }
 
+# The file is left alone when it is a symlink, and when `.agents` is: it then
+# sits wherever that link points, which may be another checkout (repo#1692).
 agents_hooks_skip_symlink() {
-  [[ -L "$1" ]] || return 1
-  warning "Skipping .agents/hooks.json: $1 is a symlink"
+  local link="${1%/*}"
+  [[ -L "$link" ]] || link="$1"
+  [[ -L "$link" ]] || return 1
+  warning "Skipping .agents/hooks.json: $link is a symlink"
 }
 
 # Slurp before selecting the object. A stream of JSON values could otherwise
@@ -237,7 +260,7 @@ merge_agents_hooks_json() {
       warning "Failed to replace $hooks_json — left unchanged"
       return 0
     fi
-    if [[ "$sharing" == shareable ]] && git -C "$TARGET" check-ignore -q .agents/hooks.json 2>/dev/null; then
+    if [[ "$sharing" == shareable ]]; then
       warn_gitignored_payload "$TARGET" "$hooks_json"
     fi
   else
@@ -249,6 +272,7 @@ merge_agents_hooks_json() {
 
 remove_agents_local_ignore() {
   local target="$1" hooks="$1/.agents/hooks.json" ignore="$1/.agents/.gitignore"
+  [[ ! -L "$1/.agents" ]] || return 0
   [[ -f "$ignore" && ! -L "$ignore" ]] && cmp -s "$ignore" <(agents_local_ignore_contents) || return 0
   [[ ! -L "$hooks" ]] || return 0
   # A consumer may have added private hooks since installation. Keep them private.

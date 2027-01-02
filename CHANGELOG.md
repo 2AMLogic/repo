@@ -2,6 +2,87 @@
 
 ## Unreleased
 
+## 0.31.30 (2027-01-02)
+
+- Re-running `install.sh` or `resync-installed.sh` no longer deletes your own
+  files from `.agents/skills/repo/references/`. The one-time cleanup of the
+  command copies that releases before 0.26.0 installed there removed every
+  Markdown file or symlink that was not a current guide, hidden ones included.
+  It now removes only the 24 file names those releases installed, such as
+  `tidy.md`. A file you edited at one of those names still needs a pin (#1657).
+
+## 0.31.29 (2027-01-02)
+
+- **`install.sh --global` no longer records as its own the directories a user creates while its confirmation prompt is up, so `uninstall.sh --global` leaves them (#1668).** The preview before the prompt ran the same directory writer as the apply step, under an internal dry-run switch that held back the `mkdir -p` but not the record: every parent directory the plan would need was appended to the run's list of created directories before the prompt and stayed there. So `mkdir -p ~/.claude/commands` from another shell, then confirming, put `.claude` and `.claude/commands` into the receipt's `created_dirs` although the installer found them there, and uninstall pruned them once empty. The preview now lists the missing parents of the links, the manifest and the receipt as a plan line only — `new directories: …`, each directory once, and no such line over an installed home — and the writer records a directory only after its `mkdir -p` succeeds. A fresh install writes a byte-identical receipt; one written before this release cannot tell a mistaken claim from genuine ownership. `commands/repo/tests/test-global-install.sh` answers the real prompt on a pseudo-terminal, with directories created in the meantime, and checks the receipt and the uninstall; `--dry-run` still lists the plan and exits without writing.
+
+## 0.31.28 (2027-01-01)
+
+- `install.sh` and `resync-installed.sh` no longer warn that an installed file
+  is hidden by `.gitignore` when a `!` rule restores it. A repository that
+  ignores `*.md` and re-includes `.claude/**/*.md` got one warning for each
+  installed guide, though Git could track every one of them. A file that a
+  later rule or an ignored parent directory still hides is reported as before,
+  with the rule that hides it. A file name with non-ASCII characters is shown
+  as it is on disk instead of in Git's quoted form, and one that holds a line
+  break is checked as one file (#1718).
+
+## 0.31.27 (2027-01-01)
+
+- `/repo:optimize-ci` now scales the `heavy-default-branch-suite` estimate to
+  the workflow's true run count when `--runs` caps the sample, as it does for
+  every other measured estimate. On a busy repository the finding and
+  `summary.estMinutesSavedTotal` were far too low, which also lowered the
+  repository's rank in `--all-repos`. The `alternatives` and the daily rate
+  keep the sample's own figures. An estimate that is `not measured` no longer
+  has `scaled xN` on its evidence line (#1716).
+
+## 0.31.26 (2027-01-01)
+
+- `/repo:scrub --forks` now finds detached copies with backslashes in their
+  descriptions or non-ASCII text in a description or README fingerprint.
+  JSON reports preserve control characters in paths, and failed fork listings
+  show the error from `gh`. `warn-before-private` exits 2 if it cannot save the
+  fork list before a visibility change (#1711).
+
+## 0.31.25 (2027-01-01)
+
+- `install.sh --link --dry-run` now lists what the run will do to the settings
+  file. Both prepare the file with the same code. Over a copy install the
+  preview used to take that install's own guard for another tool's and leave
+  the Bash dispatcher out. It also promised a `SessionStart` dispatcher for a
+  source that a foreign handoff hook keeps, and did not say when a re-link only
+  removes dispatchers. The `.agents/hooks.json` line now follows the same Bash
+  decision. When the run would refuse the settings file, the preview says so
+  instead of listing writes. The preview and the install keep their temporary
+  copies private, clean them up on failure or cancellation, and no longer
+  prompt when staging read-only settings (#1642).
+- `install.sh --link` now stops before it changes anything when a malformed
+  hook entry keeps it from removing the entries it replaces. It used to finish
+  with the old entries still wired. It also refuses a settings path that is not
+  a regular file, such as a FIFO, instead of waiting on it. If the installer
+  cannot determine which guard to wire, it stops before replacing the
+  existing hooks (#1642).
+
+## 0.31.24 (2027-01-01)
+
+- **A reinstall leaves the permissions of a pinned hook or helper alone (#1646).** `install.sh` reported a pinned `guard-destructive.sh`, `repo-scrub-forks.sh`, `repo-org-policy.py`, `repo-optimize-ci.py` or `resync-installed.sh` as left alone and then ran `chmod +x` on it. Under umask `022` a pinned `0700` file came back `0711` and a pinned `0644` file came back `0755`, which Git records as a mode change, and through a pinned symlink the `chmod` reached the file the link points at. `install_file()` now sets the execute bit itself, after the pin check, so a pin covers a file's mode as well as its bytes in both writers (the resync since #1460) and for all eight hooks and helpers. An unpinned hook or helper still gets its execute bit on every install. A pinned one keeps whatever mode the consumer gave it: a reinstall no longer restores a missing execute bit there, so a pinned guard or hook has to stay executable to run.
+
+## 0.31.23 (2027-01-01)
+
+- **Resync and uninstall no longer delete another checkout's Codex skills through a symlinked `.agents` or `.agents/skills` (#1692).** When checkout B linked its `.agents/skills` at checkout A's, a resync in B dropped A's `repo-<verb>` skills that B had not selected and rewrote A's Codex metadata, and `uninstall.sh` on B removed A's router and command skills. With `.agents` itself linked it also removed A's `.agents/hooks.json` entries. The ownership marker now counts only when `.agents`, `.agents/skills` and `.agents/skills/repo` are real directories. Resync reports the skill as `skipped` and names the link, and uninstall names it in the preview and leaves what is behind it. Both ask again at each step that removes or stamps a Codex path, and resync before it replaces one, so a link that appears while they run is not followed either, and a hand-written `repo` or `repo-<verb>` skill that appears while resync runs is reported as `skipped` instead of overwritten. If the link appears partway through a removal, resync reports the removal as failed and exits 1. In a linked install, a skill directory that appears while uninstall runs is recorded as preserved and a second run keeps it. A resync whose source clone predates this check refuses, before writing anything, when marked skills sit behind such a link: update the source clone and retry. If the link appears after that point, the run fails without installing the older updater. When A holds a copied, marked router skill, a copy-mode reinstall of B no longer overwrites it or its metadata: it names the link and skips the Codex surface, and `install.sh --link` refuses. Neither edits a `.agents/hooks.json` behind a linked `.agents`. Two installer paths are unchanged: with no `repo` skill behind the link the installer still writes the Codex skills through it, and it still replaces or removes a channel link that A's own linked install put there. The check is in `lib/codex-skill.sh`, which an installed updater reads from the source clone, so an updater from an older release applies it on the run that replaces it.
+
+## 0.31.22 (2027-01-01)
+
+- `install.sh` removes temporary copies of `.bashrc` and `.zshrc` after the
+  shell wrapper preview, even when the preview fails or you decline the
+  wrappers. Each real edit still creates a backup and reports its path (#1633).
+
+## 0.31.21 (2027-01-01)
+
+- When Loom or another tool already guards Bash commands, `install.sh --dry-run`
+  no longer reports that it will add a second `PreToolUse` guard. The preview
+  still lists the `SessionStart` handoff hook (#1634).
+
 ## 0.31.20 (2027-01-01)
 
 - The Bash guard now reads and normalizes `guards.rmAllowDirs` at most once
