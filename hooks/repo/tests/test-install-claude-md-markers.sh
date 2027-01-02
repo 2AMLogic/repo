@@ -494,6 +494,31 @@ assert_contains "guard uninstall: warning names the file" "$OUT11" "$T11/CLAUDE.
 assert_not_contains "guard uninstall: never claims removal" "$OUT11" "Removed REPO-SKILLS block from CLAUDE.md"
 assert_eq       "guard uninstall: CLAUDE.md untouched" "$BEFORE11" "$(slurp "$T11/CLAUDE.md")"
 
+# A NUL byte (repo#1698). Bash cannot hold one, and the library used to read
+# the file through `$(cat …)`, which drops them: an install wrote the file back
+# a byte short and reported success. `slurp` drops the byte the same way, so
+# every check here compares the files themselves.
+TN="$(new_target guard-nul)"
+printf 'Project notes.\n\n<!-- BEGIN REPO-SKILLS -->\nOLD body\n<!-- END REPO-SKILLS -->\n\nA\0B\n' > "$TN/CLAUDE.md"
+cp "$TN/CLAUDE.md" "$SCRATCH/expected-guard-nul"
+
+OUTN="$(bash "$INSTALL_SH" -y "$TN" 2>&1)"; RCN=$?
+assert_eq          "guard NUL: install exits non-zero" "1" "$RCN"
+assert_contains    "guard NUL: names the file and the byte" "$OUTN" "$TN/CLAUDE.md contains a NUL byte"
+assert_not_contains "guard NUL: never claims success" "$OUTN" "Updated REPO-SKILLS block in CLAUDE.md"
+assert_bytes       "guard NUL: CLAUDE.md byte-identical" "$TN/CLAUDE.md" "$SCRATCH/expected-guard-nul"
+
+TN2="$(new_target guard-nul-uninstall)"
+fake_installed "$TN2"
+printf 'Project notes.\n\n<!-- BEGIN REPO-SKILLS -->\nOLD body\0\n<!-- END REPO-SKILLS -->\n\nOutro.\n' > "$TN2/CLAUDE.md"
+cp "$TN2/CLAUDE.md" "$SCRATCH/expected-guard-nul-uninstall"
+
+OUTN2="$(bash "$UNINSTALL_SH" -y "$TN2" 2>&1)"; RCN2=$?
+assert_eq          "guard NUL uninstall: exits 0 (removal skipped, not fatal)" "0" "$RCN2"
+assert_contains    "guard NUL uninstall: warning names the file and the byte" "$OUTN2" "CLAUDE.md contains a NUL byte"
+assert_not_contains "guard NUL uninstall: never claims removal" "$OUTN2" "Removed REPO-SKILLS block from CLAUDE.md"
+assert_bytes       "guard NUL uninstall: CLAUDE.md byte-identical" "$TN2/CLAUDE.md" "$SCRATCH/expected-guard-nul-uninstall"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- install.sh update path: CLAUDE.md is a symlink to AGENTS.md (2AMLogic/2am#4508) --"
@@ -595,6 +620,198 @@ assert_eq "mode: removal from a plain file succeeds" "0|" "$RM2"
 assert_eq "mode: plain file keeps 0664" "-rw-rw-r--" "$(mode_of "$TM/PLAIN.md")"
 LEFT="$(find "$TM" -name '.*.md.*' -print)"
 assert_eq "mode: no temporary file is left next to the target" "" "$LEFT"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- claude_md_block_rewrite: a file it cannot hold intact is refused, never written short (repo#1698) --"
+
+# The NUL byte is refused wherever it sits, and the file is left byte-identical.
+TLN="$(new_target lib-nul)"
+printf 'A\0B\n\n<!-- BEGIN REPO-SKILLS -->\nOLD body\n<!-- END REPO-SKILLS -->\n' > "$TLN/before.md"
+printf '<!-- BEGIN REPO-SKILLS -->\nOLD\0body\n<!-- END REPO-SKILLS -->\n' > "$TLN/inside.md"
+printf '<!-- BEGIN REPO-SKILLS -->\nOLD body\n<!-- END REPO-SKILLS -->\nA\0B\n' > "$TLN/after.md"
+for where in before inside after; do
+    cp "$TLN/$where.md" "$SCRATCH/expected-lib-nul-$where"
+    RWN="$(lib_rewrite "$TLN/$where.md" "$BLOCKFILE")"
+    assert_eq       "lib NUL $where: rewrite refuses (rc 1)" "1" "${RWN%%|*}"
+    assert_contains "lib NUL $where: error names the byte" "${RWN#*|}" "contains a NUL byte"
+    assert_bytes    "lib NUL $where: the file is byte-identical" "$TLN/$where.md" "$SCRATCH/expected-lib-nul-$where"
+done
+
+# The replacement block is read the same way: a NUL there is an error, not an
+# empty body that quietly removes the block instead of replacing it.
+NULBLOCK="$SCRATCH/nul-block.md"
+printf '<!-- BEGIN REPO-SKILLS -->\nNEW\0body\n<!-- END REPO-SKILLS -->\n' > "$NULBLOCK"
+make_marked "$TLN/block.md"
+cp "$TLN/block.md" "$SCRATCH/expected-lib-nul-block"
+RWB="$(lib_rewrite "$TLN/block.md" "$NULBLOCK")"
+assert_eq       "lib NUL block file: rewrite refuses (rc 1)" "1" "${RWB%%|*}"
+assert_contains "lib NUL block file: error names the block file" "${RWB#*|}" "nul-block.md contains a NUL byte"
+assert_bytes    "lib NUL block file: the target is byte-identical" "$TLN/block.md" "$SCRATCH/expected-lib-nul-block"
+
+# The file is read once, with the `read` builtin, and the rewrite slices that
+# text. A second read through `cat` used to lose the notes around the block
+# whenever it failed. With a `cat` that refuses everything on PATH, both the
+# replacement and the removal still go through byte for byte.
+FAKEBIN="$SCRATCH/no-cat"
+mkdir -p "$FAKEBIN"
+printf '#!/usr/bin/env bash\necho "cat: refusing $*" >&2\nexit 1\n' > "$FAKEBIN/cat"
+chmod +x "$FAKEBIN/cat"
+make_marked "$TLN/replace.md"
+printf 'Intro.\n\n<!-- BEGIN REPO-SKILLS -->\nNEW body\n<!-- END REPO-SKILLS -->\n\nOutro.\n' > "$SCRATCH/expected-lib-replace"
+RWR="$(PATH="$FAKEBIN:$PATH" lib_rewrite "$TLN/replace.md" "$BLOCKFILE")"
+assert_eq    "no cat: replacement through a failing cat succeeds" "0|" "$RWR"
+assert_bytes "no cat: notes on both sides of the block survive" "$TLN/replace.md" "$SCRATCH/expected-lib-replace"
+make_marked "$TLN/remove.md"
+printf 'Intro.\n\n\nOutro.\n' > "$SCRATCH/expected-lib-remove"
+RWM="$(PATH="$FAKEBIN:$PATH" lib_rewrite "$TLN/remove.md")"
+assert_eq    "no cat: removal through a failing cat succeeds" "0|" "$RWM"
+assert_bytes "no cat: notes on both sides of the block survive" "$TLN/remove.md" "$SCRATCH/expected-lib-remove"
+
+# The count runs over the whole text now and still counts occurrences rather
+# than matching lines: two END markers sharing a line are two, as before.
+TDA="$(new_target lib-adjacent-count)"
+printf '<!-- BEGIN REPO-SKILLS --><!-- END REPO-SKILLS --><!-- END REPO-SKILLS -->\n' > "$TDA/one.md"
+RDA="$(lib_rewrite "$TDA/one.md" "$BLOCKFILE")"
+assert_eq       "adjacent count: two END markers on one line are refused" "1" "${RDA%%|*}"
+assert_contains "adjacent count: the count is two, not one matching line" "${RDA#*|}" "found 2 occurrences"
+
+# Bytes that are not valid UTF-8 are still bytes. In a UTF-8 locale bash 5.2's
+# `read` drops one of two \x01 after an incomplete sequence, so the intact file
+# was refused as a short read.
+printf 'a\303\001\001b\n<!-- BEGIN REPO-SKILLS -->\nOLD body\n<!-- END REPO-SKILLS -->\nc\303\001\001d\n' > "$TLN/bytes.md"
+printf 'a\303\001\001b\n<!-- BEGIN REPO-SKILLS -->\nNEW body\n<!-- END REPO-SKILLS -->\nc\303\001\001d\n' > "$SCRATCH/expected-lib-bytes"
+RWU="$(LC_ALL=en_US.UTF-8 lib_rewrite "$TLN/bytes.md" "$BLOCKFILE" 2>/dev/null)"
+assert_eq    "invalid UTF-8: the rewrite goes through" "0|" "$RWU"
+assert_bytes "invalid UTF-8: every byte around the block survives" "$TLN/bytes.md" "$SCRATCH/expected-lib-bytes"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- claude_md_block_rewrite: a save made during the rewrite is never overwritten --"
+
+# The text written back comes from one early read, so a note saved after it
+# would vanish in the rename. Saving from a `cp` shim, as the last staging step
+# runs, makes the interleaving independent of machine speed and file size.
+TCS="$(new_target concurrent-save)"
+EDITBIN="$SCRATCH/editor-cp"
+mkdir -p "$EDITBIN"
+cat > "$EDITBIN/cp" <<'SH'
+#!/usr/bin/env bash
+"$REAL_CP" "$@" || exit 1
+if [[ "$1" == -p ]]; then printf 'later note\n' >> "$EDITED_FILE" || exit 1; fi
+SH
+chmod +x "$EDITBIN/cp"
+REAL_CP="$(command -v cp)"
+make_marked "$SCRATCH/expected-concurrent"
+printf 'later note\n' >> "$SCRATCH/expected-concurrent"
+make_marked "$TCS/plain.md"
+make_marked "$TCS/removed.md"
+make_marked "$TCS/AGENTS.md"
+ln -s AGENTS.md "$TCS/linked.md"
+for spec in "plain:plain:$BLOCKFILE" "removed:removed:" "linked:AGENTS:$BLOCKFILE"; do
+    name="${spec%%:*}"; real="${spec#*:}"; blk="${real#*:}"; real="$TCS/${real%%:*}.md"
+    RCSV="$(REAL_CP="$REAL_CP" EDITED_FILE="$real" PATH="$EDITBIN:$PATH" \
+            lib_rewrite "$TCS/$name.md" "$blk")"
+    assert_eq       "concurrent save, $name: rewrite refuses (rc 1)" "1" "${RCSV%%|*}"
+    assert_contains "concurrent save, $name: error names the conflict" "${RCSV#*|}" "changed while it was being rewritten"
+    assert_bytes    "concurrent save, $name: the note and the old block survive" "$real" "$SCRATCH/expected-concurrent"
+done
+if [[ -L "$TCS/linked.md" ]]; then
+    ok "concurrent save, linked: the link is still a link"
+else
+    no "concurrent save, linked: the link is still a link" "$(ls -l "$TCS")"
+fi
+LEFTC="$(find "$TCS" -name '.*.md.*' -print)"
+assert_eq "concurrent save: no temporary file is left next to the target" "" "$LEFTC"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- nocasematch: a marker in the wrong case is not a marker --"
+
+# Pattern substitution honors nocasematch and the slicing does not. Counting a
+# lower-case marker that the slicing then cannot find wrote the notes twice.
+TNC="$(new_target nocasematch)"
+printf 'Intro\n<!-- BEGIN REPO-SKILLS -->\nOLD body\n<!-- end repo-skills -->\nOutro\n' > "$TNC/end.md"
+printf 'Intro\n<!-- begin repo-skills -->\nOLD body\n<!-- END REPO-SKILLS -->\nOutro\n' > "$TNC/begin.md"
+for which in begin end; do
+    cp "$TNC/$which.md" "$SCRATCH/expected-nocase-$which"
+    RNC="$(shopt -s nocasematch; lib_rewrite "$TNC/$which.md" "$BLOCKFILE")"
+    assert_eq       "nocasematch $which: rewrite refuses (rc 1)" "1" "${RNC%%|*}"
+    assert_contains "nocasematch $which: no exact marker is counted" "${RNC#*|}" "found 0 occurrences"
+    assert_bytes    "nocasematch $which: the file is byte-identical" "$TNC/$which.md" "$SCRATCH/expected-nocase-$which"
+done
+
+# A lower-case marker in the notes is plain text, and the caller's option is
+# still set after the rewrite.
+printf 'Ends with <!-- end repo-skills -->\n<!-- BEGIN REPO-SKILLS -->\nOLD body\n<!-- END REPO-SKILLS -->\nOutro\n' > "$TNC/prose.md"
+printf 'Ends with <!-- end repo-skills -->\n<!-- BEGIN REPO-SKILLS -->\nNEW body\n<!-- END REPO-SKILLS -->\nOutro\n' > "$SCRATCH/expected-nocase-prose"
+RNP="$(shopt -s nocasematch
+       # shellcheck source=/dev/null
+       source "$REPO_ROOT/lib/claude-md-block.sh"
+       claude_md_block_rewrite "$TNC/prose.md" "<!-- BEGIN REPO-SKILLS -->" "<!-- END REPO-SKILLS -->" "$BLOCKFILE"
+       rc=$?
+       if shopt -q nocasematch; then printf '%s|on' "$rc"; else printf '%s|off' "$rc"; fi)"
+assert_eq    "nocasematch prose: rewrite succeeds and leaves the option on" "0|on" "$RNP"
+assert_bytes "nocasematch prose: the lower-case marker is kept as text" "$TNC/prose.md" "$SCRATCH/expected-nocase-prose"
+
+# The same malformed layout through the two scripts that own a marker block.
+cp "$TNC/end.md" "$TNC/CLAUDE.md"
+OUTNC="$(bash -O nocasematch "$INSTALL_SH" -y "$TNC" 2>&1)"; RCNC=$?
+assert_eq       "nocasematch: install exits non-zero" "1" "$RCNC"
+assert_contains "nocasematch: install reports the missing end marker" "$OUTNC" "found 0 occurrences of '<!-- END REPO-SKILLS -->'"
+assert_bytes    "nocasematch: install leaves CLAUDE.md byte-identical" "$TNC/CLAUDE.md" "$SCRATCH/expected-nocase-end"
+fake_installed "$TNC"
+OUTNU="$(bash -O nocasematch "$UNINSTALL_SH" -y "$TNC" 2>&1)"
+assert_not_contains "nocasematch: uninstall never claims removal" "$OUTNU" "Removed REPO-SKILLS block from CLAUDE.md"
+assert_bytes    "nocasematch: uninstall leaves CLAUDE.md byte-identical" "$TNC/CLAUDE.md" "$SCRATCH/expected-nocase-end"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- claude_md_block_rewrite: a marker count that fails is refused, never read as zero --"
+
+# The counter runs in a subshell, which can die (out of memory, no process left
+# to fork) before it prints. Nothing printed used to compare equal to zero, so
+# the order check passed on reversed markers and the rewrite wrote the text
+# between them twice. Each case fails one of the three counts; `order-silent`
+# prints nothing but reports success.
+TCF="$(new_target count-fails)"
+REVERSED="$SCRATCH/expected-count-fails"
+printf 'Intro\n<!-- END REPO-SKILLS -->\nMIDDLE NOTE\n<!-- BEGIN REPO-SKILLS -->\nOutro\n' > "$REVERSED"
+rewrite_with_failing_count() {  # <begin|end|order|order-silent> <file> [block-file]
+    (
+        # shellcheck source=/dev/null
+        source "$REPO_ROOT/lib/claude-md-block.sh"
+        eval "real$(declare -f _claude_md_count)"
+        FAILING="$1"
+        # shellcheck disable=SC2317  # called by the sourced library
+        _claude_md_count() {
+            local which=order
+            if [[ "$2" == *BEGIN* ]]; then which=begin
+            elif [[ "$1" == *"<!-- BEGIN REPO-SKILLS -->"* ]]; then which=end; fi
+            [[ "$FAILING" == "$which-silent" ]] && return 0
+            [[ "$FAILING" == "$which" ]] && return 1
+            real_claude_md_count "$@"
+        }
+        claude_md_block_rewrite "$2" "<!-- BEGIN REPO-SKILLS -->" "<!-- END REPO-SKILLS -->" "${3:-}"
+        printf '%s|%s' "$?" "$CLAUDE_MD_BLOCK_ERROR"
+    )
+}
+for which in begin end order order-silent; do
+    for op in replace remove; do
+        cp "$REVERSED" "$TCF/$which-$op.md"
+        blk=""; [[ "$op" == replace ]] && blk="$BLOCKFILE"
+        RCF="$(rewrite_with_failing_count "$which" "$TCF/$which-$op.md" "$blk")"
+        assert_eq    "failed $which count, $op: rewrite refuses (rc 1)" "1" "${RCF%%|*}"
+        assert_bytes "failed $which count, $op: the file is byte-identical" "$TCF/$which-$op.md" "$REVERSED"
+        [[ "$which" == order-silent ]] && continue
+        assert_contains "failed $which count, $op: error says the count failed" "${RCF#*|}" "could not count the markers"
+    done
+done
+# With no count failing, the same wrapper reports the real problem, so the cases
+# above are refused for the failure and not by the wrapper itself.
+cp "$REVERSED" "$TCF/none.md"
+RCF="$(rewrite_with_failing_count none "$TCF/none.md" "$BLOCKFILE")"
+assert_contains "no failed count: reversed markers are named as such" "$RCF" "markers are out of order"
 
 # ---------------------------------------------------------------------------
 echo ""
