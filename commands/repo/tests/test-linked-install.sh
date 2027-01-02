@@ -81,6 +81,10 @@ new_target() {  # <dir> — an empty git repo to link into
     git -C "$1" config user.name "Linked Install Test"
 }
 
+# <link> — its target followed by a dot, which keeps a trailing newline from
+# being stripped by the caller's command substitution.
+literal_target() { readlink -n "$1" && printf .; }
+
 new_root() { mkdir -p "$1"; }   # <dir> — an empty, writable link root
 
 new_source_copy() {  # <dir> <version> — this repo's installer payload at another VERSION
@@ -747,6 +751,22 @@ ln -s "$fx/elsewhere" "$fx/.claude/skills/repo"
 link_install "$fx" --link --root "$ROOT" -y
 assert_eq "--link refuses a destination that is a symlink to a non-channel (exit 1)" "1" "$LINK_RC"
 assert_eq "that symlink is left alone" "$fx/elsewhere" "$(readlink "$fx/.claude/skills/repo")"
+# A target that is a channel path plus a trailing newline names another path.
+for case in "commands|.claude/commands/repo|commands/repo" \
+            "skills|.claude/skills/repo|skills/repo" \
+            "codex|.agents/skills/repo|codex-skills"; do
+    IFS='|' read -r name rel sub <<<"$case"
+    fx="$SCRATCH/consumer-newline-$name"; new_target "$fx"
+    mkdir -p "$fx/${rel%/*}"
+    foreign="$ROOT/repo/stable/$sub"$'\n'
+    ln -s "$foreign" "$fx/$rel"
+    for flag in --dry-run -y; do
+        link_install "$fx" --link --root "$ROOT" "$flag"
+        assert_eq "--link $flag refuses a channel path plus a newline ($name)" "1" "$LINK_RC"
+        assert_contains "--link $flag names that link ($name)" "$LINK_OUT" "$rel is a symlink to"
+        assert_eq "--link $flag keeps its literal target ($name)" "$foreign." "$(literal_target "$fx/$rel")"
+    done
+done
 
 # --dev and --link are different modes and never share a flag.
 HOME="$FAKE_HOME" bash "$INSTALL_SH" --link --dev -y "$C_DRY" >/dev/null 2>&1 </dev/null
@@ -1938,6 +1958,22 @@ link_install "$FOREIGN_LINK" --link --root "$ROOT" --no-codex -y
 copy_install "$FOREIGN_LINK"
 assert_eq "both mode switches preserve a foreign Codex symlink" "$FOREIGN_LINK/hand-authored" "$(readlink "$FOREIGN_LINK/.agents/skills/repo")"
 assert_eq "copy mode writes nothing under the foreign link" "" "$(ls -A "$FOREIGN_LINK/hand-authored")"
+# The same for a link whose target is a channel path plus a trailing newline.
+# Copy mode skips a foreign Codex link and refuses a foreign Claude one.
+for case in "commands|.claude/commands/repo|commands/repo|1" \
+            "skills|.claude/skills/repo|skills/repo|1" \
+            "codex|.agents/skills/repo|codex-skills|0"; do
+    IFS='|' read -r name rel sub rc <<<"$case"
+    fx="$SCRATCH/newline-removal-$name"; new_target "$fx"
+    mkdir -p "$fx/${rel%/*}"
+    foreign="$ROOT/repo/stable/$sub"$'\n'
+    ln -s "$foreign" "$fx/$rel"
+    HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$fx" >/dev/null 2>&1
+    assert_eq "standalone uninstall keeps a channel path plus a newline ($name)" "$foreign." "$(literal_target "$fx/$rel")"
+    copy_install "$fx"
+    assert_eq "copy install handles that link as foreign ($name)" "$rc" "$?"
+    assert_eq "copy install keeps its literal target ($name)" "$foreign." "$(literal_target "$fx/$rel")"
+done
 
 # Switching linked -> copy is a plain copy install, and leaves no link behind.
 link_install "$CG" --link --root "$ROOT" -y --no-guard >/dev/null 2>&1
