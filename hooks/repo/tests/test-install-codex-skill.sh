@@ -50,6 +50,7 @@ MARKER='<!-- repo-skills:codex-managed -->'
 # shared across the repo test suites — see commands/repo/tests/lib/assert.sh
 # (repo#307).
 source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/assert.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/swap-after.sh"
 
 for f in "$INSTALL_SH" "$UNINSTALL_SH" "$SRC_SKILL"; do
     if [[ ! -f "$f" ]]; then
@@ -662,6 +663,57 @@ printf '%s\n' .agents/skills/repo-tidy/SKILL.md .agents/skills/repo-reset/ typo 
 LINK_PINNED="$(install_into "$T_LINK" --skills=tidy,reset)"
 assert_contains "reinstall warns about the typo" "$LINK_PINNED" "pin had no effect: 'typo'"
 assert_eq "neither link triggers a dead pin warning" "1" "$(grep -cF 'pin had no effect' <<<"$LINK_PINNED")"
+
+# The directory can also be replaced while the install runs, after the checks
+# above have passed. Each case swaps it at an exact step. The warning proves the
+# late check refused it: a directory that was a link from the start is reported
+# as one instead.
+swapped_install() {  # <label> <target> <tool> <suffix> — $SCRATCH/swap-in replaces repo-tidy
+    local label="$1" dir="$2/.agents/skills/repo-tidy" out rc
+    mkdir -p "$SCRATCH/swap-tmp"
+    out="$(TMPDIR="$SCRATCH/swap-tmp" swap_after "$3" "$4" "$dir" "$SCRATCH/swap-in" \
+        install_into "$2" --skills=tidy)"; rc=$?
+    assert_swapped "$dir"
+    assert_eq "$label: install exits 0" "0" "$rc"
+    assert_contains "$label: the install says it left the directory alone" "$out" \
+        ".agents/skills/repo-tidy was replaced during the install. Leaving it untouched"
+    assert_contains "$label: only help counts as installed" "$out" "Installed 1 per-command Codex skills"
+    assert_contains "$label: the skill counts as left alone" "$out" "(1 left alone"
+    assert_eq "$label: the rendered skill is not left in TMPDIR" "" \
+        "$(grep -rl '^name: repo-tidy' "$SCRATCH/swap-tmp")"
+}
+
+T_SWAP="$(new_target percmd-swap-marked)"
+install_into "$T_SWAP" --skills=tidy >/dev/null
+ln -s "$OTHER_TIDY" "$SCRATCH/swap-in"
+swapped_install "link to another checkout after the marker check" "$T_SWAP" grep /repo-tidy/SKILL.md
+assert_eq "the late link survives" "$OTHER_TIDY" "$(readlink "$T_SWAP/.agents/skills/repo-tidy")"
+assert_eq "the other checkout's edit survives a late link" "$OTHER_BEFORE" "$(fingerprint "$OTHER_TIDY")"
+
+T_SWAP="$(new_target percmd-swap-empty)"
+ln -s "$EMPTY_DIR" "$SCRATCH/swap-in"
+swapped_install "link to an empty directory after mkdir" "$T_SWAP" mkdir /repo-tidy
+assert_eq "a late link to an empty directory gets no skill" "" "$(fingerprint "$EMPTY_DIR")"
+
+T_SWAP="$(new_target percmd-swap-foreign)"
+mkdir "$SCRATCH/swap-in"; printf 'mine\n' >"$SCRATCH/swap-in/SKILL.md"
+swapped_install "hand-authored directory after mkdir" "$T_SWAP" mkdir /repo-tidy
+assert_eq "a late hand-authored skill survives" "mine" "$(cat "$T_SWAP/.agents/skills/repo-tidy/SKILL.md")"
+
+# A real directory, swapped in once the installer is already inside the old one:
+# only comparing the two directories can tell. repo-help is published first, and
+# without a SKILL.md it has no marker to check, so the swap waits for repo-tidy.
+T_SWAP="$(new_target percmd-swap-inside)"
+install_into "$T_SWAP" --skills=tidy >/dev/null
+rm "$T_SWAP/.agents/skills/repo-help/SKILL.md"
+printf '\nLocal edit\n' >>"$T_SWAP/.agents/skills/repo-tidy/SKILL.md"
+SWAP_BEFORE="$(fingerprint "$T_SWAP/.agents/skills/repo-tidy")"
+mkdir "$SCRATCH/swap-in"
+swapped_install "another directory after the check inside" "$T_SWAP" grep ./SKILL.md
+assert_eq "the directory moved aside is not written" "$SWAP_BEFORE" \
+    "$(fingerprint "$T_SWAP/.agents/skills/repo-tidy.aside")"
+assert_eq "the directory that replaced it is not written" "" \
+    "$(fingerprint "$T_SWAP/.agents/skills/repo-tidy")"
 
 # Resync: no phantom drift, repairs drift, drops stale verbs after a filtered install.
 bash "$T12/.claude/skills/repo/scripts/resync-installed.sh" --dry-run --target "$T12" >/dev/null 2>&1

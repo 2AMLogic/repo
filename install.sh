@@ -1950,11 +1950,30 @@ codex_target_is_foreign() {
   fi
 }
 
+# publish_codex_command_skill <staged-file> <skill-dir> — move a rendered skill
+# into place. The caller's checks are asked again from inside the directory,
+# because rendering takes time, and the move names ./SKILL.md there. A link that
+# replaces the directory at any point is therefore never written through (#1667).
+# Status 3 when the directory is no longer ours to write, 1 when a step fails.
+publish_codex_command_skill() (
+  staged="$1" dir="$2"
+  [[ "$staged" == /* ]] || staged="$PWD/$staged" # a relative TMPDIR
+  if ! mkdir -p "$dir" || ! cd -P -- "$dir"; then
+    [[ -L "$dir" ]] && exit 3
+    exit 1
+  fi
+  if [[ -f ./SKILL.md ]]; then
+    codex_skill_is_managed ./SKILL.md --include-pinned && ! codex_skill_linked_parent "$dir/SKILL.md" >/dev/null || exit 3
+  fi
+  [[ ! -L "$dir" && . -ef "$dir" ]] || exit 3
+  mv -f -- "$staged" ./SKILL.md || exit 1
+)
+
 # Preview and install the same selected repo-<verb> skills. Only the umbrella
 # can be a channel link. A marker reached through a command directory link
 # belongs to the other checkout, even when we generated it (#1667).
 install_codex_command_skills() {
-  local cmd rel dir tmp written=0 left=0
+  local cmd rel dir tmp status written=0 left=0
   while IFS= read -r cmd; do
     [[ -n "$cmd" ]] || continue
     rel="$(codex_command_skill_rel "$cmd")"
@@ -1985,10 +2004,15 @@ install_codex_command_skills() {
         error "Could not render $rel/SKILL.md: commands/repo/$cmd.md needs a 'description' in its frontmatter and a valid skill name."
       fi
       assert_no_placeholders "$tmp" "$rel/SKILL.md"
-      mkdir -p "$dir"
-      mv "$tmp" "$dir/SKILL.md"
-      written=$((written + 1))
-      continue
+      status=0
+      publish_codex_command_skill "$tmp" "$dir" || status=$?
+      if [[ "$status" -eq 0 ]]; then
+        written=$((written + 1))
+        continue
+      fi
+      rm -f "$tmp"
+      [[ "$status" -eq 3 ]] || error "Could not write $rel/SKILL.md"
+      warning "$rel was replaced during the install. Leaving it untouched"
     fi
     left=$((left + 1))
   done <<<"$COMMANDS"
