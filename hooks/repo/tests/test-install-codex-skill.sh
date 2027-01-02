@@ -76,8 +76,8 @@ assert_absent() {  # <label> <path>
     if [[ ! -e "$2" ]]; then ok "$1"; else no "$1" "unexpectedly present: $2"; fi
 }
 # The umbrella references/ directory is current payload (repo#1145): it must
-# hold exactly the shipped guide set (SHIPPED_REFERENCE_NAMES / the source
-# skills/repo/references/*.md) -- no legacy or unpinned entry such as tidy.md.
+# hold exactly the shipped guide set (the source skills/repo/references/*.md)
+# -- no legacy entry such as tidy.md.
 SHIPPED_REFS="$(cd "$REPO_ROOT/skills/repo/references" && ls *.md | LC_ALL=C sort)"
 assert_refs_shipped_only() {  # <label> <dir>
     local got
@@ -775,6 +775,58 @@ sed "/$MARKER/d" "$T15/$CODEX_REL/SKILL.md" > "$T15/$CODEX_REL/SKILL.md.tmp" \
 bash "$T15/.claude/skills/repo/scripts/resync-installed.sh" --target "$T15" >/dev/null 2>&1
 install_into "$T15" >/dev/null
 assert_file "unmarked repo/ keeps its references/ through resync and install" "$T15/$CODEX_REFS_REL/tidy.md"
+
+# Only the fixed pre-#676 command names are legacy (repo#1657). A note the old
+# installer never wrote stays through both previews and both writers, and so do
+# a hidden file and a symlink, which the migration also visits.
+NOTED_REFS="$(printf '%s\n' "$SHIPPED_REFS" .local.md my-notes.md team.md | LC_ALL=C sort)"
+mk_local_notes() {  # <target>
+    echo "team notes" > "$1/$CODEX_REFS_REL/team.md"
+    echo "hidden notes" > "$1/$CODEX_REFS_REL/.local.md"
+    ln -s team.md "$1/$CODEX_REFS_REL/my-notes.md"
+}
+local_notes() {  # <target> -> the notes' contents and the symlink's target
+    cat "$1/$CODEX_REFS_REL/team.md" "$1/$CODEX_REFS_REL/.local.md" 2>&1
+    readlink "$1/$CODEX_REFS_REL/my-notes.md" 2>&1
+}
+refs_listing() {  # <target> -> every entry in references/, sorted
+    ( cd "$1/$CODEX_REFS_REL" && ls -A | LC_ALL=C sort )
+}
+T20="$(new_target migrate-local-notes)"
+install_into "$T20" >/dev/null
+mk_local_notes "$T20"
+mk_legacy "$T20"
+NOTES20="$(local_notes "$T20")"
+FP20="$(fingerprint "$T20")"
+OUT20="$(HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --dry-run "$T20" 2>&1)"
+assert_eq       "local notes: install --dry-run removes one path" \
+                "1" "$(grep -cF 'migration: removes' <<<"$OUT20")"
+assert_contains "local notes: install --dry-run removes legacy references/tidy.md" \
+                "$OUT20" "/$CODEX_REFS_REL/tidy.md "
+assert_eq       "local notes: install --dry-run leaves the target byte-identical" "$FP20" "$(fingerprint "$T20")"
+RS20="$(bash "$T20/.claude/skills/repo/scripts/resync-installed.sh" --dry-run --target "$T20" 2>&1)"; RC20=$?
+assert_eq       "local notes: the legacy copy is resync drift" "2" "$RC20"
+assert_eq       "local notes: resync --dry-run drops one path" "1" "$(grep -cF 'would drop ' <<<"$RS20")"
+assert_contains "local notes: resync --dry-run drops legacy references/tidy.md" \
+                "$RS20" "would drop $CODEX_REFS_REL/tidy.md "
+assert_contains "local notes: resync --dry-run counts one removal" "$RS20" ", 1 removed"
+assert_eq       "local notes: resync --dry-run leaves the target byte-identical" "$FP20" "$(fingerprint "$T20")"
+
+OUT20="$(install_into "$T20")"
+assert_eq       "local notes: install removes one path" "1" "$(grep -cF 'Removed legacy ' <<<"$OUT20")"
+assert_contains "local notes: install removes legacy references/tidy.md" \
+                "$OUT20" "Removed legacy $CODEX_REFS_REL/tidy.md "
+assert_eq       "local notes: install leaves the guides and the notes in references/" "$NOTED_REFS" "$(refs_listing "$T20")"
+assert_eq       "local notes: install keeps the notes and the symlink" "$NOTES20" "$(local_notes "$T20")"
+
+mk_legacy "$T20"
+RS20="$(bash "$T20/.claude/skills/repo/scripts/resync-installed.sh" --target "$T20" 2>&1)"; RC20=$?
+assert_eq       "local notes: resync exits 0" "0" "$RC20"
+assert_contains "local notes: resync counts one removal" "$RS20" ", 1 removed"
+assert_eq       "local notes: resync leaves the guides and the notes in references/" "$NOTED_REFS" "$(refs_listing "$T20")"
+assert_eq       "local notes: resync keeps the notes and the symlink" "$NOTES20" "$(local_notes "$T20")"
+bash "$T20/.claude/skills/repo/scripts/resync-installed.sh" --dry-run --target "$T20" >/dev/null 2>&1
+assert_eq       "local notes: post-migration resync reports no drift" "0" "$?"
 
 echo "========================================="
 echo "  Total:  $TOTAL"

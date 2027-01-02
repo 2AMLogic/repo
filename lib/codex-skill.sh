@@ -74,12 +74,30 @@ CODEX_SKILL_REL="$CODEX_SKILLS_ROOT_REL/$CODEX_SKILL_SLUG"
 # shellcheck disable=SC2034
 CODEX_REFERENCES_REL="$CODEX_SKILL_REL/references"
 
-# Shared reference guides the umbrella SKILL.md and command skills point at
-# (skills/repo/references/). Unlike the pre-#676 per-verb copies, these are
-# current payload: the legacy-references migration must never treat them as
-# stale. Keep in sync with skills/repo/references/*.md.
-# shellcheck disable=SC2034
-SHIPPED_REFERENCE_NAMES="all-reference.md branches-commit-lookup.md branches-deletion.md deps-ecosystems.md deps-reference.md followups-confirmation.md followups-dedup.md followups-filing.md followups-routing.md followups-scrub.md followups-source-confidentiality.md guard-config.md handoff-runtimes.md links-install-templates.md links-sibling-repos.md optimize-ci-fixes.md optimize-ci-survey.md release-reference.md sudo-reference.md tidy-reference.md update-tools-discovery.md update-tools-landing.md update-tools-report.md update-tools-update.md update-tools-versions.md"
+# _codex_is_legacy_reference_name <basename>
+# True for a name the pre-#676 installer could have written into references/:
+# one flat copy per command. These 24 names are every top-level
+# commands/repo/*.md that existed from the commit that first packaged the Codex
+# surface (a5fe4341) through v0.25.11, the last release to write the copies:
+#
+#   git ls-tree --name-only v0.25.11:commands/repo | grep '[.]md$'
+#
+# The list is history, so it is closed. Never add a command or a guide to it:
+# the migration deletes only these names, and any other file in references/
+# belongs to the current guides or to the consumer (contract C7, repo#1657).
+# `[ = ]` compares bytes, so the match stays case-sensitive under nocasematch,
+# which changes `[[ == ]]` and `case`. Spelling the names in the loop keeps the
+# match independent of the caller's IFS.
+_codex_is_legacy_reference_name() {
+  local name
+  for name in all.md audit.md branches.md browser.md decide.md deps.md docs.md \
+              followups.md gitignore.md handoff.md help.md host-optimize.md links.md \
+              optimize-ci.md org-policy.md orphans.md readme.md release.md remote.md \
+              reset.md scrub.md sudo.md tidy.md update-tools.md; do
+    [ "$1" = "$name" ] && return 0
+  done
+  return 1
+}
 
 # Ownership token. `.agents/skills/` is a SHARED, standardized namespace — other
 # tools, and the consumer themselves, legitimately keep skills there — so both
@@ -189,9 +207,24 @@ codex_skill_render() {
   fi
 }
 
+# _codex_remove_owned <root> <path> <command...>
+# Run <command> on <path> from inside the directory that holds it, once that
+# directory is known to be part of <root>'s own managed Codex surface. The
+# command gets a relative name, so if a link replaces the directory, or one above
+# it, after the check, the command still acts on the directory checked (repo#1692).
+# Status 1, with nothing run, when the directory is not <root>'s.
+_codex_remove_owned() (
+  local root="$1" dir="${2%/*}" name="${2##*/}"
+  shift 2
+  cd -P -- "$dir" 2>/dev/null || return 1
+  codex_skill_is_managed "$root/$CODEX_SKILL_REL/SKILL.md" && [[ ! -L "$dir" && . -ef "$dir" ]] || return 1
+  "$@" "./$name"
+)
+
 # Migrate flat command procedures from the old umbrella. Run the reporter
 # (<pinned|removed> <target-relative-path>) in the caller's shell so pin hits
-# and counts survive. Only remove the parent if all its children can go.
+# and counts survive. Only remove the parent if all its children can go. Each
+# removal asks again whose directory it is in; a refusal fails the migration.
 codex_migrate_unpinned_references() {
   local root="$1" dry="$2" report_path="$3" keep="${4:-}"
   local references="${root:?}/$CODEX_REFERENCES_REL" entry rel retained=false failed=0
@@ -206,9 +239,11 @@ codex_migrate_unpinned_references() {
       retained=true
       continue
     fi
-    if [[ "${entry##*/}" == "$keep" || "$entry" != *.md || ( ! -f "$entry" && ! -L "$entry" ) ]] ||
-       [[ -n "${SOURCE_ROOT:-}" && -f "$SOURCE_ROOT/skills/repo/references/${entry##*/}" ]] ||
-       [[ " $SHIPPED_REFERENCE_NAMES " == *" ${entry##*/} "* ]]; then
+    # Anything but a legacy command name stays, and so does a current guide
+    # that takes one of those names.
+    if [[ "${entry##*/}" == "$keep" || ( ! -f "$entry" && ! -L "$entry" ) ]] ||
+       ! _codex_is_legacy_reference_name "${entry##*/}" ||
+       [[ -n "${SOURCE_ROOT:-}" && -f "$SOURCE_ROOT/skills/repo/references/${entry##*/}" ]]; then
       retained=true
       continue
     fi
@@ -222,7 +257,7 @@ codex_migrate_unpinned_references() {
       fi
       [[ "$dry" == true ]] && continue
     fi
-    if [[ "$dry" == true ]] || rm -f -- "$entry"; then
+    if [[ "$dry" == true ]] || _codex_remove_owned "$root" "$entry" rm -f --; then
       "$report_path" removed "$rel"
     else
       retained=true
@@ -233,7 +268,7 @@ codex_migrate_unpinned_references() {
     rel="$CODEX_REFERENCES_REL/"
     if [[ -n "${RESYNC_IGNORE_FILE:-}" ]] && resync_ignore_is_pinned "$rel"; then
       "$report_path" pinned "$rel"
-    elif [[ "$dry" == true ]] || rmdir -- "$references"; then
+    elif [[ "$dry" == true ]] || _codex_remove_owned "$root" "$references" rmdir --; then
       "$report_path" removed "$rel"
     else
       failed=1
@@ -308,12 +343,54 @@ codex_command_skill_render() {
 # True when <dir>/SKILL.md carries the ownership marker.
 codex_command_skill_is_managed() { codex_skill_is_managed "$1/SKILL.md" --include-pinned; }
 
+# codex_skill_linked_parent <skill-md-path>
+# An installed skill is `<root>/.agents/skills/<name>/SKILL.md`. Print the first
+# of `<root>/.agents`, `<root>/.agents/skills` and, for the router skill only,
+# the skill directory that is a symlink, and return 0. Return 1 when none is,
+# and for a path of any other shape. Such a link leads out of the repository:
+# what sits behind it belongs to wherever it points, and a second checkout that
+# links its `.agents/skills` at this one's must not be able to delete from it
+# (repo#1692).
+#
+# A `repo-<verb>` directory that is itself a link is not reported. Its callers
+# each decide: retirement removes such a link as a link, the uninstaller and the
+# stale-skill sweep leave it.
+codex_skill_linked_parent() {
+  local path="$1" dir skills
+  # A doubled slash would hide the shape, and with it the link.
+  while [[ "$path" == *//* ]]; do path="${path//\/\///}"; done
+  dir="${path%/SKILL.md}"
+  skills="${dir%/*}"
+  [[ "$dir" != "$path" && "$skills" != "$dir" && "/$skills" == */"$CODEX_SKILLS_ROOT_REL" ]] || return 1
+  if [[ -L "${skills%/*}" ]]; then
+    printf '%s\n' "${skills%/*}"
+  elif [[ -L "$skills" ]]; then
+    printf '%s\n' "$skills"
+  elif [[ "${dir##*/}" == "$CODEX_SKILL_SLUG" && -L "$dir" ]]; then
+    printf '%s\n' "$dir"
+  else
+    return 1
+  fi
+}
+
 # codex_skill_is_managed <skill-md-path> [--include-pinned]
-# Older installed updaters use this predicate as their sole permission to
-# delete a stale command skill. A pin takes precedence over its managed marker.
-# Callers that handle pins separately can request the marker check alone.
+# True when <skill-md-path> is a regular file that carries the ownership marker
+# and is not reached through one of the links above. Nothing else is opened:
+# reading a FIFO would block until something wrote to it. Every writer and
+# remover asks this one question: the installer, the uninstaller, the resync and
+# retirement. The link rule is here, not in those callers, so that an installed
+# updater from an older release applies it too. That updater sources this file
+# from the clone, and uses this predicate as its sole permission to delete a
+# stale command skill and to stamp the Codex metadata.
+#
+# A path of another shape is judged on its marker alone, such as the
+# `./SKILL.md` a remover reads after `cd -P` into the directory it verified.
+#
+# A pin takes precedence over its managed marker. Callers that handle pins
+# separately can request the marker check alone.
 codex_skill_is_managed() {
   [[ -f "$1" ]] && grep -qF "$CODEX_MANAGED_MARKER" "$1" || return 1
+  ! codex_skill_linked_parent "$1" >/dev/null || return 1
   [[ "${2:-}" != --include-pinned && -n "${RESYNC_IGNORE_FILE:-}" ]] || return 0
   local root="${RESYNC_IGNORE_FILE%/"$RESYNC_IGNORE_REL"}"
   case "$1" in

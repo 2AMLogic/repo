@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # hooks/repo/tests/test-guard-destructive-reason-assert.sh
 #
-# Regression suite for the three reason-matching assertion helpers that
-# test-guard-destructive.sh defines for its own use (repo#1178, repo#1198):
+# Regression suite for the three reason-matching assertion helpers of the guard
+# suites (repo#1178, repo#1198):
 #
 #     assert_ask_reason_matches    assert_deny_reason_matches
 #     assert_ask_reason_lacks
+#
+# The first, with the print_labeled and print_raw helpers all three build their
+# FAIL block from, is defined once in lib/guard-destructive-reason-assert.sh
+# for test-guard-destructive.sh and the force-scope harness alike (repo#1673).
+# The other two are test-guard-destructive.sh's own.
 #
 # Each used to judge the guard's verdict with `echo "$reason" | grep -qE` under
 # `set -o pipefail`. `echo` flushes once per line and `grep -q` exits at the
@@ -15,9 +20,10 @@
 # the inverted form, a forbidden match reported PASS.
 #
 # The monolith hard-codes its GUARD path, so nothing here runs the real guard.
-# The helpers are lifted out of the monolith by name, run_guard is stubbed to
-# return canned output, and each helper's printed verdict and FAIL diagnostic
-# is checked. Two control cases run the old pipe spelling over the same fixture
+# The shared file is sourced as the suites source it, the monolith's own two
+# helpers are lifted out of it by name, run_guard is stubbed to return canned
+# output, and each helper's printed verdict and FAIL diagnostic is checked.
+# Two control cases run the old pipe spelling over the same fixture
 # to prove the fixture still trips it on this host, so the cases that expect a
 # correct verdict cannot pass vacuously.
 #
@@ -29,6 +35,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MONOLITH="$SCRIPT_DIR/test-guard-destructive.sh"
+SHARED="$SCRIPT_DIR/lib/guard-destructive-reason-assert.sh"
 RUN_SH="$SCRIPT_DIR/run.sh"
 NL=$'\n'
 
@@ -164,18 +171,42 @@ decision_json() {
         '{hookSpecificOutput: {permissionDecision: $d, permissionDecisionReason: .}}'
 }
 
-echo "-- lifting the helpers out of the monolith --"
+echo "-- loading the helpers --"
+
+# shellcheck source=lib/guard-destructive-reason-assert.sh
+. "$SHARED"
 
 missing=""
-for fn in print_labeled print_raw \
-          assert_ask_reason_matches assert_deny_reason_matches assert_ask_reason_lacks; do
-    define_fn "$fn" "$MONOLITH" || missing="$missing $fn"
+for fn in print_labeled print_raw assert_ask_reason_matches; do
+    declare -F "$fn" >/dev/null || missing="$missing $fn(shared)"
 done
+for fn in assert_deny_reason_matches assert_ask_reason_lacks; do
+    define_fn "$fn" "$MONOLITH" || missing="$missing $fn(monolith)"
+done
+LABEL="the shared file defines assert_ask_reason_matches and the two print helpers; the other two reason helpers lift from the monolith by name"
 if [[ -z "$missing" ]]; then
-    check 0 "the three reason helpers and their two print helpers lift from the monolith by name"
+    check 0 "$LABEL"
 else
-    check 1 "the three reason helpers and their two print helpers lift from the monolith by name" \
-        "no top-level definition in test-guard-destructive.sh for:$missing"
+    check 1 "$LABEL" \
+        "no definition in lib/guard-destructive-reason-assert.sh (shared) or top-level one in test-guard-destructive.sh (monolith) for:$missing"
+fi
+
+# A second definition in a suite or in the harness would be the one that suite
+# runs, with nothing here checking it: the harness's copy kept the character
+# counts and column-0 lines its twin had lost (repo#1673). Only grep status 1
+# means no file holds one.
+DEF_RE='^[[:space:]]*(function[[:space:]]+)?(print_labeled|print_raw|assert_ask_reason_matches)[[:space:]]*\(\)'
+other_files=()
+for f in "$SCRIPT_DIR"/*.sh "$SCRIPT_DIR"/lib/*.sh; do
+    [[ "$f" == "$SHARED" ]] || other_files+=("$f")
+done
+rc=0
+others="$(grep -HnE "$DEF_RE" "${other_files[@]}" 2>&1)" || rc=$?
+LABEL="no other file under hooks/repo/tests defines assert_ask_reason_matches or the two print helpers"
+if [[ $rc -eq 1 ]]; then
+    check 0 "$LABEL"
+else
+    check 1 "$LABEL" "grep exited $rc and printed:" "$(indent "$others")"
 fi
 
 # The two run.sh functions a FAIL block has to survive, lifted as well.

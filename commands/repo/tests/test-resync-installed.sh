@@ -699,6 +699,12 @@ fi
 assert_contains "resync's re-stamped metadata still records guardHookInstalled:false" \
     "$(cat "$GMETA")" '"guardHookInstalled": false'
 
+PATH="$UR_NOJQ_BIN" run_resync "$GTGT"
+assert_eq "resync without jq succeeds with a deferred guard" "0" "$RS_RC"
+assert_eq "resync without jq keeps guardHookInstalled false" "false" "$(jq .guardHookInstalled "$GMETA")"
+[[ ! -e "$GTGT/.claude/skills/repo/hooks/guard-destructive.sh" ]]
+assert_eq "resync without jq leaves the deferred guard absent" "0" "$?"
+
 # An unfiltered, non-deferred install (TGT, established above) must record
 # guardHookInstalled:true and keep refreshing a hand-deleted guard script — the
 # deferral is selective, not a blanket "resync never touches this file".
@@ -795,6 +801,7 @@ assert_not_contains "legacy re-stamp does not invent a guardHook policy" "$(cat 
 echo ""
 echo "-- version stamping keeps the C5/C6 split --"
 echo "99.9.9" >"$SRC/VERSION"
+ORIGINAL_INSTALL="$(jq -r .installed_at "$TGT/.claude/skills/repo/.install-local.json")"
 run_resync "$TGT"
 assert_eq "apply after a source version bump exits 0" "0" "$RS_RC"
 META="$(cat "$TGT/.claude/skills/repo/install-metadata.json")"
@@ -804,13 +811,53 @@ assert_not_contains "tracked metadata carries NO machine-local resync stamp (C5)
 assert_not_contains "tracked metadata carries no source path (C5)" "$META" '"source"'
 assert_contains "the gitignored sidecar records last_resync (C6)" "$SIDE" "last_resync"
 assert_contains "the sidecar still records the source path" "$SIDE" '"source"'
-assert_contains "the sidecar preserves the original install timestamp" "$SIDE" "installed_at"
+assert_contains "the sidecar preserves the original install timestamp" "$SIDE" "\"installed_at\": \"$ORIGINAL_INSTALL\""
 
 # A dry run must never stamp anything either.
 echo "99.9.10" >"$SRC/VERSION"
 run_resync "$TGT" --dry-run
 assert_contains "a dry run does not re-stamp the version" \
     "$(cat "$TGT/.claude/skills/repo/install-metadata.json")" '"version": "99.9.9"'
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- resync migrates the legacy inline install timestamp to the sidecar --"
+DATE_SRC="$SCRATCH/date-src"; DATE_TGT="$SCRATCH/date-tgt"
+new_source "$DATE_SRC"
+new_target "$DATE_TGT"
+do_install "$DATE_SRC" "$DATE_TGT" --skills=help --no-codex
+DATE_META="$DATE_TGT/.claude/skills/repo/install-metadata.json"
+DATE_SIDE="$DATE_TGT/.claude/skills/repo/.install-local.json"
+INLINE_TIME="2026-07-17T14:23:45Z"
+jq -c --arg src "$DATE_SRC" --arg stamp "$INLINE_TIME" '. + {source: $src, installed_at: $stamp}' \
+    "$DATE_META" >"$DATE_META.new" && mv "$DATE_META.new" "$DATE_META"
+rm -f "$DATE_SIDE"
+printf '{{INSTALL_DATE}}\n' >"$DATE_SRC/commands/repo/help.md"
+
+BEFORE="$(tree_fingerprint "$DATE_TGT")"
+run_resync "$DATE_TGT" --dry-run
+assert_eq "legacy preview sees the new template" "2" "$RS_RC"
+assert_eq "legacy preview writes nothing" "$BEFORE" "$(tree_fingerprint "$DATE_TGT")"
+
+for pass in first second; do
+    run_resync "$DATE_TGT"
+    assert_eq "legacy $pass apply succeeds" "0" "$RS_RC"
+    assert_eq "legacy $pass apply preserves the full timestamp" "$INLINE_TIME" "$(jq -r .installed_at "$DATE_SIDE")"
+    assert_eq "legacy $pass apply removes both inline fields" "false" \
+        "$(jq 'has("installed_at") or has("source")' "$DATE_META")"
+    assert_eq "legacy $pass apply renders only the install date" "2026-07-17" "$(cat "$DATE_TGT/.claude/commands/repo/help.md")"
+done
+assert_contains "the migrated date causes no drift on the second apply" "$RS_OUT" "Already in sync"
+
+jq -c '.installed_at = "2025-01-02T03:04:05Z"' "$DATE_META" >"$DATE_META.new" && mv "$DATE_META.new" "$DATE_META"
+PATH="$UR_NOJQ_BIN" run_resync "$DATE_TGT"
+assert_eq "resync with conflicting timestamps succeeds" "0" "$RS_RC"
+assert_eq "the sidecar timestamp wins over the inline value" "$INLINE_TIME" "$(jq -r .installed_at "$DATE_SIDE")"
+assert_eq "rendering also uses the sidecar date" "2026-07-17" "$(cat "$DATE_TGT/.claude/commands/repo/help.md")"
+assert_eq "resync without jq keeps filtered true" "true" "$(jq .filtered "$DATE_META")"
+assert_eq "resync without jq preserves the selected commands" '["help"]' "$(jq -c .commands "$DATE_META")"
+assert_eq "resync without jq installs no extra commands" "help.md" "$(ur_list_commands "$DATE_TGT")"
+assert_contains "resync without jq reports no drift" "$RS_OUT" "Already in sync"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -1845,6 +1892,141 @@ else
     ok "local reference + sibling: reinstall removes legacy sibling"
 fi
 assert_eq "local reference + sibling: reinstall keeps local remote.md byte-for-byte" "$LOCAL_REF_BODY" "$(cat "$UM_TGT/.agents/skills/repo/references/remote.md")"
+
+# Case C2 (repo#1657): local notes beside the guides. The migration removes
+# only the fixed pre-#676 command names, so a file the old installer never
+# wrote has no source counterpart and stays (C7). The hidden file and the
+# symlink are here because the migration visits both.
+MX_REL=".agents/skills/repo/references"
+MX_TGT="$SCRATCH/local-reference-notes"; new_target "$MX_TGT"
+do_install "$RSRC" "$MX_TGT"
+printf '%s\n' "team notes" >"$MX_TGT/$MX_REL/team.md"
+printf '%s\n' "hidden notes" >"$MX_TGT/$MX_REL/.local.md"
+ln -s team.md "$MX_TGT/$MX_REL/my-notes.md"
+mx_notes() {  # <target> [name...] -> the local notes as they stand on disk
+    local tgt="$1" f
+    shift
+    [[ $# -gt 0 ]] || set -- team.md .local.md my-notes.md
+    for f in "$@"; do
+        if [[ -L "$tgt/$MX_REL/$f" ]]; then
+            printf '%s SYMLINK %s\n' "$f" "$(readlink "$tgt/$MX_REL/$f")"
+        elif [[ -f "$tgt/$MX_REL/$f" ]]; then
+            printf '%s %s\n' "$f" "$(cat "$tgt/$MX_REL/$f")"
+        else
+            printf '%s MISSING\n' "$f"
+        fi
+    done
+}
+mx_dropped() {  # <resync-output> -> sorted paths on "would drop" / "removed" lines
+    printf '%s\n' "$1" | awk '$1 == "removed" { print $2 } $1 == "would" && $2 == "drop" { print $3 }' | LC_ALL=C sort
+}
+mx_lines() {  # <text> <fixed-string> -> the lines holding it
+    grep -F -- "$2" <<<"$1" || true
+}
+mx_guides() {  # <source> <target> -> how many of the source's guides the target holds
+    local g n=0
+    for g in "$1"/skills/repo/references/*.md; do
+        [[ ! -f "$2/$MX_REL/${g##*/}" ]] || n=$((n + 1))
+    done
+    printf '%s' "$n"
+}
+MX_NOTES="$(mx_notes "$MX_TGT")"
+MX_GUIDES="$(mx_guides "$RSRC" "$MX_TGT")"
+
+run_resync "$MX_TGT" --dry-run
+assert_eq "local notes: resync preview reports no drift" "0" "$RS_RC"
+assert_eq "local notes: resync preview drops nothing" "" "$(mx_dropped "$RS_OUT")"
+MX_IN_DRY="$(cd "$MX_TGT" && HOME="$FAKE_HOME" bash "$RSRC/install.sh" -y --dry-run "$MX_TGT" 2>&1)"
+assert_eq "local notes: install preview removes nothing" "" "$(mx_lines "$MX_IN_DRY" "migration: removes")"
+
+echo "legacy copy" >"$MX_TGT/$MX_REL/tidy.md"
+BEFORE="$(tree_fingerprint "$MX_TGT")"
+run_resync "$MX_TGT" --dry-run
+assert_eq "local notes + legacy copy: resync preview detects migration drift" "2" "$RS_RC"
+assert_eq "local notes + legacy copy: resync preview drops only the legacy copy" "$MX_REL/tidy.md" "$(mx_dropped "$RS_OUT")"
+assert_eq "local notes + legacy copy: resync preview lists the visible notes under left alone" \
+    "$MX_REL/my-notes.md
+$MX_REL/team.md" "$(extract_left_alone_paths "$RS_OUT")"
+assert_contains "local notes + legacy copy: resync preview counts one removal" "$RS_OUT" ", 1 removed"
+assert_eq "local notes + legacy copy: resync preview writes nothing" "$BEFORE" "$(tree_fingerprint "$MX_TGT")"
+MX_IN_DRY="$(cd "$MX_TGT" && HOME="$FAKE_HOME" bash "$RSRC/install.sh" -y --dry-run "$MX_TGT" 2>&1)"
+MX_IN_REMOVES="$(mx_lines "$MX_IN_DRY" "migration: removes")"
+assert_eq "local notes + legacy copy: install preview removes one path" "1" "$(grep -c . <<<"$MX_IN_REMOVES")"
+assert_contains "local notes + legacy copy: install preview removes the legacy copy" "$MX_IN_REMOVES" "/$MX_REL/tidy.md "
+assert_eq "local notes + legacy copy: install preview writes nothing" "$BEFORE" "$(tree_fingerprint "$MX_TGT")"
+
+run_resync "$MX_TGT"
+assert_eq "local notes + legacy copy: resync succeeds" "0" "$RS_RC"
+assert_eq "local notes + legacy copy: resync removes only the legacy copy" "$MX_REL/tidy.md" "$(mx_dropped "$RS_OUT")"
+assert_contains "local notes + legacy copy: resync counts one removal" "$RS_OUT" ", 1 removed"
+assert_eq "local notes + legacy copy: resync keeps the notes and the symlink" \
+    "$MX_NOTES
+tidy.md MISSING" "$(mx_notes "$MX_TGT"; mx_notes "$MX_TGT" tidy.md)"
+assert_eq "local notes + legacy copy: resync keeps every guide" "$MX_GUIDES" "$(mx_guides "$RSRC" "$MX_TGT")"
+run_resync "$MX_TGT" --quiet --dry-run
+assert_eq "local notes + legacy copy: preview after migration is clean" "0" "$RS_RC"
+
+echo "legacy copy" >"$MX_TGT/$MX_REL/tidy.md"
+MX_IN="$(cd "$MX_TGT" && HOME="$FAKE_HOME" bash "$RSRC/install.sh" -y "$MX_TGT" 2>&1)"
+MX_IN_REMOVES="$(mx_lines "$MX_IN" "Removed legacy ")"
+assert_eq "local notes + legacy copy: reinstall removes one path" "1" "$(grep -c . <<<"$MX_IN_REMOVES")"
+assert_contains "local notes + legacy copy: reinstall removes the legacy copy" "$MX_IN_REMOVES" "Removed legacy $MX_REL/tidy.md "
+assert_eq "local notes + legacy copy: reinstall keeps the notes and the symlink" \
+    "$MX_NOTES
+tidy.md MISSING" "$(mx_notes "$MX_TGT"; mx_notes "$MX_TGT" tidy.md)"
+assert_eq "local notes + legacy copy: reinstall keeps every guide" "$MX_GUIDES" "$(mx_guides "$RSRC" "$MX_TGT")"
+
+# Released updaters from v0.26.1 on still reach the migration through the two
+# wrappers, which print the removed paths and nothing else. They set
+# SOURCE_ROOT before they call, so it is set here too.
+echo "legacy copy" >"$MX_TGT/$MX_REL/tidy.md"
+# shellcheck disable=SC2016
+MX_OLD="$(SOURCE_ROOT="$RSRC" bash -c 'source "$SOURCE_ROOT/lib/codex-skill.sh" && codex_migrate_references "$1" "" true' _ "$MX_TGT" 2>&1)"
+assert_eq "local notes + legacy copy: older entry point previews only the legacy copy" "$MX_REL/tidy.md" "$MX_OLD"
+# shellcheck disable=SC2016
+MX_OLD="$(SOURCE_ROOT="$RSRC" bash -c 'source "$SOURCE_ROOT/lib/codex-skill.sh" && codex_migrate_references_preserving_local "$1"' _ "$MX_TGT" 2>&1)"
+assert_eq "local notes + legacy copy: older entry point removes only the legacy copy" "$MX_REL/tidy.md" "$MX_OLD"
+assert_eq "local notes + legacy copy: older entry point keeps the notes and the symlink" \
+    "$MX_NOTES
+tidy.md MISSING" "$(mx_notes "$MX_TGT"; mx_notes "$MX_TGT" tidy.md)"
+assert_eq "local notes + legacy copy: older entry point keeps every guide" "$MX_GUIDES" "$(mx_guides "$RSRC" "$MX_TGT")"
+
+# The legacy names are history, so nothing added later may widen them. Give the
+# source a `team` command and a guide that takes a legacy name. Help.md differs
+# from a legacy name only in case, and nocasematch must not make it match.
+MX_SRC="$SCRATCH/notes-src"; new_source "$MX_SRC"
+cat >"$MX_SRC/commands/repo/team.md" <<'EOF'
+---
+name: "team"
+description: "A command added after the flat copies were retired"
+domain: repo
+type: command
+user-invocable: true
+---
+# /repo:team
+EOF
+printf '%s\n' "# A current guide that takes a legacy command name" >"$MX_SRC/skills/repo/references/tidy.md"
+MX_NEW="$SCRATCH/notes-new-command"; new_target "$MX_NEW"
+do_install "$MX_SRC" "$MX_NEW"
+assert_file "later command and guide: the new command installs as its own skill" "$MX_NEW/.agents/skills/repo-team/SKILL.md"
+printf '%s\n' "team notes" >"$MX_NEW/$MX_REL/team.md"
+printf '%s\n' "case variant notes" >"$MX_NEW/$MX_REL/Help.md"
+MX_NEW_NOTES="$(mx_notes "$MX_NEW" team.md Help.md tidy.md)"
+assert_contains "later command and guide: the guide is installed under the legacy name" \
+    "$MX_NEW_NOTES" "tidy.md # A current guide that takes a legacy command name"
+BEFORE="$(tree_fingerprint "$MX_NEW")"
+RS_OUT="$(cd "$MX_NEW" && HOME="$FAKE_HOME" bash -O nocasematch "$RESYNC_SRC" --dry-run 2>&1)"
+RS_RC=$?
+assert_eq "later command and guide: nocasematch preview reports no drift" "0" "$RS_RC"
+assert_eq "later command and guide: nocasematch preview drops nothing" "" "$(mx_dropped "$RS_OUT")"
+assert_eq "later command and guide: nocasematch preview writes nothing" "$BEFORE" "$(tree_fingerprint "$MX_NEW")"
+RS_OUT="$(cd "$MX_NEW" && HOME="$FAKE_HOME" bash -O nocasematch "$RESYNC_SRC" 2>&1)"
+RS_RC=$?
+assert_eq "later command and guide: nocasematch resync succeeds" "0" "$RS_RC"
+assert_eq "later command and guide: resync keeps the notes and the guide" "$MX_NEW_NOTES" "$(mx_notes "$MX_NEW" team.md Help.md tidy.md)"
+MX_IN="$(cd "$MX_NEW" && HOME="$FAKE_HOME" bash "$MX_SRC/install.sh" -y "$MX_NEW" 2>&1)"
+assert_eq "later command and guide: reinstall removes nothing" "" "$(mx_lines "$MX_IN" "Removed legacy ")"
+assert_eq "later command and guide: reinstall keeps the notes and the guide" "$MX_NEW_NOTES" "$(mx_notes "$MX_NEW" team.md Help.md tidy.md)"
 
 # Case D: Replacement at an old installed path (one replaced local file beside
 # three authentic retired paths).

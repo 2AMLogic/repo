@@ -210,22 +210,38 @@ global_missing_dirs() {
 
 # global_mkdir_p <absolute-dir> — mkdir -p, recording in GLOBAL_CREATED every
 # component this call creates: the receipt's "created_dirs", which
-# uninstall.sh --global prunes only where they are empty. A dry run records
-# the same directories and creates none.
+# uninstall.sh --global prunes only where they are empty. Only what the call
+# finds missing, after mkdir -p succeeds: a directory that appeared since the
+# plan was listed is the user's, and is never recorded.
 global_mkdir_p() {
   local missing d
   missing="$(global_missing_dirs "$1")"
   if [[ -z "$missing" ]]; then return 0; fi
-  while IFS= read -r d; do
-    [[ -n "$d" ]] || continue
-    GLOBAL_CREATED+="$d"$'\n'
-  done <<<"$missing"
-  if [[ "$GLOBAL_DRY_RUN" == true ]]; then return 0; fi
   mkdir -p -- "$1" || error "could not create $1"
   while IFS= read -r d; do
     [[ -n "$d" ]] || continue
+    GLOBAL_CREATED+="$d"$'\n'
     info "Created directory $d"
   done <<<"$missing"
+  return 0
+}
+
+# global_new_dirs — the directories the plan would create, home-relative and
+# sorted without duplicates: the missing parents of the links it creates, of
+# the manifest and of the receipt. A listing only; global_mkdir_p records.
+global_new_dirs() {
+  local action p target note manifest d
+  manifest="$GLOBAL_HOME/$GLOBAL_MANIFEST_REL"
+  {
+    while IFS=$'\t' read -r action p target note; do
+      [[ "$action" == create ]] || continue
+      global_missing_dirs "${p%/*}"
+    done <<<"$GLOBAL_PLAN"
+    global_missing_dirs "${manifest%/*}"
+    global_missing_dirs "${GLOBAL_RECEIPT%/*}"
+  } | LC_ALL=C sort -u | while IFS= read -r d; do
+    printf '%s\n' "${d#"$GLOBAL_HOME"/}"
+  done
   return 0
 }
 
@@ -404,7 +420,6 @@ global_write_manifest() {
 
 # --- install side (`install.sh --global`) -------------------------------------
 
-GLOBAL_DRY_RUN=false
 GLOBAL_LINK_ROOT=""            # resolved link root
 GLOBAL_CHANNEL=""              # channel name
 GLOBAL_CHANNEL_HOME=""         # <link-root>/repo/<channel>
@@ -541,7 +556,6 @@ global_plan_text() {
       relink)    echo "  $p -> $target  (now points at $note)" ;;
       remove)    echo "  $p  (remove: $note off on this run)" ;;
     esac
-    if [[ "$action" == create ]]; then global_mkdir_p "${p%/*}"; fi
   done <<<"$GLOBAL_PLAN"
   if [[ "$GLOBAL_MANIFEST_UPDATED" == "$GLOBAL_MANIFEST_CURRENT" ]]; then
     echo "  $manifest  (unchanged)"
@@ -549,14 +563,12 @@ global_plan_text() {
     echo "  $manifest  (replace the entry for $GLOBAL_RECEIPT_ENTRY_PATH with $entry)"
   else
     echo "  $manifest  (register $entry under \"entries\" for Antigravity discovery)"
-    global_mkdir_p "${manifest%/*}"
   fi
   echo "  $GLOBAL_RECEIPT  (ownership receipt)"
-  global_mkdir_p "${GLOBAL_RECEIPT%/*}"
   while IFS= read -r d; do
     [[ -n "$d" ]] || continue
-    dirs="${dirs:+$dirs, }${d#"$GLOBAL_HOME"/}"
-  done < <(global_receipt_created_now)
+    dirs="${dirs:+$dirs, }$d"
+  done < <(global_new_dirs)
   if [[ -n "$dirs" ]]; then echo "  new directories: $dirs"; fi
   printf '%s' "$GLOBAL_NOTES"
   return 0
@@ -670,14 +682,13 @@ global_mode() {
   if [[ "$CLAUDE" != true ]]; then info "Claude Code links: skipped (--no-claude)"; fi
   if [[ "$CODEX" != true ]]; then info "Codex CLI links: skipped (--no-codex)"; fi
   echo ""
-  # The plan is listed from the same walk the apply step makes, with directory
-  # creation held back, so a dry run and the preview before the confirm write
-  # nothing (C4) and cannot drift from what is then applied.
-  GLOBAL_DRY_RUN=true
+  # The plan is listed from the same walk the apply step makes, so a dry run
+  # and the preview before the confirm write nothing (C4) and cannot drift from
+  # what is then applied. Directories are recorded by the writes alone: what
+  # the user creates while the prompt is up stays theirs.
   if [[ "$DRY_RUN" == true ]]; then echo "Would write:"; else echo "Will write:"; fi
   global_plan_text
   if [[ "$DRY_RUN" == true ]]; then exit 0; fi
-  GLOBAL_DRY_RUN=false
   echo ""
   confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
   global_apply

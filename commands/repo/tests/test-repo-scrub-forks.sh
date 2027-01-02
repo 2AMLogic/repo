@@ -159,6 +159,7 @@ case "$1" in
         exit 0
         ;;
       "search/repositories?q="*)
+        printf '%s\n' "$path" >>"$F/search-requests"
         field="unknown"
         [[ "$path" == *"in%3Adescription"* ]] && field=description
         [[ "$path" == *"in%3Areadme"* ]] && field=readme
@@ -308,6 +309,12 @@ assert_eq "absent path has no findings" '[]' "$(jq -c '.findings' <<<"$RUN_OUT")
 assert_eq "Contents request for the absent path" 'repos/other/fork/contents/docs/missing%231.txt?ref=release%2Fa%26b' \
     "$(tail -n 1 "$F/contents-requests")"
 
+write_contents "other/fork" "docs/item%01.txt" "data" "release%2Fa%26b"
+run_rsf sweep root/repo --path $'docs/item\001.txt' --json
+assert_eq "path with a control character -> exit 1" "1" "$RUN_RC"
+assert_eq "finding round-trips the control character through JSON" $'docs/item\001.txt' \
+    "$(jq -r '.findings[0].path' <<<"$RUN_OUT")"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- a fork predating the content is NOT a finding (presence-confirmed, not assumed) --"
@@ -448,6 +455,28 @@ assert_contains "finding names the detached fork" "$RUN_OUT" '"fork":"detached/r
 assert_contains "finding says it was found via fingerprint" "$RUN_OUT" '"discovered_via":"fingerprint-description"'
 assert_contains "finding has no forks-API parent (detached)" "$RUN_OUT" 'no forks-API edge'
 
+# A TSV round trip would double the backslash before the comparison.
+reset_fixtures
+write_root "root/repo" "$(fork_obj "root/repo" "root" main 'Tools for C:\work')"
+write_search description "$(fork_obj "detached/repo" "detached" main 'Tools for C:\work' | json_array)"
+write_contents "detached/repo" "secrets.txt" "still present"
+run_rsf sweep root/repo --path secrets.txt --json
+assert_eq "literal backslash in an exact description -> exit 1" "1" "$RUN_RC"
+assert_eq "backslash match identifies the detached fork" '["detached/repo","fingerprint-description"]' \
+    "$(jq -c '.findings[0] | [.fork,.discovered_via]' <<<"$RUN_OUT")"
+
+# In a UTF-8 locale Bash indexes characters, but URLs encode individual bytes.
+reset_fixtures
+write_root "root/repo" "$(fork_obj "root/repo" "root" main 'Internal tools — billing')"
+write_readme "root/repo" "# Cafés"
+utf8_locale="$(locale -a | LC_ALL=C awk 'tolower($0) ~ /utf-?8$/ {print; exit}')"
+LC_ALL="${utf8_locale:-C}" run_rsf sweep root/repo --path secrets.txt --json
+assert_eq "UTF-8 fingerprint searches complete" "0" "$RUN_RC"
+assert_contains "description query encodes the em dash as UTF-8" "$(cat "$F/search-requests")" \
+    '%22Internal%20tools%20%E2%80%94%20billing%22%20in%3Adescription'
+assert_contains "README query encodes the first line as UTF-8" "$(cat "$F/search-requests")" \
+    '%22%23%20Caf%C3%A9s%22%20in%3Areadme'
+
 # A candidate whose description is merely SIMILAR (not exact) is excluded —
 # the issue explicitly asks for "exact matches", not fuzzy ones.
 reset_fixtures
@@ -541,6 +570,7 @@ write_forks "root/repo" "$( { fork_obj "flaky/repo" "flaky" "main" ""; } | json_
 touch "$F/forks-fail-$(keysafe "flaky/repo")"
 run_rsf sweep root/repo --path secrets.txt --json
 assert_eq "mid-walk forks-API failure -> exit 2 (inconclusive, not an answer)" "2" "$RUN_RC"
+assert_contains "fork enumeration preserves the gh error" "$RUN_ERR" "gh: rate limit exceeded (stub)"
 assert_contains "message says INCONCLUSIVE" "$RUN_ERR" "INCONCLUSIVE"
 # (The error message itself quotes the phrase "not 'no forks found'" to
 # EXPLAIN what it refuses to claim — so assert against the actual clean-report
@@ -613,6 +643,26 @@ assert_contains "text mode warns loudly about scrambled fork/parent relationship
 assert_contains "text mode explains detachment/re-parenting risk" "$RUN_ERR" "RE-PARENT"
 assert_not_contains "warn-before-private never claims to have changed visibility itself" "$RUN_ERR" "made private"
 assert_not_contains "warn-before-private never claims to have changed visibility itself" "$RUN_ERR" "now private"
+
+# A regular file in the directory path blocks mkdir even when running as root.
+touch "$SCRATCH/blocked"
+REPO_SCRUB_FORKS_STATE_DIR="$SCRATCH/blocked/state" run_rsf warn-before-private root/repo
+assert_eq "cannot create snapshot directory -> exit 2" "2" "$RUN_RC"
+assert_contains "explains that the list was not saved" "$RUN_ERR" "not saved"
+assert_not_contains "no false snapshot confirmation" "$RUN_ERR" "snapshot written"
+REPO_SCRUB_FORKS_STATE_DIR="$SCRATCH/blocked/state" run_rsf warn-before-private root/repo --json
+assert_eq "cannot create snapshot directory in JSON mode -> exit 2" "2" "$RUN_RC"
+assert_contains "JSON mode explains the failure on stderr" "$RUN_ERR" "not saved"
+assert_eq "no JSON report for a missing snapshot" "" "$RUN_OUT"
+
+# The directory exists, but the snapshot path itself cannot be written.
+printf '%s\n' '#!/usr/bin/env bash' 'echo 20260101T000000Z' >"$STUB_DIR/date"
+chmod +x "$STUB_DIR/date"
+mkdir -p "$STATE_DIR/root_repo-forks-20260101T000000Z.json"
+REPO_SCRUB_FORKS_STATE_DIR="$STATE_DIR" run_rsf warn-before-private root/repo --json
+assert_eq "snapshot write failure -> exit 2" "2" "$RUN_RC"
+assert_contains "snapshot write failure is reported" "$RUN_ERR" "not saved"
+assert_eq "no JSON report for an unwritable snapshot" "" "$RUN_OUT"
 
 # ---------------------------------------------------------------------------
 echo ""
