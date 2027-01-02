@@ -509,7 +509,7 @@ elif codex_skill_is_managed "$CODEX_SKILL_MD"; then
   remove_installed_path "$CODEX_SKILL_REL"
   [[ "$LINKED" == true ]] || success "Removed $CODEX_SKILL_REL/"
 elif [[ -d "$CODEX_SKILL_DIR" ]]; then
-  warning "Left $CODEX_SKILL_REL/ in place: its SKILL.md carries no Repo Skills marker,"
+  warning "Left $CODEX_SKILL_REL/ in place: its SKILL.md carries no Repo Skills marker of its own,"
   warning "so it was authored elsewhere. Remove it by hand if you do want it gone."
 fi
 remove_agents_hooks_json

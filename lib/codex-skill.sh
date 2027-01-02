@@ -356,7 +356,9 @@ codex_skill_linked_parent() {
 # codex_skill_is_managed <skill-md-path> [--include-pinned]
 # True when <skill-md-path> is a regular file that carries the ownership marker
 # and is not reached through one of the links above. Nothing else is opened:
-# reading a FIFO would block until something wrote to it. Every writer and
+# reading a FIFO would block until something wrote to it. A SKILL.md that is
+# itself a link is refused first: the marker read through it is another
+# install's, and says nothing about the files beside the link. Every writer and
 # remover asks this one question: the installer, the uninstaller, the resync and
 # retirement. The link rule is here, not in those callers, so that an installed
 # updater from an older release applies it too. That updater sources this file
@@ -369,7 +371,7 @@ codex_skill_linked_parent() {
 # A pin takes precedence over its managed marker. Callers that handle pins
 # separately can request the marker check alone.
 codex_skill_is_managed() {
-  [[ -f "$1" ]] && grep -qF "$CODEX_MANAGED_MARKER" "$1" || return 1
+  [[ ! -L "$1" && -f "$1" ]] && grep -qF "$CODEX_MANAGED_MARKER" "$1" || return 1
   ! codex_skill_linked_parent "$1" >/dev/null || return 1
   [[ "${2:-}" != --include-pinned && -n "${RESYNC_IGNORE_FILE:-}" ]] || return 0
   local root="${RESYNC_IGNORE_FILE%/"$RESYNC_IGNORE_REL"}"

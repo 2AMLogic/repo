@@ -62,7 +62,8 @@
 # A marker reached through a symlinked `.agents`, `.agents/skills` or
 # `.agents/skills/repo` does not count: that skill belongs to wherever the link
 # points, so nothing there is refreshed, stamped or removed, and the skill is
-# reported as `skipped`.
+# reported as `skipped`. The same goes for a `repo` skill whose SKILL.md is
+# itself a link.
 #
 # EXPLICITLY OUT OF SCOPE (owned by install.sh / uninstall.sh, not by resync),
 # WITH ONE NARROW EXCEPTION for the pointer blocks' version token (repo#407):
@@ -999,6 +1000,9 @@ sync_claude_md_block
 sync_agents_md_block
 if [[ -n "$CODEX_LINKED_PARENT" ]]; then
   N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "$CODEX_SKILL_REL/SKILL.md" "symlinked parent ($CODEX_LINKED_PARENT is a link)"
+elif [[ "$CODEX_EMITTER" == true && -z "$CODEX_ROOT" && -L "$TARGET/$CODEX_SKILL_REL/SKILL.md" && -f "$TARGET/$CODEX_SKILL_REL/SKILL.md" ]] &&
+     grep -qF "$CODEX_MANAGED_MARKER" "$TARGET/$CODEX_SKILL_REL/SKILL.md"; then
+  N_SKIPPED=$((N_SKIPPED + 1)); report "skipped" "$YELLOW" "$CODEX_SKILL_REL/SKILL.md" "symlinked (the marker behind it is another install's)"
 fi
 
 i=0

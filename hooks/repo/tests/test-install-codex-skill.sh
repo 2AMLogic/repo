@@ -416,6 +416,11 @@ printf -- '---\nname: repo-mine\ndescription: someone else\n---\n\nMINE\n' \
 printf -- '---\nname: repo-linked\ndescription: reached through a link\n---\n\n%s\n' "$MARKER" \
     > "$T6N_PARENT/linked-skill/SKILL.md"
 ln -s "$T6N_PARENT/linked-skill" "$T6N/.agents/skills/repo-linked"
+# A real directory with local notes, where only SKILL.md is a link to a marked
+# file. The marker is the other install's, so the directory is foreign too.
+mkdir -p "$T6N/.agents/skills/repo-tidy"
+ln -s "$T6N_PARENT/linked-skill/SKILL.md" "$T6N/.agents/skills/repo-tidy/SKILL.md"
+printf '%s\n' 'local notes' > "$T6N/.agents/skills/repo-tidy/team-notes.md"
 # What the two halves of the split path named, seen from the parent directory.
 mkdir -p "$T6N_PARENT/consumer" "$T6N_PARENT/example/.agents/skills/repo-help"
 printf '%s\n' 'not the install' > "$T6N_PARENT/consumer/KEEP"
@@ -427,6 +432,7 @@ newline_outside_fp() {
 NL_TREE_FP="$(fingerprint "$T6N")"
 NL_OUTSIDE_FP="$(newline_outside_fp)"
 NL_MINE_FP="$(fingerprint "$T6N/.agents/skills/repo-mine")"
+NL_TIDY_FP="$(fingerprint "$T6N/.agents/skills/repo-tidy")"
 
 OUT6N="$(cd "$T6N_PARENT" && printf 'n\n' | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$T6N" 2>&1)"; RC6N=$?
 assert_eq       "newline path: declining exits 0"                    "0" "$RC6N"
@@ -436,6 +442,8 @@ assert_contains "newline path: the prompt lists the unmarked sibling as kept" \
                 "$OUT6N" "  .agents/skills/repo-mine/"
 assert_contains "newline path: the prompt lists the directory symlink as kept" \
                 "$OUT6N" "  .agents/skills/repo-linked/"
+assert_contains "newline path: the prompt lists the directory with a linked SKILL.md as kept" \
+                "$OUT6N" "  .agents/skills/repo-tidy/"
 assert_eq       "newline path: declining leaves the tree intact"     "$NL_TREE_FP" "$(fingerprint "$T6N")"
 assert_eq       "newline path: declining leaves its neighbours intact" \
                 "$NL_OUTSIDE_FP" "$(newline_outside_fp)"
@@ -449,6 +457,8 @@ assert_eq       "newline path: the unmarked sibling is intact" \
                 "$NL_MINE_FP" "$(fingerprint "$T6N/.agents/skills/repo-mine")"
 assert_eq       "newline path: the directory symlink still points at its target" \
                 "$T6N_PARENT/linked-skill" "$(readlink "$T6N/.agents/skills/repo-linked" 2>/dev/null)"
+assert_eq       "newline path: the linked SKILL.md and the notes beside it are intact" \
+                "$NL_TIDY_FP" "$(fingerprint "$T6N/.agents/skills/repo-tidy")"
 assert_eq       "newline path: nothing outside the target was removed" \
                 "$NL_OUTSIDE_FP" "$(newline_outside_fp)"
 
