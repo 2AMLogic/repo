@@ -316,14 +316,15 @@ host_render_into() {
   render <"$src" >"$dest" || error "could not render $src"
   render_assert_no_placeholders "$dest" \
     || error "Unsubstituted template placeholder(s) in $dest: ${RENDER_LEAKED[*]}"
-  if [[ "$is_exec" == 1 ]]; then chmod +x "$dest"; fi
+  if [[ "$is_exec" == 1 ]]; then chmod +x "$dest" || error "could not make $dest executable"; fi
   return 0
 }
 
 # host_stage_tree <dest-dir> — lay out the whole version tree under <dest-dir>:
 # VERSION and layout_version at the top (L1), the payload, and the Codex
 # surface pre-rendered once per version because it is the same for every
-# consumer (L1/L4).
+# consumer (L1/L4). Call it as a plain command: a condition (`if`, `!`, `||`)
+# turns errexit off for everything inside, so a failed step would go unnoticed.
 host_stage_tree() {
   local dest="$1" src_rel tree_rel is_exec guide cmd verb commands name
   mkdir -p "$dest/commands/repo" "$dest/skills/repo/hooks" "$dest/skills/repo/scripts" \
@@ -340,7 +341,7 @@ host_stage_tree() {
   done
   # The consumer's .agents/skills/repo link points to codex-skills itself.
   cp -R "$dest/skills/repo/references" "$dest/codex-skills/" || error "could not stage the Codex reference guides"
-  commands="$(list_commands | sort -u)"
+  commands="$(list_commands | sort -u)" || error "could not list the commands to stage"
   while IFS= read -r cmd; do
     [[ -n "$cmd" ]] || continue
     host_render_into "$SOURCE_ROOT/commands/repo/$cmd.md" "$dest/commands/repo/$cmd.md" 0
@@ -361,17 +362,6 @@ host_stage_tree() {
       || error "Unsubstituted template placeholder(s) in codex-skills/$name/SKILL.md: ${RENDER_LEAKED[*]}"
   done <<<"$commands"
   return 0
-}
-
-# host_stage_or_die <dest-dir> — stage the tree, or remove the staging directory
-# and exit 1. host_stage_tree reports through `error`, which exits; run in a
-# subshell so that exit is caught here and a failed render never leaves a
-# half-written staging directory behind (under the link root or in $TMPDIR).
-host_stage_or_die() {
-  if ! ( host_stage_tree "$1" ); then
-    rm -rf -- "$1"
-    exit 1
-  fi
 }
 
 # Compare entry types, stored execute bits, link targets and regular file
@@ -594,26 +584,26 @@ host_prune() {
 # no-op re-run does not touch so much as a directory mtime under it) and either
 # reported unchanged or refused — never rewritten, because a session may be
 # executing it. A new tree is staged as a sibling and rename(2)d into place, so
-# a reader sees no tree or the whole tree, never a partial one.
+# a reader sees no tree or the whole tree, never a partial one. However this
+# process exits, the EXIT trap removes the staged tree unless it was published.
+HOST_STAGE=""
 host_install() {
-  local tree stage
+  local tree
+  trap 'if [[ -n "$HOST_STAGE" ]]; then host_remove_tree "$HOST_STAGE"; fi' EXIT
   tree="$(linked_version_dir "$LINK_ROOT" "$VERSION")"
   if [[ -d "$tree" ]]; then
-    stage="$(mktemp -d "${TMPDIR:-/tmp}/repo-skills-host.XXXXXX")"
-    host_stage_or_die "$stage"
-    if host_trees_equal "$stage" "$tree"; then
-      rm -rf -- "$stage"
+    HOST_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/repo-skills-host.XXXXXX")"
+    host_stage_tree "$HOST_STAGE"
+    if host_trees_equal "$HOST_STAGE" "$tree"; then
       success "Version tree $tree is unchanged (byte-identical; immutable — nothing written)"
     else
-      rm -rf -- "$stage"
       error "version tree $tree already exists and differs from this source, and a version tree is immutable: a session may be executing it, so it is never rewritten in place. Host the new release under its own VERSION, or remove the old tree once no channel points at it: install.sh --host --root $(printf %q "$LINK_ROOT") --prune"
     fi
   elif [[ "$DRY_RUN" == true ]]; then
-    stage="$(mktemp -d "${TMPDIR:-/tmp}/repo-skills-host.XXXXXX")"
-    host_stage_or_die "$stage"
+    HOST_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/repo-skills-host.XXXXXX")"
+    host_stage_tree "$HOST_STAGE"
     echo "Would write version tree: $tree/"
-    ( cd "$stage" && find . -type f | LC_ALL=C sort | sed 's|^\./|  |' )
-    rm -rf -- "$stage"
+    ( cd "$HOST_STAGE" && find . -type f | LC_ALL=C sort | sed 's|^\./|  |' )
     if [[ -n "$LINK_CHANNEL" ]]; then
       # Printed here rather than via host_activate: the tree this dry run
       # describes does not exist yet, which host_activate is right to refuse.
@@ -622,17 +612,14 @@ host_install() {
     return 0
   else
     mkdir -p "$LINK_ROOT/$LINKED_TOOL/versions"
-    stage="$LINK_ROOT/$LINKED_TOOL/versions/.staging-$VERSION.$$"
-    host_remove_tree "$stage"
-    host_stage_or_die "$stage"
-    if ! chmod -R a-w "$stage"; then
-      host_remove_tree "$stage"
-      error "could not make the staged version tree read-only at $stage"
-    fi
-    if [[ -e "$tree" ]] || ! mv -- "$stage" "$tree" 2>/dev/null || [[ -d "$stage" ]]; then
-      host_remove_tree "$stage"
+    HOST_STAGE="$LINK_ROOT/$LINKED_TOOL/versions/.staging-$VERSION.$$"
+    host_remove_tree "$HOST_STAGE"
+    host_stage_tree "$HOST_STAGE"
+    chmod -R a-w "$HOST_STAGE" || error "could not make the staged version tree read-only at $HOST_STAGE"
+    if [[ -e "$tree" ]] || ! mv -- "$HOST_STAGE" "$tree" 2>/dev/null || [[ -d "$HOST_STAGE" ]]; then
       error "could not move the staged tree into place at $tree (a concurrent install may have created it; re-run to verify it)"
     fi
+    HOST_STAGE=""
     success "Wrote version tree $tree ($(cd "$tree" && find . -type f | wc -l | tr -d ' ') files; immutable)"
   fi
   if [[ -n "$LINK_CHANNEL" ]]; then
