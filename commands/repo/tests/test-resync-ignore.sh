@@ -102,6 +102,29 @@ do_install() {  # <source> <target> [extra install.sh args...]
     IN_RC=$?
 }
 
+# do_install, with every pin report failing to print: an exported `echo` fails on
+# the lines honor_pin() prints and passes everything else through. That is what a
+# full disk or a closed pipe does to the real one, made deterministic and without
+# /dev/full, which macOS lacks. Each refused line goes to <log>, so a case can
+# show that the failure it depends on did happen.
+do_install_pin_report_fails() {  # <source> <target> <log> [extra install.sh args...]
+    local src="$1" tgt="$2" log="$3"; shift 3
+    : >"$log"
+    IN_OUT="$(
+        # shellcheck disable=SC2317  # called by install.sh, through export -f
+        echo() {
+            if [[ "$*" == *"Pinned (repo-owned"* || "$*" == *"if you want the shipped copy back."* ]]; then
+                printf '%s\n' "$*" >>"$PIN_REPORT_LOG"
+                return 1
+            fi
+            builtin echo "$@"
+        }
+        export -f echo
+        cd "$tgt" && PIN_REPORT_LOG="$log" HOME="$FAKE_HOME" bash "$src/install.sh" -y "$@" "$tgt" 2>&1
+    )"
+    IN_RC=$?
+}
+
 RS_OUT=""; RS_RC=0
 run_resync() {  # <target> [args...] — cwd = target, as a consumer would run it
     local tgt="$1"; shift
@@ -489,6 +512,73 @@ assert_matches "the command count reports what was written, and the pin separate
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "7b. The same first install with the Codex surface names each absent pinned skill (repo#1662)"
+# ---------------------------------------------------------------------------
+# The Codex router and the repo-<verb> skills are generated outside
+# install_file(), and each had a pin branch of its own. The router's said "left
+# alone" whether or not the file existed. A command skill's only raised the
+# "N left alone" total, which cannot say WHICH skill the consumer now lacks.
+# Both now make the check install_file() makes.
+#
+# One exact pin per target, in .repo/resync-ignore, so nothing here depends on
+# overlapping entries or on a gitignore rule.
+#
+# `repo-help` is the positive control. It is unpinned, so the same run must
+# create it: an install that skipped the whole Codex surface would also leave
+# the pinned skill absent, and the absence checks alone would pass for nothing.
+CODEX_SCRUB=".agents/skills/repo-scrub/SKILL.md"
+CODEX_HELP=".agents/skills/repo-help/SKILL.md"
+CODEX_ROUTER=".agents/skills/repo/SKILL.md"
+T7C="$SCRATCH/t7c"; new_target "$T7C"
+mkdir -p "$T7C/.repo"
+printf '%s\n' "$CODEX_SCRUB" >"$T7C/$REPO_IGNORE_REL"
+do_install "$SRC" "$T7C"
+assert_eq "a first Codex install with a pinned command skill exits 0" "0" "$IN_RC"
+if [[ ! -e "$T7C/$CODEX_SCRUB" && ! -L "$T7C/$CODEX_SCRUB" ]]; then
+    ok "a pinned command skill is not created by a first install"
+else
+    no "a pinned command skill is not created by a first install"
+fi
+assert_eq "the installer warns, once, that the pinned command skill is absent" "1" \
+    "$(grep -cF "Pinned (repo-owned) but absent: $CODEX_SCRUB" <<<"$IN_OUT")"
+assert_contains "the warning names the pin list to edit" "$IN_OUT" \
+    "remove the entry from $REPO_IGNORE_REL if you want the shipped copy back."
+assert_not_contains "an absent command skill is not reported as left alone" "$IN_OUT" \
+    "Pinned (repo-owned, left alone): $CODEX_SCRUB"
+if [[ -f "$T7C/$CODEX_HELP" ]]; then
+    ok "an unpinned command skill is still installed (positive control)"
+else
+    no "an unpinned command skill is still installed (positive control)"
+fi
+assert_matches "the skill total still counts the pin" "$IN_OUT" \
+    'Installed [0-9]+ per-command Codex skills \(\.agents/skills/repo-\*/\) \(1 left alone: pinned or not ours\)'
+assert_not_contains "a pin that was honored is not also called dead" "$IN_OUT" "pin had no effect"
+
+# The router is written by its own branch, so it gets its own target. Before
+# repo#1662 this run said "Pinned (repo-owned, left alone)" about a file that
+# was not there.
+T7R="$SCRATCH/t7r"; new_target "$T7R"
+mkdir -p "$T7R/.repo"
+printf '%s\n' "$CODEX_ROUTER" >"$T7R/$REPO_IGNORE_REL"
+do_install "$SRC" "$T7R"
+assert_eq "a first Codex install with a pinned router exits 0" "0" "$IN_RC"
+if [[ ! -e "$T7R/$CODEX_ROUTER" && ! -L "$T7R/$CODEX_ROUTER" ]]; then
+    ok "a pinned router is not created by a first install"
+else
+    no "a pinned router is not created by a first install"
+fi
+assert_eq "the installer warns, once, that the pinned router is absent" "1" \
+    "$(grep -cF "Pinned (repo-owned) but absent: $CODEX_ROUTER" <<<"$IN_OUT")"
+assert_not_contains "an absent router is not reported as left alone" "$IN_OUT" \
+    "Pinned (repo-owned, left alone): $CODEX_ROUTER"
+if [[ -f "$T7R/$CODEX_HELP" ]]; then
+    ok "the command skills beside a pinned router are still installed (positive control)"
+else
+    no "the command skills beside a pinned router are still installed (positive control)"
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
 echo "8. --dry-run: a pin is reported, and never counted as drift"
 # ---------------------------------------------------------------------------
 # A pinned file that diverges from upstream forever would otherwise make
@@ -542,9 +632,105 @@ if [[ -f "$T10/$CODEX_REF" ]]; then
     if has_local_mark "$T10/$CODEX_REF"; then ok "a pinned Codex reference survives a resync"; else no "a pinned Codex reference survives a resync"; fi
     do_install "$SRC" "$T10"
     if has_local_mark "$T10/$CODEX_REF"; then ok "a pinned Codex reference survives a reinstall"; else no "a pinned Codex reference survives a reinstall"; fi
+    # C10 wants each honored pin NAMED in the run's per-file output. The bytes
+    # survived before repo#1662 as well, but the only trace of the pin in the
+    # output was a total: "1 left alone: pinned or not ours".
+    assert_eq "the reinstall names the pinned Codex skill exactly once" "1" \
+        "$(grep -cF "Pinned (repo-owned, left alone): $CODEX_REF" <<<"$IN_OUT")"
+    assert_not_contains "a pinned Codex skill that exists is not reported as absent" "$IN_OUT" \
+        "Pinned (repo-owned) but absent: $CODEX_REF"
+    assert_contains "the skill total still counts it" "$IN_OUT" "(1 left alone: pinned or not ours)"
 else
     skip "a pinned Codex reference survives a resync" "no Codex surface installed in this fixture"
     skip "a pinned Codex reference survives a reinstall" "no Codex surface installed in this fixture"
+    skip "the reinstall names the pinned Codex skill exactly once" "no Codex surface installed in this fixture"
+    skip "a pinned Codex skill that exists is not reported as absent" "no Codex surface installed in this fixture"
+    skip "the skill total still counts it" "no Codex surface installed in this fixture"
+fi
+
+# Pin the hand-authored tidy skill too, so checking pins before ownership would
+# replace its ownership warning with a pin report. The total counts both skips
+# (tidy and scrub), the typo is still a dead pin, and help is written.
+CODEX_TIDY=".agents/skills/repo-tidy/SKILL.md"
+CODEX_TYPO=".agents/skills/repo-scrubb/SKILL.md"
+T10M="$SCRATCH/t10m"; new_target "$T10M"
+mkdir -p "$T10M/.repo" "$T10M/${CODEX_TIDY%/*}"
+printf '%s\n' '---' 'name: repo-tidy' 'description: our own tidy skill' '---' '' 'Hand-authored.' \
+    >"$T10M/$CODEX_TIDY"
+T10M_HAND="$(cksum <"$T10M/$CODEX_TIDY")"
+printf '%s\n' "$CODEX_REF" "$CODEX_TIDY" "$CODEX_TYPO" >"$T10M/$REPO_IGNORE_REL"
+do_install "$SRC" "$T10M" --skills=scrub,tidy
+assert_eq "a mixed Codex install exits 0" "0" "$IN_RC"
+assert_eq "the hand-authored skill is byte-identical afterwards" "$T10M_HAND" "$(cksum <"$T10M/$CODEX_TIDY")"
+assert_contains "the hand-authored skill gets the ownership warning" "$IN_OUT" \
+    "$CODEX_TIDY exists but carries no Repo Skills marker; leaving it untouched"
+assert_not_contains "the hand-authored skill is not reported as a pin" "$IN_OUT" \
+    "Pinned (repo-owned, left alone): $CODEX_TIDY"
+assert_eq "the pinned skill beside it is named once" "1" \
+    "$(grep -cF "Pinned (repo-owned) but absent: $CODEX_REF" <<<"$IN_OUT")"
+assert_contains "a pin that matches no skill is still reported as dead" "$IN_OUT" \
+    "pin had no effect: '$CODEX_TYPO'"
+assert_contains "the total counts one written and two left alone" "$IN_OUT" \
+    "Installed 1 per-command Codex skills (.agents/skills/repo-*/) (2 left alone: pinned or not ours)"
+if [[ -f "$T10M/$CODEX_HELP" ]]; then
+    ok "the skill nobody claimed is written"
+else
+    no "the skill nobody claimed is written"
+fi
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "10b. A pin report that cannot be printed never costs the pinned file (repo#1662)"
+# ---------------------------------------------------------------------------
+# honor_pin() is called as a condition, so its exit status IS the write decision,
+# and bash ignores errexit inside it. If it ended on the status of its last
+# message, one failed write to stdout would read as "not pinned", and the
+# installer would render over the consumer's edit. All three callers are covered:
+# install_file(), the Codex router and a per-command skill. Each is tried with an
+# edited file, which must keep its bytes, and with an absent one, which must stay
+# absent.
+T10F="$SCRATCH/t10f"; new_target "$T10F"
+T10F_LOG="$SCRATCH/t10f-pin-report.log"
+do_install "$SRC" "$T10F" --skills=scrub
+assert_eq "the baseline install exits 0" "0" "$IN_RC"
+mkdir -p "$T10F/.repo"
+printf '%s\n' "$SCRUB_DST" "$CODEX_ROUTER" "$CODEX_SCRUB" >"$T10F/$REPO_IGNORE_REL"
+for rel in "$SCRUB_DST" "$CODEX_ROUTER" "$CODEX_SCRUB"; do
+    customize "$T10F/$rel"
+done
+T10F_BEFORE="$(cd "$T10F" && cksum "$SCRUB_DST" "$CODEX_ROUTER" "$CODEX_SCRUB")"
+do_install_pin_report_fails "$SRC" "$T10F" "$T10F_LOG" --skills=scrub
+assert_eq "the reinstall runs to the end" "0" "$IN_RC"
+for rel in "$SCRUB_DST" "$CODEX_ROUTER" "$CODEX_SCRUB"; do
+    assert_eq "the report for the edited $rel did fail (precondition)" "1" \
+        "$(grep -cF "Pinned (repo-owned, left alone): $rel" "$T10F_LOG")"
+    if has_local_mark "$T10F/$rel"; then
+        ok "the edited $rel survives its failed report"
+    else
+        no "the edited $rel survives its failed report"
+    fi
+done
+assert_eq "all three edited files are byte-identical" "$T10F_BEFORE" \
+    "$(cd "$T10F" && cksum "$SCRUB_DST" "$CODEX_ROUTER" "$CODEX_SCRUB")"
+
+T10G="$SCRATCH/t10g"; new_target "$T10G"
+mkdir -p "$T10G/.repo"
+cp "$T10F/$REPO_IGNORE_REL" "$T10G/$REPO_IGNORE_REL"
+do_install_pin_report_fails "$SRC" "$T10G" "$T10F_LOG" --skills=scrub
+assert_eq "a first install runs to the end" "0" "$IN_RC"
+assert_eq "the closing line of all three absent reports did fail (precondition)" "3" \
+    "$(grep -cF "if you want the shipped copy back." "$T10F_LOG")"
+for rel in "$SCRUB_DST" "$CODEX_ROUTER" "$CODEX_SCRUB"; do
+    if [[ ! -e "$T10G/$rel" && ! -L "$T10G/$rel" ]]; then
+        ok "the absent $rel stays absent after its failed report"
+    else
+        no "the absent $rel stays absent after its failed report"
+    fi
+done
+if [[ -f "$T10G/$CODEX_HELP" ]]; then
+    ok "an unpinned command skill is still installed (positive control)"
+else
+    no "an unpinned command skill is still installed (positive control)"
 fi
 
 # ---------------------------------------------------------------------------
