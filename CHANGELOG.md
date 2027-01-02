@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.31.35 (2027-01-02)
+
+- **`repo-org-policy.py check-app` checks only the Renovate App (#1727).** The unused `--app-slug` option is gone: for any other App, it printed Renovate's install link. Passing it now fails as an unknown argument. Output for Renovate is unchanged.
+
 ## 0.31.34 (2027-01-02)
 
 - `install.sh` now skips symlinked `.agents/skills/repo-<verb>` directories
