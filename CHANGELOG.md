@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.31.30 (2027-01-02)
+
+- Re-running `install.sh` or `resync-installed.sh` no longer deletes your own
+  files from `.agents/skills/repo/references/`. The one-time cleanup of the
+  command copies that releases before 0.26.0 installed there removed every
+  Markdown file or symlink that was not a current guide, hidden ones included.
+  It now removes only the 24 file names those releases installed, such as
+  `tidy.md`. A file you edited at one of those names still needs a pin (#1657).
+
 ## 0.31.29 (2027-01-02)
 
 - **`install.sh --global` no longer records as its own the directories a user creates while its confirmation prompt is up, so `uninstall.sh --global` leaves them (#1668).** The preview before the prompt ran the same directory writer as the apply step, under an internal dry-run switch that held back the `mkdir -p` but not the record: every parent directory the plan would need was appended to the run's list of created directories before the prompt and stayed there. So `mkdir -p ~/.claude/commands` from another shell, then confirming, put `.claude` and `.claude/commands` into the receipt's `created_dirs` although the installer found them there, and uninstall pruned them once empty. The preview now lists the missing parents of the links, the manifest and the receipt as a plan line only — `new directories: …`, each directory once, and no such line over an installed home — and the writer records a directory only after its `mkdir -p` succeeds. A fresh install writes a byte-identical receipt; one written before this release cannot tell a mistaken claim from genuine ownership. `commands/repo/tests/test-global-install.sh` answers the real prompt on a pseudo-terminal, with directories created in the meantime, and checks the receipt and the uninstall; `--dry-run` still lists the plan and exits without writing.
