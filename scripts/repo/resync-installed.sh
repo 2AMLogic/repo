@@ -649,9 +649,9 @@ elif [[ "$CODEX_EMITTER" == true ]] && codex_skill_is_managed "$TARGET/$CODEX_SK
 fi
 
 # recheck_codex_root — ask again whether the Codex surface is this repository's,
-# before each step that removes from it or stamps it. The plan was made from an
-# earlier answer, and the directory can have been replaced by a link since. Once
-# it has, CODEX_ROOT is cleared, so every later Codex step stands down too.
+# before removing, sweeping or stamping files. A link or an unmarked router
+# can replace the directory after planning. Clear CODEX_ROOT in either case
+# so every later Codex step stands down too.
 recheck_codex_root() {
   local link
   [[ -n "$CODEX_ROOT" ]] || return 1
@@ -1225,6 +1225,8 @@ resync_ignore_warn_dead_pins
 # ---------------------------------------------------------------------------
 if [[ "$GITIGNORE_CHECK_AVAILABLE" == true ]]; then
   if [[ "$DEV_INSTALL" != true ]] && declare -F run_gitignore_sweep >/dev/null; then
+    # Migration or stale skill cleanup may have revoked ownership since retirement.
+    recheck_codex_root || CODEX_MANAGED=false
     run_gitignore_sweep "$TARGET" "$CODEX_MANAGED"
   else
     # Keep the original sweep for older sources and dev installs, where
