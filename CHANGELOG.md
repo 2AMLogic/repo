@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.31.34 (2027-01-02)
+
+- `install.sh` now skips symlinked `.agents/skills/repo-<verb>` directories
+  and lists them as skipped in `--dry-run`. Installing a command can no longer
+  create or overwrite `SKILL.md` in another checkout through such a link, even
+  one that replaces the directory while the install is running (#1667).
+
 ## 0.31.33 (2027-01-02)
 
 - `install.sh --global` and `uninstall.sh --global` now stop before writing
