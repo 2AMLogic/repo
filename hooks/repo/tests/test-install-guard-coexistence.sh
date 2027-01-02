@@ -127,6 +127,14 @@ echo "-- another guard already wired: --guard-engine=rust installs no engine --"
 
 T1R="$(new_target foreign-guard-rust)"
 seed_foreign_guard "$T1R"
+DRY1R="$(bash "$INSTALL_SH" -y --dry-run --guard-engine=rust "$T1R" 2>&1)"; RC1RD=$?
+assert_eq "dry-run with another guard exits 0" "0" "$RC1RD"
+assert_contains "dry-run reports deferral" "$DRY1R" "guard-destructive.sh skipped"
+assert_not_contains "dry-run omits the Rust binary" "$DRY1R" "bin/loom-guard"
+assert_not_contains "dry-run defers PreToolUse to the existing guard" "$DRY1R" "merge PreToolUse"
+assert_contains "dry-run still wires the handoff hook" "$DRY1R" "merge SessionStart"
+assert_contains "dry-run drops the Antigravity guard" "$DRY1R" "drop repo-skills-guard"
+
 OUT1R="$(REPO_LOOM_GUARD_RELEASE_BASE="file:///nonexistent/loom-guard" bash "$INSTALL_SH" -y --guard-engine=rust "$T1R" 2>&1)"; RC1R=$?
 
 assert_eq "install exits 0" "0" "$RC1R"
@@ -142,6 +150,12 @@ echo ""
 echo "-- no existing guard: unchanged happy path --"
 
 T2="$(new_target no-guard)"
+DRY2="$(bash "$INSTALL_SH" -y --dry-run "$T2" 2>&1)"; RC2D=$?
+assert_eq "fresh dry-run exits 0" "0" "$RC2D"
+assert_contains "fresh dry-run wires the guard" "$DRY2" "merge PreToolUse"
+assert_contains "fresh dry-run wires the handoff hook" "$DRY2" "merge SessionStart"
+assert_contains "fresh dry-run includes the Antigravity guard" "$DRY2" " + repo-skills-guard"
+
 OUT2="$(bash "$INSTALL_SH" -y "$T2" 2>&1)"; RC2=$?
 
 assert_eq "install exits 0" "0" "$RC2"

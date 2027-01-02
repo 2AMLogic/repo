@@ -72,8 +72,6 @@ TOOLCHAIN_INPUTS = {
     "go": ["go.mod", "go.sum"],
     "docker": ["Dockerfile", ".dockerignore"],
 }
-LOCKFILES = {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "npm-shrinkwrap.json",
-             "uv.lock", "poetry.lock", "Pipfile.lock", "Cargo.lock", "go.sum"}
 
 RECOMMENDED_CONCURRENCY = (
     "concurrency:\n"
@@ -110,9 +108,6 @@ PR_FILES_API_LIMIT = 3000
 PR_COMMITS_PER_PAGE = 100
 PR_COMMITS_API_LIMIT = 250
 PR_LIST_PER_PAGE = 100
-# Findings whose estimate includes avoided default-branch runs. They describe
-# overlapping populations, so aggregation takes the largest, never the sum.
-DEFAULT_BRANCH_MEASURES = ("default-branch-overlap", "heavy-default-branch")
 
 class YamlError(Exception):
     pass
@@ -2044,7 +2039,12 @@ def gather_history(gh, repo, max_runs=100, days=30, jobs_sample=20, pr_sample=30
 
 
 def estimate(findings, history):
-    """Fill estMinutesSaved (over the sampled window) where a finding is measurable."""
+    """Fill estMinutesSaved where a finding is measurable.
+
+    Each branch below measures over the workflow's sampled runs. A figure that
+    was measured is then scaled to the workflow's true run count for the
+    window, whichever finding it belongs to; one that was not stays missing.
+    """
     if history is None:
         return
     for f in findings:
@@ -2138,8 +2138,7 @@ def estimate(findings, history):
             f["estNote"] = (f"not measured (cache hit/miss needs job logs); workflow averages "
                             f"{per_run} runner-min/run over {stats['runs']} runs")
         scale = stats.get("scale", 1.0)
-        if scale > 1.0 and f["measure"] in ("doc-only-pr-runs", "superseded-pr-runs",
-                                            "duplicate-push-runs", "default-branch-overlap"):
+        if scale > 1.0 and f.get("estMinutesSaved") is not None:
             for key in ("estMinutesSaved", "estDefaultBranchMinutes"):
                 if f.get(key) is not None:
                     f[key] = round(f[key] * scale, 1)
@@ -2385,7 +2384,7 @@ def run_report(args, gh=None):
                 if threshold is None:
                     threshold = DEFAULT_HEAVY_MAIN_MINUTES_PER_DAY
                 findings += heavy_findings(workflows, hist, branch, threshold)
-                estimate([f for f in findings if f["measure"] != "heavy-default-branch"], hist)
+                estimate(findings, hist)
                 history_info = {"state": "measured", "since": hist["since"], "runs": len(hist["runs"]),
                                 "prSampled": hist["prSampled"], "prSeen": hist["prSeen"],
                                 "perWorkflow": hist["perWorkflow"], "defaultBranchRuns": hist["main"],
