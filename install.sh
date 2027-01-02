@@ -1977,7 +1977,7 @@ install_codex_command_skills() {
       # The preview lists pins separately below the planned payload paths.
       echo "  $dir/SKILL.md"
       continue
-    elif ! resync_ignore_is_pinned "$rel/SKILL.md"; then
+    elif ! honor_pin "$rel/SKILL.md"; then
       # Generate a copy even under --dev so the skill has Codex frontmatter.
       tmp="$(mktemp)"
       if ! codex_command_skill_render "$SOURCE_ROOT/commands/repo/$cmd.md" >"$tmp"; then
@@ -2195,6 +2195,33 @@ replace_payload_link() (  # <source-abs> <dest-abs> <label> [mode]
   esac || error "could not replace the symlink $3 with a rendered copy"
 )
 
+# honor_pin <dest-rel> — the one C10 check-and-report for a payload destination,
+# whichever code writes it: install_file() for the copied files, and the Codex
+# router and repo-<verb> skills, which are generated (never symlinked, even
+# under --dev) and so are written outside install_file(). True (0) when the
+# path is pinned, after naming it in the per-file output: as left alone when it
+# exists, and as absent when it does not. Absent is a warning, because then
+# nothing provides the file; a count of skills "left alone" cannot say which
+# one is missing (repo#1662).
+#
+# Call it in the current shell, never in `$(...)` or a pipeline:
+# resync_ignore_is_pinned() records the match for the dead-pin report, and a
+# subshell would drop it.
+#
+# The closing `return 0` is load-bearing. Callers use this as a condition, where
+# errexit is off, so without it a message that fails to print (closed pipe, full
+# disk) would answer "not pinned" and the caller would overwrite the file.
+honor_pin() {
+  resync_ignore_is_pinned "$1" || return 1
+  if [[ -e "$TARGET/$1" || -L "$TARGET/$1" ]]; then
+    info "Pinned (repo-owned, left alone): $1"
+  else
+    warning "Pinned (repo-owned) but absent: $1 — nothing provides this file now;"
+    warning "remove the entry from $(resync_ignore_pin_lists_txt "$TARGET") if you want the shipped copy back."
+  fi
+  return 0
+}
+
 install_file() {  # <source-abs> <dest-abs> <label> [=rwx for an executable payload]
   local rel="${2#"$TARGET"/}" _d
   INSTALL_FILE_SKIPPED=false
@@ -2207,14 +2234,8 @@ install_file() {  # <source-abs> <dest-abs> <label> [=rwx for an executable payl
     fi
     _d="$(dirname "$_d")"
   done
-  if resync_ignore_is_pinned "$rel"; then
+  if honor_pin "$rel"; then
     INSTALL_FILE_SKIPPED=true
-    if [[ -e "$2" || -L "$2" ]]; then
-      info "Pinned (repo-owned, left alone): $rel"
-    else
-      warning "Pinned (repo-owned) but absent: $rel — nothing provides this file now;"
-      warning "remove the entry from $(resync_ignore_pin_lists_txt "$TARGET") if you want the shipped copy back."
-    fi
     return 0
   fi
   if [[ "$DEV" == true ]]; then
@@ -2721,10 +2742,10 @@ else
   mkdir -p "$TARGET/$CODEX_SKILL_REL"
   # Not an install_file() call (it is generated, never symlinked), so the C10 pin
   # has to be consulted explicitly here — a pin honored on the Claude surface but
-  # not the Codex one would be a pin only half the time.
-  if resync_ignore_is_pinned "$CODEX_SKILL_REL/SKILL.md"; then
-    info "Pinned (repo-owned, left alone): $CODEX_SKILL_REL/SKILL.md"
-  else
+  # not the Codex one would be a pin only half the time. honor_pin() is the check
+  # install_file() makes, so a pinned router that was never installed is reported
+  # as absent here too, not as left alone.
+  if ! honor_pin "$CODEX_SKILL_REL/SKILL.md"; then
     CODEX_SKILL_TMP="$(mktemp)"
     if codex_skill_render "$SOURCE_ROOT/skills/repo/SKILL.md" "$COMMANDS" >"$CODEX_SKILL_TMP"; then
       assert_no_placeholders "$CODEX_SKILL_TMP" "$CODEX_SKILL_REL/SKILL.md"
