@@ -146,6 +146,20 @@ GLOBAL_RECEIPT_MANIFEST_CREATED=false  # receipt: the installer created skills.j
 GLOBAL_RECEIPT_ENTRY_PATH=""           # receipt: the skills.json entry the installer added
 GLOBAL_CREATED=""                      # this run: absolute directories the installer created
 
+# Install and uninstall each build one ordered link plan. An empty target
+# means absence. Only removals for a disabled surface carry a surface name.
+GLOBAL_LINK_PATH=()
+GLOBAL_LINK_BEFORE=()
+GLOBAL_LINK_AFTER=()
+GLOBAL_LINK_DISABLED_SURFACE=()
+
+global_plan_link() {  # <absolute-path> <previous-target> <desired-target> [disabled-surface]
+  GLOBAL_LINK_PATH+=("$1")
+  GLOBAL_LINK_BEFORE+=("$2")
+  GLOBAL_LINK_AFTER+=("$3")
+  GLOBAL_LINK_DISABLED_SURFACE+=("${4:-}")
+}
+
 # Every user-level link of the global layout, flags aside:
 # <home-relative-path>TAB<channel-subdirectory>TAB<surface>. What --global
 # writes and what uninstall.sh --global looks for are both this list.
@@ -167,21 +181,37 @@ global_spec_sub() {
   return 1
 }
 
-# global_link_channel_home <absolute-link> <channel-subdirectory> — the
-# <root>/repo/<channel> directory a user-level link points at, when it has the
-# shape this installer writes. Lexical on purpose, like
-# linked_surface_channel: an unmounted channel still belongs to us, and a link
-# to anywhere else belongs to whoever made it.
-global_link_channel_home() {
-  local dest dir channel tool_dir
+# global_readlink <path> <output-variable> — keep the literal target. The
+# dot protects trailing newlines from command substitution. Strip just the
+# newline readlink added and the dot.
+global_readlink() {
+  local raw
   [[ -L "$1" ]] || return 1
-  dest="$(readlink "$1")" || return 1
+  raw="$(readlink "$1" && printf .)" || return 1
+  printf -v "$2" '%s' "${raw%??}"
+}
+
+# global_owned_target <absolute-link> <channel-subdirectory> — the target
+# when it has the exact shape this installer writes. Lexical on purpose,
+# like linked_surface_channel: an unmounted channel still belongs to us.
+global_owned_target() {
+  local dest dir channel tool_dir
+  global_readlink "$1" dest || return 1
   [[ "$dest" == /* && "$dest" == */"$2" ]] || return 1
   dir="${dest%/"$2"}"
   channel="${dir##*/}"
   tool_dir="${dir%/*}"
   [[ "$dir" != "$dest" && "$tool_dir" == */repo && "$channel" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$channel" != versions ]] || return 1
-  printf '%s\n' "$dir"
+  printf '%s\n' "$dest"
+}
+
+global_link_matches() {  # <absolute-path> <expected-target or empty for absent>
+  local actual
+  if [[ -z "$2" ]]; then
+    [[ ! -e "$1" && ! -L "$1" ]]
+  else
+    global_readlink "$1" actual && [[ "$actual" == "$2" ]]
+  fi
 }
 
 # global_json_read_object <file> — the one JSON object a config file holds.
@@ -230,19 +260,86 @@ global_mkdir_p() {
 # sorted without duplicates: the missing parents of the links it creates, of
 # the manifest and of the receipt. A listing only; global_mkdir_p records.
 global_new_dirs() {
-  local action p target note manifest d
+  local i manifest d
   manifest="$GLOBAL_HOME/$GLOBAL_MANIFEST_REL"
   {
-    while IFS=$'\t' read -r action p target note; do
-      [[ "$action" == create ]] || continue
-      global_missing_dirs "${p%/*}"
-    done <<<"$GLOBAL_PLAN"
+    for (( i = 0; i < ${#GLOBAL_LINK_PATH[@]}; i++ )); do
+      [[ -z "${GLOBAL_LINK_BEFORE[i]}" ]] || continue
+      global_missing_dirs "${GLOBAL_LINK_PATH[i]%/*}"
+    done
     global_missing_dirs "${manifest%/*}"
     global_missing_dirs "${GLOBAL_RECEIPT%/*}"
   } | LC_ALL=C sort -u | while IFS= read -r d; do
     printf '%s\n' "${d#"$GLOBAL_HOME"/}"
   done
   return 0
+}
+
+global_preview_links() {
+  local i p before after surface
+  for (( i = 0; i < ${#GLOBAL_LINK_PATH[@]}; i++ )); do
+    p="${GLOBAL_LINK_PATH[i]}"
+    before="${GLOBAL_LINK_BEFORE[i]}"
+    after="${GLOBAL_LINK_AFTER[i]}"
+    surface="${GLOBAL_LINK_DISABLED_SURFACE[i]}"
+    if [[ -n "$surface" ]]; then
+      echo "  $p  (remove: $surface off on this run)"
+    elif [[ -z "$after" ]]; then
+      echo "  $p (symlink -> $before)"
+    elif [[ -z "$before" ]]; then
+      echo "  $p -> $after  (new)"
+    elif [[ "$before" == "$after" ]]; then
+      echo "  $p -> $after  (unchanged)"
+    else
+      echo "  $p -> $after  (now points at $before)"
+    fi
+  done
+}
+
+global_apply_links() {
+  local i p before after surface
+  # Check the whole preview after confirmation, including unchanged links.
+  # Checking only during the write loop could leave earlier links changed.
+  # Another process can still race the writes after this check.
+  for (( i = 0; i < ${#GLOBAL_LINK_PATH[@]}; i++ )); do
+    p="${GLOBAL_LINK_PATH[i]}"
+    global_link_matches "$p" "${GLOBAL_LINK_BEFORE[i]}" \
+      || error "$p changed since the preview. Nothing was written. Please re-run to review the new plan."
+  done
+
+  for (( i = 0; i < ${#GLOBAL_LINK_PATH[@]}; i++ )); do
+    p="${GLOBAL_LINK_PATH[i]}"
+    before="${GLOBAL_LINK_BEFORE[i]}"
+    after="${GLOBAL_LINK_AFTER[i]}"
+    surface="${GLOBAL_LINK_DISABLED_SURFACE[i]}"
+    if [[ "$before" == "$after" ]]; then
+      info "Unchanged $p -> $after"
+      continue
+    fi
+    # Two paths can share a parent directory through a symlink. An earlier
+    # entry may already have made this change. Never run ln into that link.
+    if global_link_matches "$p" "$before"; then
+      if [[ -z "$before" ]]; then
+        global_mkdir_p "${p%/*}"
+      else
+        rm -f -- "$p" || error "could not remove $p"
+      fi
+      if [[ -n "$after" ]]; then
+        ln -s "$after" "$p" || error "could not create the symlink $p"
+      fi
+    elif ! global_link_matches "$p" "$after"; then
+      error "$p changed while applying the plan. Please re-run to review the remaining changes."
+    fi
+    if [[ -n "$surface" ]]; then
+      info "Removed $p ($surface off on this run)"
+    elif [[ -z "$after" ]]; then
+      success "Removed $p"
+    elif [[ -z "$before" ]]; then
+      success "Linked $p -> $after"
+    else
+      success "Relinked $p -> $after (was $before)"
+    fi
+  done
 }
 
 # global_receipt_load — read the receipt into the GLOBAL_RECEIPT_* variables. A
@@ -298,11 +395,10 @@ global_receipt_created_now() {
 # global_links_now — the user-level links on disk that are this installer's,
 # as the receipt lists them: "<home-relative-link>TAB<target>" per line.
 global_links_now() {
-  local rel sub surface p
+  local rel sub surface target
   while IFS=$'\t' read -r rel sub surface; do
-    p="$GLOBAL_HOME/$rel"
-    if global_link_channel_home "$p" "$sub" >/dev/null; then
-      printf '%s\t%s\n' "$rel" "$(readlink "$p")"
+    if target="$(global_owned_target "$GLOBAL_HOME/$rel" "$sub")"; then
+      printf '%s\t%s\n' "$rel" "$target"
     fi
   done < <(global_link_specs)
   return 0
@@ -423,7 +519,6 @@ global_write_manifest() {
 GLOBAL_LINK_ROOT=""            # resolved link root
 GLOBAL_CHANNEL=""              # channel name
 GLOBAL_CHANNEL_HOME=""         # <link-root>/repo/<channel>
-GLOBAL_PLAN=""                 # "<action>TAB<absolute-path>TAB<target>TAB<note>" per line
 GLOBAL_FOREIGN=""              # "<absolute-path>TAB<description>" per line
 GLOBAL_NOTES=""                # one line per skipped surface
 GLOBAL_MANIFEST_CURRENT=""     # the manifest as it is (compact), "" when absent
@@ -473,7 +568,7 @@ global_check_parent() {
 # skipped. Anything else at a path this run would link is foreign: the run
 # stops, naming each, before anything is written.
 global_scan() {
-  local rel sub surface p wanted chan_home kind foreign=""
+  local rel sub surface p wanted target kind foreign=""
   while IFS=$'\t' read -r rel sub surface; do
     p="$GLOBAL_HOME/$rel"
     wanted=true
@@ -504,18 +599,16 @@ global_scan() {
     esac
     if [[ "$wanted" == skip ]]; then continue; fi
     if [[ -L "$p" ]]; then
-      if ! chan_home="$(global_link_channel_home "$p" "$sub")"; then
+      if ! target="$(global_owned_target "$p" "$sub")"; then
         if [[ "$wanted" == true ]]; then
           GLOBAL_FOREIGN+="$p"$'\t'"a symlink to '$(readlink "$p")'"$'\n'
         fi
         continue
       fi
       if [[ "$wanted" == false ]]; then
-        GLOBAL_PLAN+="remove"$'\t'"$p"$'\t'"$chan_home/$sub"$'\t'"$surface"$'\n'
-      elif [[ "$chan_home" == "$GLOBAL_CHANNEL_HOME" ]]; then
-        GLOBAL_PLAN+="unchanged"$'\t'"$p"$'\t'"$chan_home/$sub"$'\t'""$'\n'
+        global_plan_link "$p" "$target" "" "$surface"
       else
-        GLOBAL_PLAN+="relink"$'\t'"$p"$'\t'"$GLOBAL_CHANNEL_HOME/$sub"$'\t'"$chan_home/$sub"$'\n'
+        global_plan_link "$p" "$target" "$GLOBAL_CHANNEL_HOME/$sub"
       fi
       continue
     fi
@@ -528,7 +621,7 @@ global_scan() {
     fi
     if [[ "$wanted" == true ]]; then
       global_check_parent "$p"
-      GLOBAL_PLAN+="create"$'\t'"$p"$'\t'"$GLOBAL_CHANNEL_HOME/$sub"$'\t'""$'\n'
+      global_plan_link "$p" "" "$GLOBAL_CHANNEL_HOME/$sub"
     fi
   done < <(global_link_specs)
   if [[ -n "$GLOBAL_FOREIGN" ]]; then
@@ -545,18 +638,10 @@ $foreign"
 # global_plan_text — what a run writes, one line per action. The dry run prints
 # it and exits; the real run applies the same plan.
 global_plan_text() {
-  local action p target note manifest entry dirs="" d
+  local manifest entry dirs="" d
   manifest="$GLOBAL_HOME/$GLOBAL_MANIFEST_REL"
   entry="$GLOBAL_CHANNEL_HOME/codex-skills"
-  while IFS=$'\t' read -r action p target note; do
-    [[ -n "$action" ]] || continue
-    case "$action" in
-      create)    echo "  $p -> $target  (new)" ;;
-      unchanged) echo "  $p -> $target  (unchanged)" ;;
-      relink)    echo "  $p -> $target  (now points at $note)" ;;
-      remove)    echo "  $p  (remove: $note off on this run)" ;;
-    esac
-  done <<<"$GLOBAL_PLAN"
+  global_preview_links
   if [[ "$GLOBAL_MANIFEST_UPDATED" == "$GLOBAL_MANIFEST_CURRENT" ]]; then
     echo "  $manifest  (unchanged)"
   elif [[ -n "$GLOBAL_RECEIPT_ENTRY_PATH" && "$GLOBAL_RECEIPT_ENTRY_PATH" != "$entry" ]]; then
@@ -577,24 +662,8 @@ global_plan_text() {
 # global_apply — write the plan: the links, then the manifest entry, then the
 # receipt that names everything the installer owns.
 global_apply() {
-  local action p target note manifest
-  while IFS=$'\t' read -r action p target note; do
-    [[ -n "$action" ]] || continue
-    case "$action" in
-      create|relink)
-        global_mkdir_p "${p%/*}"
-        if [[ -L "$p" ]]; then rm -f -- "$p" || error "could not replace the link $p"; fi
-        ln -s "$target" "$p" || error "could not create the symlink $p"
-        if [[ "$action" == create ]]; then
-          success "Linked $p -> $target"
-        else
-          success "Relinked $p -> $target (was $note)"
-        fi ;;
-      unchanged) info "Unchanged $p -> $target" ;;
-      remove)    rm -f -- "$p" || error "could not remove $p"
-                 info "Removed $p ($note off on this run)" ;;
-    esac
-  done <<<"$GLOBAL_PLAN"
+  local manifest
+  global_apply_links
   manifest="$GLOBAL_HOME/$GLOBAL_MANIFEST_REL"
   if [[ "$GLOBAL_MANIFEST_UPDATED" != "$GLOBAL_MANIFEST_CURRENT" ]]; then
     global_write_manifest "$manifest" "$GLOBAL_MANIFEST_UPDATED" "$GLOBAL_MANIFEST_EXISTS"
@@ -709,8 +778,8 @@ global_mode() {
 # asks unless -y, then removes exactly what it listed and never touches the
 # link root.
 global_uninstall() {
-  local rel sub surface p target recorded chan_home manifest current updated path
-  local reply dir removed=0 remove_links="" leave="" remove_dirs=""
+  local rel sub surface p recorded target manifest current updated path
+  local reply dir leave="" remove_dirs=""
   local do_manifest=false remove_manifest=false slashes max=0
   command -v jq >/dev/null 2>&1 || error "uninstall.sh --global needs jq (it reads the install receipt and skills.json)"
   if [[ -z "${HOME:-}" || ! -d "$HOME" ]]; then
@@ -726,8 +795,8 @@ global_uninstall() {
   # receipt records that still points where the installer put it.
   while IFS=$'\t' read -r rel sub surface; do
     p="$GLOBAL_HOME/$rel"
-    if chan_home="$(global_link_channel_home "$p" "$sub")"; then
-      remove_links+="$p"$'\t'"$(readlink "$p")"$'\n'
+    if target="$(global_owned_target "$p" "$sub")"; then
+      global_plan_link "$p" "$target" ""
     elif [[ -e "$p" || -L "$p" ]]; then
       leave+="  $p"$'\n'
     fi
@@ -736,8 +805,8 @@ global_uninstall() {
     [[ -n "$rel" ]] || continue
     if global_spec_sub "$rel" >/dev/null; then continue; fi
     p="$GLOBAL_HOME/$rel"
-    if [[ -L "$p" && "$(readlink "$p" 2>/dev/null)" == "$recorded" ]]; then
-      remove_links+="$p"$'\t'"$recorded"$'\n'
+    if global_link_matches "$p" "$recorded"; then
+      global_plan_link "$p" "$recorded" ""
     elif [[ -e "$p" || -L "$p" ]]; then
       leave+="  $p"$'\n'
     fi
@@ -777,17 +846,14 @@ global_uninstall() {
     if [[ -d "$GLOBAL_HOME/$dir" && ! -L "$GLOBAL_HOME/$dir" ]]; then remove_dirs+="$dir"$'\n'; fi
   done <<<"$GLOBAL_RECEIPT_CREATED"
 
-  if [[ -z "$remove_links" && "$do_manifest" != true \
+  if [[ ${#GLOBAL_LINK_PATH[@]} -eq 0 && "$do_manifest" != true \
         && ! ( -e "$GLOBAL_RECEIPT" || -L "$GLOBAL_RECEIPT" ) ]]; then
     info "No global Repo Skills install found under $GLOBAL_HOME"
     exit 0
   fi
 
   echo "Will remove from $GLOBAL_HOME:"
-  while IFS=$'\t' read -r p target; do
-    [[ -n "$p" ]] || continue
-    echo "  $p (symlink -> $target)"
-  done <<<"$remove_links"
+  global_preview_links
   if [[ "$remove_manifest" == true ]]; then
     echo "  $manifest (created by install.sh --global and empty without the Repo Skills entry)"
   elif [[ "$do_manifest" == true ]]; then
@@ -814,12 +880,7 @@ global_uninstall() {
     if [[ ! "$reply" =~ ^[Yy] ]]; then info "Uninstall cancelled"; exit 0; fi
   fi
 
-  while IFS=$'\t' read -r p target; do
-    [[ -n "$p" ]] || continue
-    rm -f -- "$p" || error "could not remove $p"
-    success "Removed $p"
-    removed=$((removed + 1))
-  done <<<"$remove_links"
+  global_apply_links
   if [[ "$remove_manifest" == true ]]; then
     rm -f -- "$manifest" || error "could not remove $manifest"
     success "Removed $manifest"
@@ -848,7 +909,7 @@ global_uninstall() {
   done
 
   echo ""
-  if [[ "$removed" -gt 0 || "$do_manifest" == true ]]; then
+  if [[ ${#GLOBAL_LINK_PATH[@]} -gt 0 || "$do_manifest" == true ]]; then
     success "Repo Skills global install removed from $GLOBAL_HOME"
   else
     success "Nothing of the Repo Skills global install was left under $GLOBAL_HOME; removed its record"
