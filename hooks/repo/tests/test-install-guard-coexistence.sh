@@ -28,6 +28,9 @@
 #   - resync-installed.sh respects the recorded decision: it does not re-add a
 #     hand-deleted (or never-installed) guard-destructive.sh once
 #     guardHookInstalled is false, but keeps refreshing one recorded as true
+#   - Bash hooks spread over several groups (repo#1687): a missing guard is
+#     written once, into the first group, not once per group; a guard in any
+#     group still stops the insertion; uninstall restores the original content
 
 set -uo pipefail
 
@@ -35,6 +38,7 @@ SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 INSTALL_SH="$REPO_ROOT/install.sh"
 RESYNC_SH="$REPO_ROOT/scripts/repo/resync-installed.sh"
+UNINSTALL_SH="$REPO_ROOT/uninstall.sh"
 GUARD_DEST=".claude/skills/repo/hooks/guard-destructive.sh"
 META=".claude/skills/repo/install-metadata.json"
 SETTINGS=".claude/settings.json"
@@ -436,6 +440,104 @@ FP7="$(fp7)"
 OUT7B="$(bash "$INSTALL_SH" -y "$T7" 2>&1)"
 assert_eq "a second run is a no-op" "$FP7" "$(fp7)"
 assert_not_contains "a second run removes nothing" "$OUT7B" "Removed"
+
+# ---------------------------------------------------------------------------
+# repo#1687: a consumer may spread its Bash hooks over several groups. The
+# guard used to be appended to every one of them, so two groups saved two
+# identical guard entries (three groups, three) and reinstall kept them all.
+echo ""
+echo "-- repeated Bash groups: a missing guard is added once, to the first (repo#1687) --"
+
+OUR_GUARD='"${CLAUDE_PROJECT_DIR}/.claude/skills/repo/hooks/guard-destructive.sh"'
+LOOM_GUARD='${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh'
+
+# seed_bash_groups <target> <command of the LAST Bash group> — two literal Bash
+# groups with an Edit group between them, plus permissions.
+seed_bash_groups() {
+    mkdir -p "$1/.claude"
+    jq -n --arg last "$2" '{
+        permissions: {allow: ["Bash(ls:*)"], deny: ["Read(./.env)"]},
+        hooks: {PreToolUse: [
+            {matcher: "Bash", hooks: [{type: "command", command: "echo one"}]},
+            {matcher: "Edit", hooks: [{type: "command", command: "/opt/tools/edit-check.sh"}]},
+            {matcher: "Bash", hooks: [{type: "command", command: $last}]}
+        ]}}' >"$1/$SETTINGS"
+}
+pretooluse() { jq -c '.hooks.PreToolUse' "$1"; }
+
+T8="$(new_target repeated-bash)"
+seed_bash_groups "$T8" "echo two"
+cp "$T8/$SETTINGS" "$SCRATCH/t8-seed.json"
+EXPECTED8="$(jq -c --arg c "$OUR_GUARD" '.hooks.PreToolUse | .[0].hooks += [{type: "command", command: $c}]' "$T8/$SETTINGS")"
+OUT8="$(bash "$INSTALL_SH" -y "$T8" 2>&1)"; RC8=$?
+assert_eq "install exits 0" "0" "$RC8"
+assert_contains "install reports wiring the guard" "$OUT8" "Wired PreToolUse guard into .claude/settings.json"
+assert_eq "only the first Bash group gains the guard; the Edit group and the second Bash group are unchanged" \
+    "$EXPECTED8" "$(pretooluse "$T8/$SETTINGS")"
+assert_eq "permissions are unchanged" \
+    "$(jq -c '.permissions' "$SCRATCH/t8-seed.json")" "$(jq -c '.permissions' "$T8/$SETTINGS")"
+
+cp "$T8/$SETTINGS" "$SCRATCH/t8-installed.json"
+OUT8B="$(bash "$INSTALL_SH" -y "$T8" 2>&1)"
+assert_contains "reinstall reports the guard as already wired" \
+    "$OUT8B" "PreToolUse guard already wired in .claude/settings.json (no change)"
+if cmp -s "$SCRATCH/t8-installed.json" "$T8/$SETTINGS"; then
+    ok "reinstall leaves settings.json byte-identical"
+else
+    no "reinstall leaves settings.json byte-identical" "$(cmp "$SCRATCH/t8-installed.json" "$T8/$SETTINGS" 2>&1)"
+fi
+
+bash "$UNINSTALL_SH" -y "$T8" >/dev/null 2>&1; RC8U=$?
+assert_eq "uninstall exits 0" "0" "$RC8U"
+assert_eq "uninstall restores the original JSON content" \
+    "$(jq -S . "$SCRATCH/t8-seed.json")" "$(jq -S . "$T8/$SETTINGS" 2>&1)"
+
+echo ""
+echo "-- repeated Bash groups: a guard in ANY group still stops the insertion (repo#1687) --"
+
+# The deciding checks read every Bash group; only the write picks the first.
+# `duplicate` carries our guard in both groups already: a duplicate someone
+# else saved is left alone, not collapsed.
+for layout in ours foreign duplicate; do
+    T9="$(new_target "later-$layout")"
+    case "$layout" in
+        ours)      seed_bash_groups "$T9" "$OUR_GUARD";  SAYS9="PreToolUse guard already wired" ;;
+        foreign)   seed_bash_groups "$T9" "$LOOM_GUARD"; SAYS9="deferring to it" ;;
+        duplicate) seed_bash_groups "$T9" "$OUR_GUARD";  SAYS9="PreToolUse guard already wired"
+                   jq --arg c "$OUR_GUARD" '.hooks.PreToolUse[0].hooks += [{type: "command", command: $c}]' \
+                       "$T9/$SETTINGS" >"$T9/$SETTINGS.new" && mv "$T9/$SETTINGS.new" "$T9/$SETTINGS" ;;
+    esac
+    BEFORE9="$(pretooluse "$T9/$SETTINGS")"
+    OUT9="$(bash "$INSTALL_SH" -y "$T9" 2>&1)"; RC9=$?
+    assert_eq "last group ($layout): install exits 0" "0" "$RC9"
+    assert_contains "last group ($layout): install says why it adds nothing" "$OUT9" "$SAYS9"
+    assert_eq "last group ($layout): PreToolUse is unchanged" "$BEFORE9" "$(pretooluse "$T9/$SETTINGS")"
+done
+
+echo ""
+echo "-- repeated Bash groups: a shape the installer cannot read still refuses the write (repo#1687) --"
+
+# `later-hooks`: the hooks of the LAST Bash group are a string. Writing to the
+# first group alone would skip over it, and uninstall.sh could then no longer
+# remove the entry: it maps over the hooks of every group.
+# `group-object`: PreToolUse is an object of groups, which uninstall.sh leaves
+# alone. (The old per-group map turned it into a list, dropping its keys.)
+for layout in later-hooks group-object; do
+    T10="$(new_target "unreadable-$layout")"
+    seed_bash_groups "$T10" "echo two"
+    case "$layout" in
+        later-hooks)  SHAPE10='.hooks.PreToolUse[2].hooks = "echo two"' ;;
+        group-object) SHAPE10='.hooks.PreToolUse |= {first: .[0], edit: .[1], second: .[2]}' ;;
+    esac
+    jq "$SHAPE10" "$T10/$SETTINGS" >"$T10/$SETTINGS.new" && mv "$T10/$SETTINGS.new" "$T10/$SETTINGS"
+    BEFORE10="$(pretooluse "$T10/$SETTINGS")"
+    OUT10="$(bash "$INSTALL_SH" -y "$T10" 2>&1)"; RC10=$?
+    assert_eq "$layout: install exits 0" "0" "$RC10"
+    assert_contains "$layout: install warns that settings.json was left unchanged" \
+        "$OUT10" "settings.json — left unchanged"
+    assert_not_contains "$layout: install does not claim it wired the guard" "$OUT10" "Wired PreToolUse guard"
+    assert_eq "$layout: PreToolUse is unchanged" "$BEFORE10" "$(pretooluse "$T10/$SETTINGS")"
+done
 
 # ---------------------------------------------------------------------------
 echo ""
