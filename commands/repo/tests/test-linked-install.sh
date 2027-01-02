@@ -1641,6 +1641,29 @@ for name in repo repo-help; do
     HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$PAIR_H" >/dev/null 2>&1
     assert_eq "...as does the uninstall after it" "$HAND_FP" "$(tree_fingerprint "$PAIR_H/.agents/skills/$name")"
 done
+# A hand-written router can also replace the managed one during migration,
+# after retirement checked ownership. C9 must still check the Claude payload.
+PAIR_L="$SCRATCH/pair-l"; new_target "$PAIR_L"
+copy_install "$PAIR_L" --skills=help
+echo legacy >"$PAIR_L/.agents/skills/repo/references/help.md"
+mkdir "$SCRATCH/local-router"
+echo 'by hand' >"$SCRATCH/local-router/SKILL.md"
+echo 'notes' >"$SCRATCH/local-router/notes.txt"
+cat >>"$PAIR_L/.gitignore" <<'EOF'
+.claude/commands/repo/help.md
+.agents/skills/repo/SKILL.md
+.agents/skills/repo/notes.txt
+.agents/skills/repo-help/SKILL.md
+EOF
+PAIR_OUT="$(cd "$PAIR_L" && swap_after rm /help.md "$PAIR_L/.agents/skills/repo" "$SCRATCH/local-router" \
+    bash .claude/skills/repo/scripts/resync-installed.sh --source "$REPO_ROOT" 2>&1)"; PAIR_RC=$?
+assert_swapped "$PAIR_L/.agents/skills/repo"
+assert_eq "resync succeeds when the router changes during migration" "0" "$PAIR_RC"
+assert_contains "...and reports the lost marker" "$PAIR_OUT" "lost its Repo Skills marker"
+PAIR_WARNINGS="$(grep -F '  <- ' <<<"$PAIR_OUT")"
+assert_contains "C9 still warns about the ignored Claude command" "$PAIR_WARNINGS" ".claude/commands/repo/help.md  <- .gitignore:"
+assert_not_contains "...and skips the replacement router and Codex commands" "$PAIR_WARNINGS" ".agents/skills/"
+
 # A source clone older than the link check would install an updater without it.
 # The current updater refuses that, before it writes anything. It has no reason to
 # refuse when nothing behind the link carries the marker.

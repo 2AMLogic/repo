@@ -2798,8 +2798,7 @@ fi
 # entry that still matched nothing is dead: a typo, or a path this tool no
 # longer ships. Named loudly here rather than left silent — a pin that LOOKS
 # installed and does nothing is exactly how the customization behind repo#511
-# got clobbered four times. Placed before all three exit paths below (dev mode,
-# gitignored destination, normal end) so the warning fires on every one.
+# got clobbered four times. Warn on both dev and copy installs.
 resync_ignore_warn_dead_pins
 
 # Keep the working copy and both helpers' backups together. The subshell
@@ -2839,8 +2838,7 @@ preview_shell_wrappers() (  # <rcfile> <shell> <flags>
 # strict no-op under --yes without --shell-wrapper, the pending diff is always
 # shown before anything is written, an interactive install without the flag
 # still offers it via confirm (default N), and the rc file is backed up before
-# every edit. Runs unconditionally (before the dev-mode / gitignored-target
-# early exits below) since it is independent of $TARGET entirely.
+# every edit. Runs before the dev-mode exit since it is independent of $TARGET.
 if [[ "$YES" == true && "$SHELL_WRAPPER" != true ]]; then
   : # strict no-op — the rc file is neither read nor written
 else
@@ -2927,31 +2925,6 @@ if [[ "$DEV" == true ]]; then
   exit "$GUARD_ENGINE_STATUS"
 fi
 
-CLAUDE_MD="$TARGET/CLAUDE.md"
-
-# Requirement C9 of INSTALLER-CONTRACT.md: sweep the installed payload roots
-# through git check-ignore and WARN (never fail) about any file hidden by the
-# consumer repo's .gitignore — see lib/gitignore-check.sh. Run at every
-# non-dev exit point so the warning fires regardless of which branch below
-# returns first.
-#
-# Payload roots, not "every file this run wrote": a root can pre-date this run
-# (e.g. an existing .claude/skills/repo/) and can hold runtime output the
-# installer never writes (guard-hook logs under logs/) — lib/gitignore-check.sh
-# excludes that runtime output by construction so the sweep only ever flags
-# installed content (repo#425).
-run_gitignore_sweep() {
-  local -a payload_dirs=("$TARGET/.claude/skills/repo" "$TARGET/.claude/commands/repo")
-  [[ "$CODEX_INSTALLED" == true ]] && payload_dirs+=("$CODEX_SKILL_DIR")
-  if [[ "$CODEX_INSTALLED" == true ]]; then
-    local d
-    for d in "$TARGET/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*/; do
-      [[ -f "${d}SKILL.md" ]] && codex_skill_is_managed "${d}SKILL.md" --include-pinned && payload_dirs+=("${d%/}")
-    done
-  fi
-  warn_gitignored_payload "$TARGET" "${payload_dirs[@]}"
-}
-
 manage_agents_md_block() {
   local agents_md="$TARGET/AGENTS.md" block_file
   [[ "$CODEX_INSTALLED" == true ]] || return 0
@@ -2980,34 +2953,28 @@ if dest_is_gitignored; then
   warning "skipping the CLAUDE.md pointer block (a committed pointer to uncommitted command"
   warning "files is not what you want). The /repo:* commands still work in-session."
   reconcile_orphaned_block
-  manage_agents_md_block
-  run_gitignore_sweep
-  echo ""
-  success "Repo Skills v$VERSION installed. Try /repo:help in Claude Code.$CODEX_HINT"
-  exit "$GUARD_ENGINE_STATUS"
+else
+  # The block is intentionally lightweight: a pointer to the real docs, not an
+  # inlined command dump. `/repo:help` and SKILL.md carry the authoritative,
+  # always-current command list; duplicating it here just goes stale.
+  BLOCK_FILE="$(mktemp)"
+  {
+    echo "$MARKER_BEGIN"
+    echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) v$VERSION installed —"
+    echo "general repository hygiene and environment commands invoked as \`/repo:<command>\`. Run"
+    echo "\`/repo:help\` for the command list, or see \`.claude/skills/repo/SKILL.md\` for the full"
+    echo "guide. Hygiene commands apply safe, reversible fixes by default and report each"
+    echo "change; run with \`--ask\` to review first, and \`--prune\` to allow irreversible"
+    echo "removals. Managed by \`install.sh\` — edit outside the markers only."
+    echo "$MARKER_END"
+  } >"$BLOCK_FILE"
+
+  write_markdown_marker_block "$TARGET/CLAUDE.md" "CLAUDE.md" "$BLOCK_FILE"
+  rm -f "$BLOCK_FILE"
 fi
 
-# The block is intentionally lightweight: a pointer to the real docs, not an
-# inlined command dump. `/repo:help` and SKILL.md carry the authoritative,
-# always-current command list; duplicating it here just goes stale.
-BLOCK_FILE="$(mktemp)"
-{
-  echo "$MARKER_BEGIN"
-  echo "This repository has [Repo Skills](https://github.com/2AMLogic/repo) v$VERSION installed —"
-  echo "general repository hygiene and environment commands invoked as \`/repo:<command>\`. Run"
-  echo "\`/repo:help\` for the command list, or see \`.claude/skills/repo/SKILL.md\` for the full"
-  echo "guide. Hygiene commands apply safe, reversible fixes by default and report each"
-  echo "change; run with \`--ask\` to review first, and \`--prune\` to allow irreversible"
-  echo "removals. Managed by \`install.sh\` — edit outside the markers only."
-  echo "$MARKER_END"
-} >"$BLOCK_FILE"
-
-write_markdown_marker_block "$CLAUDE_MD" "CLAUDE.md" "$BLOCK_FILE"
-rm -f "$BLOCK_FILE"
-
 manage_agents_md_block
-
-run_gitignore_sweep
+run_gitignore_sweep "$TARGET" "$CODEX_INSTALLED"
 
 echo ""
 success "Repo Skills v$VERSION installed. Try /repo:help in Claude Code.$CODEX_HINT"

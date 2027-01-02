@@ -17,6 +17,24 @@
 # Shared by install.sh and scripts/repo/resync-installed.sh (C7 SHOULD run the
 # same sweep after a refresh) so the check has exactly one implementation.
 
+# run_gitignore_sweep <target-abs> <codex-managed>
+# Copy installs and resyncs check the same payload, including files that
+# didn't change this run. In a repo-<verb> directory only the marked SKILL.md
+# belongs to the package. Other files beside it can be private to the consumer.
+run_gitignore_sweep() {
+  local target="$1" codex_managed="$2" dir
+  local -a payload=("$target/.claude/skills/repo" "$target/.claude/commands/repo")
+  if [[ "$codex_managed" == true ]]; then
+    payload+=("$target/$CODEX_SKILL_REL")
+    for dir in "$target/$CODEX_SKILLS_ROOT_REL/$CODEX_COMMAND_SLUG_PREFIX"*; do
+      [[ -d "$dir" && ! -L "$dir" ]] || continue
+      codex_command_skill_is_managed "$dir" || continue
+      payload+=("$dir/SKILL.md")
+    done
+  fi
+  warn_gitignored_payload "$target" "${payload[@]}"
+}
+
 # warn_gitignored_payload <target-abs> <path>...
 #
 # The given regular files and files under the given directories are checked in ONE
