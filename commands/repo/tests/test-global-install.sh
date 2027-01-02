@@ -15,6 +15,8 @@
 #   - `--dry-run` writes nothing under $HOME, and nothing into the repository
 #     the installer is run from;
 #   - a second run changes nothing;
+#   - a link destination that changes during confirmation stops the whole
+#     plan before even the first link is touched;
 #   - the plan lists the directories a run would create, and only the writes
 #     record them: a directory the user creates while the confirmation prompt
 #     is up is never claimed by the receipt, so uninstall leaves it;
@@ -98,7 +100,7 @@ fingerprint() {  # <dir> — every file, link and directory below <dir>, with mo
     # A hosted tree is read-only, so this never follows a link out of <dir>.
     [[ -d "$1" ]] || { echo "ABSENT"; return; }
     (cd "$1" && find . \( -type f -o -type l \) | LC_ALL=C sort | while IFS= read -r f; do
-        if [[ -L "$f" ]]; then printf '%s SYMLINK %s\n' "$f" "$(readlink "$f")"
+        if [[ -L "$f" ]]; then printf '%s SYMLINK ' "$f"; readlink -n "$f"; echo
         else printf '%s %s %s\n' "$f" "$(cksum <"$f")" "$(mode_of "$f")"; fi
       done; find . -type d | LC_ALL=C sort)
 }
@@ -146,22 +148,24 @@ guninstall() {  # <home> [uninstall.sh args...] — output in G_OUT, status in G
     G_OUT="$(cd "$WORKSPACE" && HOME="$home" bash "$UNINSTALL_SH" --global "$@" 2>&1 </dev/null)"
     G_RC=$?
 }
-answered_install() {  # <home> <at-the-prompt> — install.sh --global without -y, on a
-    # pseudo-terminal (the confirmation prompt refuses a non-TTY stdin). The
-    # plan is listed before the prompt, so <at-the-prompt> runs at the one point
-    # a user can act on it; the prompt is then answered "y". Output in G_OUT,
-    # status in G_RC.
-    local home="$1" at_prompt="$2"
-    G_OUT="$(cd "$WORKSPACE" && python3 - "$at_prompt" "$WORKSPACE" env "HOME=$home" \
-        bash "$INSTALL_SH" --global --root "${G_ROOT:-$ROOT}" <<'PY' 2>&1
+answered_global() {  # <home> <answer> <at-the-prompt> <script> [args...]
+    # Run either --global command on a pseudo-terminal. After the preview,
+    # run the hook in the scratch home before answering the real prompt. Only
+    # the command and the hook get that HOME: Xcode's Python keeps a cache in
+    # its own HOME, which would show up in the snapshots.
+    local home="$1" answer="$2" at_prompt="$3" script="$4"; shift 4
+    G_OUT="$(cd "$WORKSPACE" && ROOT="$ROOT" python3 - "$home" "$answer" "$at_prompt" \
+        bash "$script" --global "$@" <<'PY' 2>&1
 import os, pty, select, subprocess, sys
+home, answer, hook = sys.argv[1:4]
+env = dict(os.environ, HOME=home)
 master, slave = pty.openpty()
-proc = subprocess.Popen(sys.argv[3:], cwd=sys.argv[2], stdin=slave, stdout=slave, stderr=slave)
+proc = subprocess.Popen(sys.argv[4:], stdin=slave, stdout=slave, stderr=slave, env=env)
 os.close(slave)
 out, answered = b"", False
 while True:
     if not select.select([master], [], [], 120)[0]:
-        sys.stderr.write("answered_install: no output for 120s\n")
+        sys.stderr.write("answered_global: no output for 120s\n")
         proc.kill()
         break
     try:
@@ -173,8 +177,8 @@ while True:
     out += chunk
     if b"Proceed?" in out and not answered:
         answered = True
-        subprocess.check_call(["bash", "-c", sys.argv[1]])
-        os.write(master, b"y\n")
+        subprocess.check_call(["bash", "-ec", hook], cwd=home, env=env)
+        os.write(master, (answer + "\n").encode())
 sys.stdout.buffer.write(out)
 sys.exit(proc.wait())
 PY
@@ -317,7 +321,7 @@ echo "-- a directory the user creates while the confirmation prompt is up stays 
 # directory that appears in between is not the installer's: the receipt must
 # not claim it, or uninstall.sh --global would prune it once empty (repo#1668).
 H_C="$SCRATCH/h-at-prompt"; mkdir -p "$H_C"
-answered_install "$H_C" "mkdir -p '$H_C/.claude/commands' '$H_C/.config'"
+answered_global "$H_C" y 'mkdir -p .claude/commands .config' "$INSTALL_SH" --root "$ROOT"
 assert_eq "install.sh --global answered at the prompt exits 0" "0" "$G_RC"
 assert_contains "the plan listed before the prompt names the directories still missing" "$G_OUT" \
     "new directories: .claude, .claude/commands, .claude/skills, .config, .config/repo-skills, .gemini, .gemini/config, .gemini/config/skills"
@@ -389,6 +393,46 @@ assert_contains "the --no-codex run says the Codex links are skipped" "$G_OUT" "
 H="$SCRATCH/h-codex-optin"; ginstall "$H" -y --no-codex
 assert_eq "a later --no-codex run removes the Codex link" "absent" "$(state_of "$H/.codex/skills/repo")"
 
+# Two entries can name the same link. A second ln would follow the first
+# link into the channel, and the first unlink removes both names.
+H="$SCRATCH/h-codex-shared"; mkdir -p "$H/.codex/skills"; ln -s .codex "$H/.agents"
+BEFORE="$(fingerprint "$H")"
+ginstall "$H" -y
+assert_eq "install succeeds when .agents points at .codex" "0" "$G_RC"
+assert_eq "both paths reach the channel" "symlink $CHANNEL/codex-skills" "$(state_of "$H/.agents/skills/repo")"
+assert_eq "no nested link in the channel" "absent" "$(state_of "$CHANNEL/codex-skills/codex-skills")"
+guninstall "$H" -y
+assert_eq "uninstall succeeds with a shared skills directory" "0" "$G_RC"
+assert_eq "the user's directory and link remain" "$BEFORE" "$(fingerprint "$H")"
+
+# Claude and Codex need different targets, so one link cannot serve both.
+H="$SCRATCH/h-claude-shared"; mkdir -p "$H/.agents/skills" "$H/.claude"
+ln -s ../.agents/skills "$H/.claude/skills"
+BEFORE="$(fingerprint "$H")"
+for flag in --dry-run -y; do
+    ginstall "$H" "$flag"
+    assert_eq "$flag: one link that needs two targets is refused" "1" "$G_RC"
+    assert_contains "$flag: the refusal names both paths" "$G_OUT" "$H/.claude/skills/repo and $H/.agents/skills/repo"
+    assert_eq "$flag: nothing is written" "$BEFORE" "$(fingerprint "$H")"
+done
+for flag in --no-claude --no-codex; do
+    case "$flag" in --no-claude) sub=codex-skills ;; *) sub=skills/repo ;; esac
+    ginstall "$H" -y "$flag"
+    assert_eq "$flag makes the shared directory installable" "0" "$G_RC"
+    assert_eq "$flag: the link serves the surface left on" "symlink $CHANNEL/$sub" "$(state_of "$H/.agents/skills/repo")"
+    ginstall "$H" -y "$flag"
+    assert_eq "$flag: a second run succeeds" "0" "$G_RC"
+    guninstall "$H" -y
+    assert_eq "$flag: uninstall restores the home" "$BEFORE" "$(fingerprint "$H")"
+done
+# The same through a parent, with the skills directory itself still missing.
+H="$SCRATCH/h-claude-shared-parent"; mkdir -p "$H/.claude"; ln -s .claude "$H/.codex"
+BEFORE="$(fingerprint "$H")"
+ginstall "$H" -y --codex
+assert_eq "a shared parent of a missing skills directory is refused" "1" "$G_RC"
+assert_contains "and both paths are named" "$G_OUT" "$H/.claude/skills/repo and $H/.codex/skills/repo"
+assert_eq "and nothing is written" "$BEFORE" "$(fingerprint "$H")"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- another channel: --link=<channel> and --channel re-point every link --"
@@ -411,6 +455,107 @@ assert_eq "the receipt names the canary entry" "$ROOT/repo/canary/codex-skills" 
 ginstall "$H" -y --channel stable
 assert_eq "--channel <name> is accepted under --global as well" "symlink $CHANNEL/skills/repo" "$(state_of "$H/.claude/skills/repo")"
 assert_eq "and switching back leaves a single manifest entry" "1" "$(manifest_entries "$H" | wc -l | tr -d ' ')"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "-- changes at confirmation stop the entire link plan --"
+edit_link() {  # <path> <kind> — replace a link or occupy an empty path
+    local p="$1"
+    mkdir -p "${p%/*}"
+    rm -f "$p"
+    case "$2" in
+        file)      echo mine >"$p" ;;
+        directory) mkdir "$p" ;;
+        dangling)  ln -s "$HOME/missing" "$p" ;;
+        stable|canary) ln -s "$ROOT/repo/$2/skills/repo" "$p" ;;
+        newline)   ln -s "$ROOT/repo/stable/skills/repo"$'\n' "$p" ;;
+        missing)   : ;;
+    esac
+}
+check_changed_link() {  # <home> <label> <relative-path> <kind> <script> [args...]
+    local home="$1" label="$2" rel="$3" kind="$4" hook; shift 4
+    # Include earlier links, the manifest and the receipt while the command
+    # is still waiting. The snapshot itself lives outside the scratch home.
+    hook="$(declare -f mode_of fingerprint edit_link)
+edit_link $rel $kind
+fingerprint . >\"\$HOME.before\""
+    answered_global "$home" y "$hook" "$@"
+    assert_eq "$label: refused" "1" "$G_RC"
+    assert_contains "$label: names the changed path" "$G_OUT" "$home/$rel changed"
+    assert_contains "$label: asks for a fresh plan" "$G_OUT" "re-run"
+    assert_eq "$label: no writes after the edit" "$(cat "$home.before")" "$(fingerprint "$home")"
+}
+
+# Change the second link so checking each destination just before writing
+# it would already be too late. Even a different valid channel must stop us.
+for plan in create uninstall disable switch unchanged; do
+    case "$plan" in
+        create|unchanged) cmd=("$INSTALL_SH" --root "$ROOT") ;;
+        uninstall)        cmd=("$UNINSTALL_SH") ;;
+        disable)          cmd=("$INSTALL_SH" --root "$ROOT" --no-claude) ;;
+        switch)           cmd=("$INSTALL_SH" --root "$ROOT" --link=canary) ;;
+    esac
+    for kind in file directory dangling canary newline missing; do
+        if [[ "$plan" == create && "$kind" == missing ]]; then continue; fi
+        H_C="$SCRATCH/h-prompt-$plan-$kind"
+        if [[ "$plan" == create ]]; then mkdir "$H_C"; else cp -RPp "$H" "$H_C"; fi
+        check_changed_link "$H_C" "$plan, $kind" .claude/skills/repo "$kind" "${cmd[@]}"
+    done
+done
+
+# The link paths stay empty here; what changes is a directory above them.
+check_changed_parent() {  # <label> <expected message> <edit>
+    local home="$SCRATCH/h-prompt-parent-$1"
+    mkdir -p "$home/.agents/skills"
+    answered_global "$home" y "$(declare -f mode_of fingerprint)
+$3
+fingerprint . >\"\$HOME.before\"" "$INSTALL_SH" --root "$ROOT"
+    assert_eq "parent, $1: refused" "1" "$G_RC"
+    assert_contains "parent, $1: says why" "$G_OUT" "$2"
+    assert_eq "parent, $1: no writes after the edit" "$(cat "$home.before")" "$(fingerprint "$home")"
+}
+check_changed_parent file "/.gemini exists and is not a directory" 'echo mine >.gemini'
+check_changed_parent dangling "/.gemini exists and is not a directory" 'ln -s missing .gemini'
+check_changed_parent shared "/.agents/skills/repo are the same path" 'mkdir .claude; ln -s ../.agents/skills .claude/skills'
+
+H_C="$SCRATCH/h-prompt-uninstall-newline"
+assert_eq "the foreign link is there before the retry" "symlink $CHANNEL/skills/repo" "$(state_of "$H_C/.claude/skills/repo")"
+BEFORE="$(fingerprint "$H_C/.claude/skills")"
+guninstall "$H_C" -y
+assert_eq "a fresh uninstall skips a target with an extra newline" "0" "$G_RC"
+assert_eq "the foreign link stays on retry" "$BEFORE" "$(fingerprint "$H_C/.claude/skills")"
+
+# A path from an older layout is eligible only by its exact receipt target.
+H_C="$SCRATCH/h-prompt-legacy"; mkdir -p "$H_C"
+ginstall "$H_C" -y
+RECEIPT="$H_C/.config/repo-skills/global-install.json"
+jq --arg target "$CHANNEL/skills/repo" '.links += [{path:"old/legacy", target:$target}, {path:"old/exact", target:$target}]' \
+    "$RECEIPT" >"$RECEIPT.new"
+mv "$RECEIPT.new" "$RECEIPT"
+edit_link "$H_C/old/legacy" stable
+edit_link "$H_C/old/exact" stable
+check_changed_link "$H_C" "receipt-only link" old/legacy canary "$UNINSTALL_SH"
+guninstall "$H_C" -y
+assert_eq "a different target at an older path is left alone" "symlink $ROOT/repo/canary/skills/repo" "$(state_of "$H_C/old/legacy")"
+assert_eq "the exact receipt-only link is removed" "absent" "$(state_of "$H_C/old/exact")"
+
+echo ""
+echo "-- accepting and declining an unchanged preview --"
+H_C="$SCRATCH/h-prompt-answers"; mkdir -p "$H_C"
+BEFORE="$(fingerprint "$H_C")"
+answered_global "$H_C" n : "$INSTALL_SH" --root "$ROOT"
+assert_eq "declining install exits 0" "0" "$G_RC"
+assert_eq "declining install writes nothing" "$BEFORE" "$(fingerprint "$H_C")"
+answered_global "$H_C" y : "$INSTALL_SH" --root "$ROOT"
+assert_eq "confirming install exits 0" "0" "$G_RC"
+assert_eq "confirming install links the skill" "symlink $CHANNEL/skills/repo" "$(state_of "$H_C/.claude/skills/repo")"
+INSTALLED="$(fingerprint "$H_C")"
+answered_global "$H_C" n : "$UNINSTALL_SH"
+assert_eq "declining uninstall exits 0" "0" "$G_RC"
+assert_eq "declining uninstall writes nothing" "$INSTALLED" "$(fingerprint "$H_C")"
+answered_global "$H_C" y : "$UNINSTALL_SH"
+assert_eq "confirming uninstall exits 0" "0" "$G_RC"
+assert_eq "confirming uninstall restores the home" "$BEFORE" "$(fingerprint "$H_C")"
 
 # ---------------------------------------------------------------------------
 echo ""
