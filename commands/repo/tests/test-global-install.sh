@@ -100,7 +100,7 @@ fingerprint() {  # <dir> — every file, link and directory below <dir>, with mo
     # A hosted tree is read-only, so this never follows a link out of <dir>.
     [[ -d "$1" ]] || { echo "ABSENT"; return; }
     (cd "$1" && find . \( -type f -o -type l \) | LC_ALL=C sort | while IFS= read -r f; do
-        if [[ -L "$f" ]]; then printf '%s SYMLINK ' "$f"; readlink "$f"
+        if [[ -L "$f" ]]; then printf '%s SYMLINK ' "$f"; readlink -n "$f"; echo
         else printf '%s %s %s\n' "$f" "$(cksum <"$f")" "$(mode_of "$f")"; fi
       done; find . -type d | LC_ALL=C sort)
 }
@@ -150,14 +150,17 @@ guninstall() {  # <home> [uninstall.sh args...] — output in G_OUT, status in G
 }
 answered_global() {  # <home> <answer> <at-the-prompt> <script> [args...]
     # Run either --global command on a pseudo-terminal. After the preview,
-    # run the hook in the scratch home before answering the real prompt.
+    # run the hook in the scratch home before answering the real prompt. Only
+    # the command and the hook get that HOME: Xcode's Python keeps a cache in
+    # its own HOME, which would show up in the snapshots.
     local home="$1" answer="$2" at_prompt="$3" script="$4"; shift 4
-    G_OUT="$(cd "$WORKSPACE" && HOME="$home" ROOT="$ROOT" python3 - "$answer" "$at_prompt" \
+    G_OUT="$(cd "$WORKSPACE" && ROOT="$ROOT" python3 - "$home" "$answer" "$at_prompt" \
         bash "$script" --global "$@" <<'PY' 2>&1
 import os, pty, select, subprocess, sys
-answer, hook = sys.argv[1:3]
+home, answer, hook = sys.argv[1:4]
+env = dict(os.environ, HOME=home)
 master, slave = pty.openpty()
-proc = subprocess.Popen(sys.argv[3:], stdin=slave, stdout=slave, stderr=slave)
+proc = subprocess.Popen(sys.argv[4:], stdin=slave, stdout=slave, stderr=slave, env=env)
 os.close(slave)
 out, answered = b"", False
 while True:
@@ -174,7 +177,7 @@ while True:
     out += chunk
     if b"Proceed?" in out and not answered:
         answered = True
-        subprocess.check_call(["bash", "-ec", hook], cwd=os.environ["HOME"])
+        subprocess.check_call(["bash", "-ec", hook], cwd=home, env=env)
         os.write(master, (answer + "\n").encode())
 sys.stdout.buffer.write(out)
 sys.exit(proc.wait())
@@ -402,6 +405,34 @@ guninstall "$H" -y
 assert_eq "uninstall succeeds with a shared skills directory" "0" "$G_RC"
 assert_eq "the user's directory and link remain" "$BEFORE" "$(fingerprint "$H")"
 
+# Claude and Codex need different targets, so one link cannot serve both.
+H="$SCRATCH/h-claude-shared"; mkdir -p "$H/.agents/skills" "$H/.claude"
+ln -s ../.agents/skills "$H/.claude/skills"
+BEFORE="$(fingerprint "$H")"
+for flag in --dry-run -y; do
+    ginstall "$H" "$flag"
+    assert_eq "$flag: one link that needs two targets is refused" "1" "$G_RC"
+    assert_contains "$flag: the refusal names both paths" "$G_OUT" "$H/.claude/skills/repo and $H/.agents/skills/repo"
+    assert_eq "$flag: nothing is written" "$BEFORE" "$(fingerprint "$H")"
+done
+for flag in --no-claude --no-codex; do
+    case "$flag" in --no-claude) sub=codex-skills ;; *) sub=skills/repo ;; esac
+    ginstall "$H" -y "$flag"
+    assert_eq "$flag makes the shared directory installable" "0" "$G_RC"
+    assert_eq "$flag: the link serves the surface left on" "symlink $CHANNEL/$sub" "$(state_of "$H/.agents/skills/repo")"
+    ginstall "$H" -y "$flag"
+    assert_eq "$flag: a second run succeeds" "0" "$G_RC"
+    guninstall "$H" -y
+    assert_eq "$flag: uninstall restores the home" "$BEFORE" "$(fingerprint "$H")"
+done
+# The same through a parent, with the skills directory itself still missing.
+H="$SCRATCH/h-claude-shared-parent"; mkdir -p "$H/.claude"; ln -s .claude "$H/.codex"
+BEFORE="$(fingerprint "$H")"
+ginstall "$H" -y --codex
+assert_eq "a shared parent of a missing skills directory is refused" "1" "$G_RC"
+assert_contains "and both paths are named" "$G_OUT" "$H/.claude/skills/repo and $H/.codex/skills/repo"
+assert_eq "and nothing is written" "$BEFORE" "$(fingerprint "$H")"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- another channel: --link=<channel> and --channel re-point every link --"
@@ -472,7 +503,23 @@ for plan in create uninstall disable switch unchanged; do
     done
 done
 
+# The link paths stay empty here; what changes is a directory above them.
+check_changed_parent() {  # <label> <expected message> <edit>
+    local home="$SCRATCH/h-prompt-parent-$1"
+    mkdir -p "$home/.agents/skills"
+    answered_global "$home" y "$(declare -f mode_of fingerprint)
+$3
+fingerprint . >\"\$HOME.before\"" "$INSTALL_SH" --root "$ROOT"
+    assert_eq "parent, $1: refused" "1" "$G_RC"
+    assert_contains "parent, $1: says why" "$G_OUT" "$2"
+    assert_eq "parent, $1: no writes after the edit" "$(cat "$home.before")" "$(fingerprint "$home")"
+}
+check_changed_parent file "/.gemini exists and is not a directory" 'echo mine >.gemini'
+check_changed_parent dangling "/.gemini exists and is not a directory" 'ln -s missing .gemini'
+check_changed_parent shared "/.agents/skills/repo are the same path" 'mkdir .claude; ln -s ../.agents/skills .claude/skills'
+
 H_C="$SCRATCH/h-prompt-uninstall-newline"
+assert_eq "the foreign link is there before the retry" "symlink $CHANNEL/skills/repo" "$(state_of "$H_C/.claude/skills/repo")"
 BEFORE="$(fingerprint "$H_C/.claude/skills")"
 guninstall "$H_C" -y
 assert_eq "a fresh uninstall skips a target with an extra newline" "0" "$G_RC"

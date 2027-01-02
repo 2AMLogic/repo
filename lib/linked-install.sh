@@ -182,13 +182,13 @@ global_spec_sub() {
 }
 
 # global_readlink <path> <output-variable> — keep the literal target. The
-# dot protects trailing newlines from command substitution. Strip just the
-# newline readlink added and the dot.
+# dot protects trailing newlines from command substitution. -n matters: BSD
+# readlink adds no newline of its own when the target already ends in one.
 global_readlink() {
   local raw
   [[ -L "$1" ]] || return 1
-  raw="$(readlink "$1" && printf .)" || return 1
-  printf -v "$2" '%s' "${raw%??}"
+  raw="$(readlink -n "$1" && printf .)" || return 1
+  printf -v "$2" '%s' "${raw%.}"
 }
 
 # global_owned_target <absolute-link> <channel-subdirectory> — the target
@@ -296,16 +296,50 @@ global_preview_links() {
   done
 }
 
+# global_physical_path <absolute-path> — the path with every symlink among its
+# existing parent directories resolved. The last component is kept as it is.
+global_physical_path() {
+  local dir="${1%/*}" rest="/${1##*/}"
+  while [[ ! -d "$dir" && "$dir" == "$GLOBAL_HOME"/* ]]; do
+    rest="/${dir##*/}$rest"
+    dir="${dir%/*}"
+  done
+  dir="$(CDPATH='' cd -P -- "$dir" && pwd -P)" || return 1
+  printf '%s\n' "${dir%/}$rest"
+}
+
+# global_check_shared_links — two planned paths may reach one link through a
+# symlinked directory. That works only when both want the same result.
+global_check_shared_links() {
+  local i j p q p_real q_real
+  for (( i = 0; i < ${#GLOBAL_LINK_PATH[@]}; i++ )); do
+    for (( j = i + 1; j < ${#GLOBAL_LINK_PATH[@]}; j++ )); do
+      [[ "${GLOBAL_LINK_AFTER[i]}" != "${GLOBAL_LINK_AFTER[j]}" ]] || continue
+      p="${GLOBAL_LINK_PATH[i]}"
+      q="${GLOBAL_LINK_PATH[j]}"
+      p_real="$(global_physical_path "$p")" || error "could not resolve the directory of $p. Nothing was written"
+      q_real="$(global_physical_path "$q")" || error "could not resolve the directory of $q. Nothing was written"
+      if [[ "$p_real" == "$q_real" ]]; then
+        error "$p and $q are the same path ($p_real) through a symlinked directory, but this run needs a different result at each. Nothing was written. Give them separate directories, or change which surfaces are on (--no-claude / --no-codex), and re-run"
+      fi
+    done
+  done
+  return 0
+}
+
 global_apply_links() {
   local i p before after surface
-  # Check the whole preview after confirmation, including unchanged links.
+  # Check the whole preview after confirmation, including unchanged links and
+  # the parent directories of new ones.
   # Checking only during the write loop could leave earlier links changed.
   # Another process can still race the writes after this check.
   for (( i = 0; i < ${#GLOBAL_LINK_PATH[@]}; i++ )); do
     p="${GLOBAL_LINK_PATH[i]}"
     global_link_matches "$p" "${GLOBAL_LINK_BEFORE[i]}" \
       || error "$p changed since the preview. Nothing was written. Please re-run to review the new plan."
+    if [[ -z "${GLOBAL_LINK_BEFORE[i]}" ]]; then global_check_parent "$p"; fi
   done
+  global_check_shared_links
 
   for (( i = 0; i < ${#GLOBAL_LINK_PATH[@]}; i++ )); do
     p="${GLOBAL_LINK_PATH[i]}"
@@ -551,11 +585,11 @@ global_manifest_current() {
 }
 
 # global_check_parent <absolute-path> — every existing ancestor of a link this
-# run would create must be a directory.
+# run would create must be a directory. A dangling symlink is not one.
 global_check_parent() {
   local p="${1%/*}"
   while [[ "$p" == "$GLOBAL_HOME"/* ]]; do
-    if [[ -e "$p" && ! -d "$p" ]]; then
+    if [[ ( -e "$p" || -L "$p" ) && ! -d "$p" ]]; then
       error "cannot create $1: $p exists and is not a directory. Move it aside and re-run; nothing was written"
     fi
     p="${p%/*}"
@@ -632,6 +666,7 @@ global_scan() {
     error "Refusing to replace what install.sh --global did not write. Nothing was written. Move these aside (or switch that surface off with --no-claude / --no-codex) and re-run:
 $foreign"
   fi
+  global_check_shared_links
   return 0
 }
 
