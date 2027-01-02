@@ -85,7 +85,8 @@ linked_uninstall_receipt_present() {
 }
 
 # Recover the channel from the exact link shape written for this surface.
-# This is lexical on purpose: an unmounted channel still belongs to us.
+# This is lexical on purpose: an unmounted channel still belongs to us. The dot
+# keeps a newline that ends the destination: that link is not one we wrote.
 linked_surface_channel() {  # <consumer-root> <consumer-relative-path>
   local sub dest channel_dir channel tool_dir
   case "$2" in
@@ -94,7 +95,8 @@ linked_surface_channel() {  # <consumer-root> <consumer-relative-path>
     "$CODEX_SKILL_REL") sub=codex-skills ;;
     *) return 1 ;;
   esac
-  dest="$(readlink "$1/$2")" || return 1
+  dest="$(readlink -n "$1/$2" && printf '.')" || return 1
+  dest="${dest%.}"
   channel_dir="${dest%/"$sub"}"
   channel="${channel_dir##*/}"
   tool_dir="${channel_dir%/*}"
@@ -175,7 +177,8 @@ global_spec_sub() {
 global_link_channel_home() {
   local dest dir channel tool_dir
   [[ -L "$1" ]] || return 1
-  dest="$(readlink "$1")" || return 1
+  dest="$(readlink -n "$1" && printf '.')" || return 1
+  dest="${dest%.}"
   [[ "$dest" == /* && "$dest" == */"$2" ]] || return 1
   dir="${dest%/"$2"}"
   channel="${dir##*/}"

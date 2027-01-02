@@ -397,6 +397,152 @@ else
     no "uninstall kept the shared .agents/skills/ directory (a sibling lives there)"
 fi
 
+# A checkout path may hold a newline (repo#1676). The per-command scan handed
+# its paths on as newline-separated text, so such a path came back as two: the
+# part before the newline, and the rest as a path relative to the working
+# directory. `rm -rf` ran on both, and the skill the marker check had passed
+# stayed. The fixture is a copy, so that only the uninstaller meets the name.
+T6N_SRC="$(new_target uninstall-newline-src)"
+install_into "$T6N_SRC" --skills=help >/dev/null
+T6N_PARENT="$SCRATCH/uninstall-newline"
+T6N="$T6N_PARENT/"$'consumer\nexample'
+mkdir -p "$T6N_PARENT"
+cp -R "$T6N_SRC" "$T6N"
+# An unmarked sibling under the per-command prefix, and a directory symlink
+# whose target does carry the marker: both are foreign.
+mkdir -p "$T6N/.agents/skills/repo-mine" "$T6N_PARENT/linked-skill"
+printf -- '---\nname: repo-mine\ndescription: someone else\n---\n\nMINE\n' \
+    > "$T6N/.agents/skills/repo-mine/SKILL.md"
+printf -- '---\nname: repo-linked\ndescription: reached through a link\n---\n\n%s\n' "$MARKER" \
+    > "$T6N_PARENT/linked-skill/SKILL.md"
+ln -s "$T6N_PARENT/linked-skill" "$T6N/.agents/skills/repo-linked"
+# A real directory with local notes, where only SKILL.md is a link to a marked
+# file. The marker is the other install's, so the directory is foreign too.
+mkdir -p "$T6N/.agents/skills/repo-tidy"
+ln -s "$T6N_PARENT/linked-skill/SKILL.md" "$T6N/.agents/skills/repo-tidy/SKILL.md"
+printf '%s\n' 'local notes' > "$T6N/.agents/skills/repo-tidy/team-notes.md"
+# What the two halves of the split path named, seen from the parent directory.
+mkdir -p "$T6N_PARENT/consumer" "$T6N_PARENT/example/.agents/skills/repo-help"
+printf '%s\n' 'not the install' > "$T6N_PARENT/consumer/KEEP"
+printf '%s\n' 'not the install' > "$T6N_PARENT/example/.agents/skills/repo-help/KEEP"
+newline_outside_fp() {
+    local d
+    for d in consumer example linked-skill; do fingerprint "$T6N_PARENT/$d"; done
+}
+NL_TREE_FP="$(fingerprint "$T6N")"
+NL_OUTSIDE_FP="$(newline_outside_fp)"
+NL_MINE_FP="$(fingerprint "$T6N/.agents/skills/repo-mine")"
+NL_TIDY_FP="$(fingerprint "$T6N/.agents/skills/repo-tidy")"
+
+OUT6N="$(cd "$T6N_PARENT" && printf 'n\n' | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$T6N" 2>&1)"; RC6N=$?
+assert_eq       "newline path: declining exits 0"                    "0" "$RC6N"
+assert_contains "newline path: the prompt counts the one managed command" \
+                "$OUT6N" "(1 per-command Codex skills)"
+assert_contains "newline path: the prompt lists the unmarked sibling as kept" \
+                "$OUT6N" "  .agents/skills/repo-mine/"
+assert_contains "newline path: the prompt lists the directory symlink as kept" \
+                "$OUT6N" "  .agents/skills/repo-linked/"
+assert_contains "newline path: the prompt lists the directory with a linked SKILL.md as kept" \
+                "$OUT6N" "  .agents/skills/repo-tidy/"
+assert_eq       "newline path: declining leaves the tree intact"     "$NL_TREE_FP" "$(fingerprint "$T6N")"
+assert_eq       "newline path: declining leaves its neighbours intact" \
+                "$NL_OUTSIDE_FP" "$(newline_outside_fp)"
+
+OUT6NY="$(cd "$T6N_PARENT" && printf 'y\n' | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$T6N" 2>&1)"; RC6NY=$?
+assert_eq       "newline path: confirming exits 0"                   "0" "$RC6NY"
+assert_contains "newline path: confirming reports the removal"       "$OUT6NY" "Removed per-command Codex skills"
+assert_absent   "newline path: the managed command is removed"       "$T6N/.agents/skills/repo-help"
+assert_absent   "newline path: the Codex skill dir is removed"       "$T6N/$CODEX_REL"
+assert_eq       "newline path: the unmarked sibling is intact" \
+                "$NL_MINE_FP" "$(fingerprint "$T6N/.agents/skills/repo-mine")"
+assert_eq       "newline path: the directory symlink still points at its target" \
+                "$T6N_PARENT/linked-skill" "$(readlink "$T6N/.agents/skills/repo-linked" 2>/dev/null)"
+assert_eq       "newline path: the linked SKILL.md and the notes beside it are intact" \
+                "$NL_TIDY_FP" "$(fingerprint "$T6N/.agents/skills/repo-tidy")"
+assert_eq       "newline path: nothing outside the target was removed" \
+                "$NL_OUTSIDE_FP" "$(newline_outside_fp)"
+
+# Both checkouts have a managed command. Dropping the final newline would
+# select the neighbour and delete its locally edited copy.
+T6N_NEIGHBOUR="$SCRATCH/"$'consumer\nexample'
+T6N_TRAILING="$T6N_NEIGHBOUR"$'\n'
+mkdir -p "$T6N_NEIGHBOUR/.agents/skills"
+cp -R "$T6N_SRC/.agents/skills/repo-help" "$T6N_NEIGHBOUR/.agents/skills/"
+# The helpers that follow relative symlinks must keep the same parent too.
+printf 'Local notes\n<!-- BEGIN REPO-SKILLS -->\ninstalled\n<!-- END REPO-SKILLS -->\n' > "$T6N_NEIGHBOUR/notes"
+ln -s notes "$T6N_NEIGHBOUR/CLAUDE.md"
+printf 'local/\n\n' > "$T6N_NEIGHBOUR/ignore"
+cat "$T6N_SRC/.gitignore" >> "$T6N_NEIGHBOUR/ignore"
+ln -s ignore "$T6N_NEIGHBOUR/.gitignore"
+cp -R "$T6N_NEIGHBOUR" "$T6N_TRAILING"
+printf '\nLocal edit\n' >> "$T6N_NEIGHBOUR/.agents/skills/repo-help/SKILL.md"
+TRAILING_FP="$(fingerprint "$T6N_TRAILING")"
+NEIGHBOUR_FP="$(fingerprint "$T6N_NEIGHBOUR")"
+
+OUT6T="$(cd "$SCRATCH" && printf 'n\n' | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$T6N_TRAILING" 2>&1)"
+assert_eq       "trailing newline: declining exits 0" "0" "$?"
+assert_contains "trailing newline: preview names the requested checkout" "$OUT6T" "Will remove from $T6N_TRAILING:"
+assert_eq       "trailing newline: declining preserves the target" "$TRAILING_FP" "$(fingerprint "$T6N_TRAILING")"
+assert_eq       "trailing newline: declining preserves the neighbour" "$NEIGHBOUR_FP" "$(fingerprint "$T6N_NEIGHBOUR")"
+
+(cd "$SCRATCH" && printf 'y\n' | HOME="$FAKE_HOME" bash "$UNINSTALL_SH" "$T6N_TRAILING" >/dev/null 2>&1)
+assert_eq       "trailing newline: confirming exits 0" "0" "$?"
+assert_absent   "trailing newline: confirming removes the requested command" "$T6N_TRAILING/.agents/skills/repo-help"
+assert_eq       "trailing newline: cleans the target's linked instructions" "Local notes" "$(cat "$T6N_TRAILING/notes")"
+assert_eq       "trailing newline: cleans the target's linked ignore file" "local/" "$(cat "$T6N_TRAILING/ignore")"
+assert_eq       "trailing newline: confirming preserves the edited neighbour" "$NEIGHBOUR_FP" "$(fingerprint "$T6N_NEIGHBOUR")"
+
+# The destination of each link can itself end in newlines. Give the shorter
+# names removable blocks too, so rewriting the wrong file cannot pass silently.
+T6L="$SCRATCH/"$'linked-files\n'
+mkdir -p "$T6L/.agents/skills"
+cp -R "$T6N_SRC/.agents/skills/repo-help" "$T6L/.agents/skills/"
+LINK_NOTES=$'notes\n'
+LINK_IGNORE="$T6L/"$'ignore.\n\n'
+printf 'Notes\n<!-- BEGIN REPO-SKILLS -->\ninstalled\n<!-- END REPO-SKILLS -->\n' > "$T6L/$LINK_NOTES"
+cp "$T6L/$LINK_NOTES" "$T6L/notes"
+printf 'Unrelated notes\n' >> "$T6L/notes"
+cp "$T6N_SRC/.gitignore" "$LINK_IGNORE"
+cp "$LINK_IGNORE" "$T6L/ignore."
+printf 'unrelated/\n' >> "$T6L/ignore."
+printf 'local/\n' >> "$LINK_IGNORE"
+ln -s "$LINK_NOTES" "$T6L/CLAUDE.md"
+ln -s "$LINK_IGNORE" "$T6L/.gitignore"
+NOTES_BEFORE="$(cksum < "$T6L/notes")"
+IGNORE_BEFORE="$(cksum < "$T6L/ignore.")"
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T6L" >/dev/null 2>&1
+assert_eq "newline link destinations: uninstall exits 0" "0" "$?"
+assert_eq "the relative destination loses just its block" "Notes" "$(cat "$T6L/$LINK_NOTES")"
+assert_eq "the absolute destination loses just the installed rules" "local/" "$(cat "$LINK_IGNORE")"
+assert_eq "the shorter notes file stays intact" "$NOTES_BEFORE" "$(cksum < "$T6L/notes")"
+assert_eq "the shorter ignore file stays intact" "$IGNORE_BEFORE" "$(cksum < "$T6L/ignore.")"
+
+# macOS readlink adds no extra newline when the destination already ends in
+# one. Model that on GNU hosts too. With no shorter file, a truncated path can
+# leave the rules behind without even a warning.
+T6B="$SCRATCH/linked-no-shorter-file"
+BSD_NOTES="$T6B/"$'notes\n'
+BSD_IGNORE=$'ignore\n'
+mkdir -p "$T6B/.agents/skills"
+cp -R "$T6N_SRC/.agents/skills/repo-help" "$T6B/.agents/skills/"
+printf 'Notes\n<!-- BEGIN REPO-SKILLS -->\ninstalled\n<!-- END REPO-SKILLS -->\n' > "$BSD_NOTES"
+cp "$T6N_SRC/.gitignore" "$T6B/$BSD_IGNORE"
+printf 'local/\n' >> "$T6B/$BSD_IGNORE"
+ln -s "$BSD_NOTES" "$T6B/CLAUDE.md"
+ln -s "$BSD_IGNORE" "$T6B/.gitignore"
+cat > "$SCRATCH/macos-readlink.sh" <<'EOF'
+readlink() {
+    case "$1" in
+        */CLAUDE.md|*/.gitignore) command readlink -n "$1" ;;
+        *) command readlink "$@" ;;
+    esac
+}
+EOF
+BASH_ENV="$SCRATCH/macos-readlink.sh" HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T6B" >/dev/null 2>&1
+assert_eq "macOS readlink: uninstall exits 0" "0" "$?"
+assert_eq "macOS readlink: removes the linked block" "Notes" "$(cat "$BSD_NOTES")"
+assert_eq "macOS readlink: removes the linked rules" "local/" "$(cat "$T6B/$BSD_IGNORE")"
+
 T7="$(new_target uninstall-prunes)"
 install_into "$T7" >/dev/null
 HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T7" >/dev/null 2>&1

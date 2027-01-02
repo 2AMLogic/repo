@@ -143,10 +143,9 @@ except subprocess.TimeoutExpired:
 ' "$@"
 }
 
-# uninstall_during_prompt <target> <function> — uninstall without -y, and run
+# uninstall_during_prompt <target> <function> [preview text] — uninstall without -y, and run
 # <function> <target> after the preview but before the confirmation is answered.
-# Output in UN_OUT, status in UN_RC. The prompt is read from a pipe, which this
-# side writes only once the preview is complete: its last line is the link root.
+# Output in UN_OUT, status in UN_RC. A linked preview ends with the link root.
 uninstall_during_prompt() {
     local tgt="$1" change="$2" tick out="$SCRATCH/prompt.out" answer="$SCRATCH/prompt.in"
     rm -f "$out" "$answer"; mkfifo "$answer"
@@ -154,7 +153,7 @@ uninstall_during_prompt() {
     local pid=$!
     exec 7>"$answer"
     for ((tick=0; tick<600; tick++)); do
-        grep -q "Will NOT touch the link root" "$out" && break
+        grep -qF "${3:-Will NOT touch the link root}" "$out" && break
         sleep 0.05
     done
     "$change" "$tgt"
@@ -1477,13 +1476,20 @@ pair_predicate() (  # the shared check, asked the ways its callers ask it
     ! codex_skill_is_managed "$PAIR_D/.agents/skills/repo/SKILL.md" || { echo "linked router: managed"; exit 1; }
     # Retirement removes a linked command directory as a link, so its marker still reads.
     codex_skill_is_managed "$PAIR_D/.agents/skills/repo-tidy/SKILL.md" --include-pinned || { echo "linked command: not managed"; exit 1; }
+    # A SKILL.md that is itself a link never counts, however its path is spelled.
+    for slug in repo repo-tidy; do
+        mkdir -p "$SCRATCH/pair-file/.agents/skills/$slug"
+        ln -s "$PAIR_A/.agents/skills/$slug/SKILL.md" "$SCRATCH/pair-file/.agents/skills/$slug/SKILL.md"
+        ! codex_skill_is_managed "$SCRATCH/pair-file/.agents/skills/$slug/SKILL.md" --include-pinned || { echo "linked SKILL.md: $slug managed"; exit 1; }
+        ! (cd -P "$SCRATCH/pair-file/.agents/skills/$slug" && codex_skill_is_managed ./SKILL.md --include-pinned) || { echo "linked ./SKILL.md: $slug managed"; exit 1; }
+    done
     # A remover re-reads the marker as ./SKILL.md from inside the directory it verified.
     cd -P "$PAIR_A/.agents/skills/repo-tidy" && codex_skill_is_managed ./SKILL.md --include-pinned || { echo "relative path: not managed"; exit 1; }
 )
 if PAIR_PRED="$(pair_predicate 2>&1)"; then
-    ok "the shared marker check rejects a linked .agents/skills or router, and nothing else"
+    ok "the shared marker check rejects a linked .agents/skills, router or SKILL.md, and nothing else"
 else
-    no "the shared marker check rejects a linked .agents/skills or router, and nothing else" "$PAIR_PRED"
+    no "the shared marker check rejects a linked .agents/skills, router or SKILL.md, and nothing else" "$PAIR_PRED"
 fi
 PAIR_RESYNC="$PAIR_B/.claude/skills/repo/scripts/resync-installed.sh"
 PAIR_DRY="$(cd "$PAIR_B" && bash "$PAIR_RESYNC" --source "$REPO_ROOT" --dry-run 2>&1)"; PAIR_RC=$?
@@ -1543,6 +1549,28 @@ assert_contains "...and so does the removal" "$PAIR_UN" "Left .agents/skills/rep
 assert_not_contains "...without claiming its marker is missing" "$PAIR_UN" "carries no Repo Skills marker"
 assert_eq "only the router link remains under .agents/skills" "repo" "$(ls -A "$PAIR_G/.agents/skills")"
 assert_eq "...and the skill it points at is as it was" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
+# Only the router's SKILL.md is the link. The directory is real and holds local
+# notes, so resync, reinstall and uninstall all keep it whole.
+PAIR_I="$SCRATCH/pair-i"; new_target "$PAIR_I"
+copy_install "$PAIR_I" --skills=help
+ln -sf "$PAIR_A/.agents/skills/repo/SKILL.md" "$PAIR_I/.agents/skills/repo/SKILL.md"
+echo 'local notes' >"$PAIR_I/.agents/skills/repo/team-notes.md"
+PAIR_I_FP="$(tree_fingerprint "$PAIR_I/.agents/skills/repo")"
+PAIR_OUT="$(cd "$PAIR_I" && bash "$PAIR_I/.claude/skills/repo/scripts/resync-installed.sh" --source "$REPO_ROOT" 2>&1)"; PAIR_RC=$?
+assert_eq "a resync beside a linked router SKILL.md exits 0" "0" "$PAIR_RC"
+assert_contains "...and says it skipped that skill" "$PAIR_OUT" ".agents/skills/repo/SKILL.md  (symlinked (the marker behind it is another install's))"
+PAIR_OUT="$(cd "$PAIR_I" && HOME="$FAKE_HOME" bash "$INSTALL_SH" -y --skills=help "$PAIR_I" 2>&1 </dev/null)"; PAIR_RC=$?
+assert_eq "reinstalling over a linked router SKILL.md exits 0" "0" "$PAIR_RC"
+assert_contains "...and explains the skip" "$PAIR_OUT" "carries no Repo Skills marker of its own"
+assert_eq "...leaving the skill directory as it was" "$PAIR_I_FP" "$(tree_fingerprint "$PAIR_I/.agents/skills/repo")"
+PAIR_UN="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$PAIR_I" 2>&1)"; PAIR_RC=$?
+assert_eq "uninstalling beside a linked router SKILL.md exits 0" "0" "$PAIR_RC"
+assert_contains "...and says it left the directory" "$PAIR_UN" "Left .agents/skills/repo/ in place"
+# The .gitignore cleanup names a rule under the same path, so leave that line out.
+assert_not_contains "...without reporting it as removed" "$(grep -v '\.gitignore' <<<"$PAIR_UN")" "Removed .agents/skills/repo/"
+assert_eq "...link, notes and all" "$PAIR_I_FP" "$(tree_fingerprint "$PAIR_I/.agents/skills/repo")"
+if [[ ! -e "$PAIR_I/.agents/skills/repo-help" ]]; then ok "...while this checkout's own command skill is removed"; else no "...while this checkout's own command skill is removed"; fi
+assert_eq "...and the file it points at is as it was" "$PAIR_A_FP" "$(tree_fingerprint "$PAIR_A/.agents")"
 # One level higher, .agents itself is the link: hooks.json and the local ignore
 # file behind it are the other checkout's as well.
 PAIR_C="$SCRATCH/pair-c"; new_target "$PAIR_C"
@@ -2046,6 +2074,67 @@ assert_eq "uninstall with .agents/skills linked during the prompt exits 0" "0" "
 assert_contains "...and names the link it left" "$UN_OUT" "Left .agents/skills in place: it is a symlink"
 assert_eq "...and keeps the channel link behind it" "$ROOT/repo/stable/codex-skills" "$(readlink "$PW_SHARED/repo")"
 
+# A copy uninstall must recheck the previewed command without adding a new
+# command to the removal list, even when the checkout name spans two lines.
+replace_command() {
+    mv "$1/.agents/skills/repo-help" "$1/previewed"
+    mkdir "$1/.agents/skills/repo-help"
+    echo 'local notes' >"$1/.agents/skills/repo-help/team-notes.md"
+    real_codex_dir "$1" repo-readme
+}
+PW="$SCRATCH/"$'prompt-copy\nexample'
+real_codex_dir "$PW" repo-help
+uninstall_during_prompt "$PW" replace_command "(1 per-command Codex skills)"
+assert_eq "copy uninstall with a replacement at the prompt exits 0" "0" "$UN_RC"
+assert_contains "the preview counted the original command" "$UN_OUT" "(1 per-command Codex skills)"
+assert_eq "the unmarked replacement survives" "local notes" "$(cat "$PW/.agents/skills/repo-help/team-notes.md")"
+assert_eq "the new command was never offered for removal" "notes for repo-readme" "$(cat "$PW/.agents/skills/repo-readme/team-notes.md")"
+assert_not_contains "no command removal is reported" "$UN_OUT" "Removed per-command Codex skills"
+
+# The directory can stay and only its SKILL.md become a link at the prompt. The
+# marker read through it is another install's, so the notes beside it stay.
+link_marker() {
+    local slug
+    for slug in repo repo-help; do
+        ln -sf "$ROOT/repo/stable/codex-skills/$slug/SKILL.md" "$1/.agents/skills/$slug/SKILL.md"
+    done
+}
+PW="$SCRATCH/"$'prompt-marker\nexample'
+for slug in repo repo-help; do real_codex_dir "$PW" "$slug"; done
+uninstall_during_prompt "$PW" link_marker "(1 per-command Codex skills)"
+assert_eq "copy uninstall with SKILL.md linked at the prompt exits 0" "0" "$UN_RC"
+assert_contains "the preview counted the command while its marker was its own" "$UN_OUT" "(1 per-command Codex skills)"
+for slug in repo repo-help; do
+    assert_eq "the notes in $slug survive" "notes for $slug" "$(cat "$PW/.agents/skills/$slug/team-notes.md" 2>/dev/null)"
+    assert_eq "...and so does its linked SKILL.md" "$ROOT/repo/stable/codex-skills/$slug/SKILL.md" "$(readlink "$PW/.agents/skills/$slug/SKILL.md")"
+done
+assert_not_contains "no command removal is reported for a linked SKILL.md" "$UN_OUT" "Removed per-command Codex skills"
+assert_not_contains "...and no router removal" "$UN_OUT" "Removed .agents/skills/repo/"
+
+# A destination that ends in a newline is not a channel this installer links, so
+# the links are the consumer's own. Dropping the newline made them look like ours.
+NLC="$SCRATCH/newline-channel"; mkdir -p "$NLC/.claude/skills" "$NLC/.claude/commands"
+real_codex_dir "$NLC" repo-help
+ln -s "$ROOT/repo/stable/skills/repo"$'\n' "$NLC/.claude/skills/repo"
+ln -s "$ROOT/repo/stable/commands/repo"$'\n' "$NLC/.claude/commands/repo"
+ln -s "$ROOT/repo/stable/codex-skills"$'\n' "$NLC/.agents/skills/repo"
+UN_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$NLC" 2>&1)"; UN_RC=$?
+assert_eq "uninstall beside links that end in a newline exits 0" "0" "$UN_RC"
+assert_eq "...and keeps all three links" "3" "$(find "$NLC/.claude" "$NLC/.agents" -type l | wc -l | tr -d ' ')"
+if [[ ! -e "$NLC/.agents/skills/repo-help" && ! -e "$NLC/.repo" ]]; then
+    ok "...and still removes the copied command, as a copy install"
+else
+    no "...and still removes the copied command, as a copy install" "$UN_OUT"
+fi
+if (source "$REPO_ROOT/lib/linked-install.sh"
+    ln -s "$ROOT/repo/stable/skills/repo" "$SCRATCH/global-link"; ln -s "$ROOT/repo/stable/skills/repo"$'\n' "$SCRATCH/global-newline"
+    [[ "$(global_link_channel_home "$SCRATCH/global-link" skills/repo)" == "$ROOT/repo/stable" ]] &&
+        ! global_link_channel_home "$SCRATCH/global-newline" skills/repo >/dev/null); then
+    ok "the user-level link check makes the same distinction"
+else
+    no "the user-level link check makes the same distinction"
+fi
+
 # Nor do the answers hold once removal has begun. Each of these changes the tree
 # after the Claude surface is gone and before the Codex one is looked at.
 late_uninstall() {  # <target> <path-in-target> — swap in $SCRATCH/swap-in, output in UN_OUT
@@ -2054,6 +2143,15 @@ late_uninstall() {  # <target> <path-in-target> — swap in $SCRATCH/swap-in, ou
     assert_eq "uninstall with $2 replaced after the Claude cleanup exits 0" "0" "$UN_RC"
 }
 unmarked_skill() { mkdir -p "$1"; echo 'by hand' >"$1/SKILL.md"; echo 'local notes' >"$1/team-notes.md"; }
+# Even a marked command belongs to the other checkout behind a new parent link.
+LATE="$SCRATCH/"$'late-command\nexample'
+real_codex_dir "$LATE" repo-help
+real_codex_dir "$SCRATCH/other" repo-help
+ln -s "$SCRATCH/other/.agents/skills" "$SCRATCH/swap-in"
+late_uninstall "$LATE" .agents/skills
+assert_eq "the other checkout keeps its marked command" "notes for repo-help" "$(cat "$SCRATCH/other/.agents/skills/repo-help/team-notes.md")"
+assert_not_contains "no removal through the parent link is reported" "$UN_OUT" "Removed per-command Codex skills"
+
 LATE_SHARED="$SCRATCH/late-shared"; unmarked_skill "$LATE_SHARED/repo"
 LATE_FP="$(tree_fingerprint "$LATE_SHARED")"
 LATE="$SCRATCH/late-parent"; new_target "$LATE"; copy_install "$LATE" --skills=help

@@ -983,7 +983,7 @@ linked_scan_targets() {
         if foreign="$(codex_skill_linked_parent "$p/SKILL.md")"; then
           error "$rel is reached through the symlink ${foreign#"$TARGET"/}, so it belongs to wherever that points. Remove that link before linking the Codex surface, or pass --no-codex."
         fi
-        error "$rel/SKILL.md carries no Repo Skills marker. Move or rename that skill before linking the Codex surface, or pass --no-codex."
+        error "$rel/SKILL.md carries no Repo Skills marker of its own. Move or rename that skill before linking the Codex surface, or pass --no-codex."
       fi
       LINKED_COPY_DIRS+=("$p")
     elif [[ -e "$p" ]]; then
@@ -2676,7 +2676,7 @@ elif _codex_link="$(codex_skill_linked_parent "$CODEX_SKILL_MD")" && codex_targe
   warning "surface installed normally. Replace the link with a real directory and re-run to"
   warning "install the Codex surface here too, or pass --no-codex to silence this."
 elif codex_target_is_foreign; then
-  warning "$CODEX_SKILL_REL/SKILL.md exists but carries no Repo Skills marker, so it is"
+  warning "$CODEX_SKILL_REL/SKILL.md exists but carries no Repo Skills marker of its own, so it is"
   warning "someone else's skill sharing the name 'repo'. Leaving it and everything beside"
   warning "it untouched — the Claude Code surface installed normally. Move or rename that"
   warning "skill and re-run to install the Codex surface too, or pass --no-codex to silence this."
@@ -2732,7 +2732,7 @@ else
     cmd_rel="$(codex_command_skill_rel "$cmd")"
     cmd_md="$TARGET/$cmd_rel/SKILL.md"
     if [[ -f "$cmd_md" ]] && ! codex_skill_is_managed "$cmd_md" --include-pinned; then
-      warning "$cmd_rel/SKILL.md exists but carries no Repo Skills marker; leaving it untouched"
+      warning "$cmd_rel/SKILL.md exists but carries no Repo Skills marker of its own; leaving it untouched"
       CODEX_CMD_LEFT=$((CODEX_CMD_LEFT + 1))
     elif resync_ignore_is_pinned "$cmd_rel/SKILL.md"; then
       CODEX_CMD_LEFT=$((CODEX_CMD_LEFT + 1))

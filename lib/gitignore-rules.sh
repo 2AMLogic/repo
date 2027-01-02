@@ -178,14 +178,19 @@ gitignore_rules_remove() {
   # Rewrite THROUGH a symlinked .gitignore: the `mv` into place below would
   # otherwise replace the link with a regular file. Same handling, and the same
   # refusal of a dangling or looping chain, as lib/claude-md-block.sh.
+  # Keep the parent path intact even when it ends in a newline (repo#1676).
+  [[ "$file" == */* ]] || file="./$file"
   while [[ -L "$file" ]]; do
-    if ! link="$(readlink "$file")"; then
+    # GNU and macOS readlink differ when the destination ends in a newline.
+    # Use -n for the exact path and a dot to protect it from $(...) (repo#1676).
+    if ! link="$(readlink -n "$file" && printf '.')"; then
       GITIGNORE_RULES_ERROR="could not read the symlink $file"
       return 1
     fi
+    link="${link%.}"
     case "$link" in
       /*) file="$link" ;;
-      *)  file="$(dirname "$file")/$link" ;;
+      *)  file="${file%/*}/$link" ;;
     esac
     hops=$((hops + 1))
     if [[ $hops -gt 8 ]]; then
@@ -201,7 +206,7 @@ gitignore_rules_remove() {
   # A temporary file next to the target makes the `mv` a same-directory (atomic)
   # rename, and `cp -p` seeds it with the target's mode: a bare mktemp file is
   # 0600 and would leave .gitignore readable by its owner only.
-  if ! tmp="$(mktemp "$(dirname "$file")/$(basename "$file").XXXXXX")"; then
+  if ! tmp="$(mktemp "$file.XXXXXX")"; then
     GITIGNORE_RULES_ERROR="could not create a temporary file next to $file"
     return 1
   fi

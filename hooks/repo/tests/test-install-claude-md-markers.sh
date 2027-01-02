@@ -596,6 +596,25 @@ assert_eq "mode: plain file keeps 0664" "-rw-rw-r--" "$(mode_of "$TM/PLAIN.md")"
 LEFT="$(find "$TM" -name '.*.md.*' -print)"
 assert_eq "mode: no temporary file is left next to the target" "" "$LEFT"
 
+# Retarget the link after the rewrite has prepared its temporary file.
+TR="$(new_target link-retargeted)"
+make_marked "$TR/old.md"
+cp "$TR/old.md" "$TR/original"
+printf 'New instructions.\n' > "$TR/new.md"
+ln -s old.md "$TR/CLAUDE.md"
+RR="$(
+    cp() {
+        command cp "$@" || return 1
+        if [[ "$1" == -p ]]; then ln -sf new.md "$TR/CLAUDE.md"; fi
+    }
+    lib_rewrite "$TR/CLAUDE.md"
+)"
+assert_eq "retargeted link: rewrite refuses" "1" "${RR%%|*}"
+assert_eq "retargeted link: still points at new.md" "new.md" "$(readlink "$TR/CLAUDE.md")"
+assert_bytes "retargeted link: the old destination is intact" "$TR/old.md" "$TR/original"
+assert_eq "retargeted link: the new destination is intact" "New instructions." "$(cat "$TR/new.md")"
+assert_eq "retargeted link: no temporary file remains" "" "$(find "$TR" -name '.*.md.*' -print)"
+
 # ---------------------------------------------------------------------------
 echo ""
 echo "-- claude_md_block_rewrite: legacy Repo Skills link in the block body (#870) --"
