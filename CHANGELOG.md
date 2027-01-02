@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.31.36 (2027-01-02)
+
+- `install.sh` and `uninstall.sh` no longer treat a symlink you created as a
+  Repo Skills channel link when its target is a channel path followed by a
+  newline. Linked install refuses it, and uninstall and copy install leave it
+  in place (#1728).
+
 ## 0.31.35 (2027-01-02)
 
 - **`repo-org-policy.py check-app` checks only the Renovate App (#1727).** The unused `--app-slug` option is gone: for any other App, it printed Renovate's install link. Passing it now fails as an unknown argument. Output for Renovate is unchanged.
