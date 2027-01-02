@@ -131,6 +131,13 @@ info()    { echo -e "${BLUE}ℹ $*${NC}"; }
 success() { echo -e "${GREEN}✓ $*${NC}"; }
 warning() { echo -e "${YELLOW}⚠ $*${NC}"; }
 
+# require_exact_target <given> — stop unless TARGET, just resolved from <given>, is
+# still that directory. $(...) drops a newline that ends the name, and what is left
+# can be another checkout.
+require_exact_target() {
+  [[ "$TARGET" -ef "$1" ]] || error "the target directory's name ends in a newline, which this installer cannot handle. Nothing was changed. Rename the directory and re-run."
+}
+
 confirm() {  # <prompt> <default: Y|N> — returns 0 to proceed; honors --yes, never fails silently
   local prompt="$1" default="$2" reply
   [[ "$YES" == true ]] && return 0
@@ -870,27 +877,30 @@ settings_strip_copy_hook() {
   return 0
 }
 
-# linked_stage_settings <staged> <previous-dispatch> — build in <staged> the
-# settings.json this link publishes: the consumer's file, without the entries
-# the link replaces, with the dispatchers it adds. linked_apply publishes the
-# result and --dry-run reports it, so the preview cannot disagree with the run.
+# linked_stage_settings <staged> <previous-dispatch> <settings> <original> —
+# build in <staged> the settings.json this link publishes: the consumer's file
+# at <settings> (see linked_settings_path), without the entries the link
+# replaces, with the dispatchers it adds. linked_apply publishes the result and
+# --dry-run reports it, so the preview cannot disagree with the run. <original>
+# gets the exact bytes this was built from, and stays absent when there is no
+# file yet, so that linked_apply can tell whether the file changed since.
 # Sets LINKED_ADDITIONS (see linked_hook_additions) and LINKED_UNWIRED (true
 # when entries were removed). Exits through error() on settings a link cannot
 # edit; the consumer's own file is only ever read here.
 LINKED_ADDITIONS='[]'
 LINKED_UNWIRED=false
 linked_stage_settings() {
-  local staged="$1" previous="$2" merged
+  local staged="$1" previous="$2" settings="$3" original="$4" merged
   # Keep the removal helpers' mktemp files and the merge in the same private
   # directory as the staged settings. link_mode owns cleanup even on a signal.
   local -x TMPDIR="${staged%/*}"
   local unusable="could not prepare the hooks in $SETTINGS_JSON. It must hold one JSON object whose hooks are lists of matcher blocks, each with a list of hook objects. Fix the file and re-run"
   # Opening a FIFO or a device can block forever, so look before reading.
-  if [[ -f "$SETTINGS_JSON" ]]; then
+  if [[ -f "$settings" ]]; then
     # Keep mktemp's private, writable mode. A read-only copy makes mv prompt
     # on a terminal, and the preview hides that prompt.
-    cat <"$SETTINGS_JSON" >"$staged" || error "could not read $SETTINGS_JSON"
-  elif [[ -e "$SETTINGS_JSON" || -L "$SETTINGS_JSON" ]]; then
+    { cat <"$settings" >"$original" && cat <"$original" >"$staged"; } || error "could not read $SETTINGS_JSON"
+  elif [[ -e "$settings" || -L "$settings" ]]; then
     error "$SETTINGS_JSON is not a regular file or a link to one"
   else
     echo '{}' >"$staged" || error "could not stage $SETTINGS_JSON"
@@ -902,7 +912,7 @@ linked_stage_settings() {
     settings_strip_copy_hook "$staged" SessionStart "$SESSIONSTART_HOOK_CMD" "$TARGET/$SESSIONSTART_HOOK_INSTALL_REL" "SessionStart handoff entry" || error "$unusable"
   fi
   LINKED_UNWIRED=false
-  if [[ -f "$SETTINGS_JSON" ]] && ! cmp -s "$staged" "$SETTINGS_JSON"; then LINKED_UNWIRED=true; fi
+  if [[ -f "$original" ]] && ! cmp -s "$staged" "$original"; then LINKED_UNWIRED=true; fi
   LINKED_ADDITIONS="$(linked_hook_additions "$staged" "$previous")" || error "$unusable"
   [[ "$LINKED_ADDITIONS" != '[]' ]] || return 0
   merged="$(linked_settings_tmp)" || error "could not stage $SETTINGS_JSON"
@@ -966,14 +976,23 @@ linked_foreign_files() {
 # written: already a link of ours (re-link), a copied directory of ours (mode
 # switch), or a refusal — a symlink to somewhere that is not a channel, or a
 # directory holding files this tool did not ship (named, per L3).
+# LINKED_MOVED_LINKS gets the links of ours that this run removes or points
+# elsewhere. Unlike a copied directory, one of those does not make it a switch.
 LINKED_SWITCH_FROM_COPY=false
 LINKED_COPY_DIRS=()
+LINKED_MOVED_LINKS=()
 linked_scan_targets() {
   local rel sub p foreign dir unknown=""
   while IFS=$'\t' read -r rel sub; do
     p="$TARGET/$rel"
     if [[ -L "$p" ]]; then
-      if linked_surface_channel "$TARGET" "$rel" >/dev/null; then continue; fi
+      if linked_surface_channel "$TARGET" "$rel" >/dev/null; then
+        if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]] ||
+           [[ "$(readlink "$p")" != "$LINKED_CHANNEL_HOME/$sub" ]]; then
+          LINKED_MOVED_LINKS+=("$p")
+        fi
+        continue
+      fi
       if [[ "$CODEX" != true && "$rel" == "$CODEX_SKILL_REL" ]]; then continue; fi
       error "$rel is a symlink to '$(readlink "$p")', which is not a Repo Skills channel directory — refusing to replace it."
     fi
@@ -1129,10 +1148,145 @@ linked_warn_gitignored_links() {
   return 0
 }
 
-# linked_apply <staged-settings> <guard-matchers> — publish the prepared
-# settings once the links exist.
+# linked_walk <absolute-path> — set LINKED_WALKED to the physical path that a path
+# leads to, following links one entry at a time as the kernel does; entries at the
+# end may be missing. LINKED_WALKED_CHANGED describes the first entry on the way
+# that this run removes or points elsewhere, a copied directory or a link of ours:
+# a path can pass through one (a second link in it, or a `..` after it) to a file
+# that survives, and lead nowhere, or to another file, once the run is done. Fails
+# when a link cannot be read. The results are variables because $(...) drops a
+# newline that ends a name, and the shorter name can be another entry.
+LINKED_WALKED=""
+LINKED_WALKED_CHANGED=""
+linked_walk() {
+  local rest="$1" part link d hops=0
+  LINKED_WALKED=""
+  LINKED_WALKED_CHANGED=""
+  while [[ -n "$rest" ]]; do
+    part="${rest%%/*}"
+    if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+    case "$part" in
+      ''|.) continue ;;
+      ..) LINKED_WALKED="${LINKED_WALKED%/*}"; continue ;;
+    esac
+    part="$LINKED_WALKED/$part"
+    for d in ${LINKED_COPY_DIRS[@]+"${LINKED_COPY_DIRS[@]}"}; do
+      if [[ -z "$LINKED_WALKED_CHANGED" && "$part" -ef "$d" ]]; then
+        LINKED_WALKED_CHANGED="the copied ${d#"$TARGET"/} that linking removes"
+      fi
+    done
+    for d in ${LINKED_MOVED_LINKS[@]+"${LINKED_MOVED_LINKS[@]}"}; do
+      # -ef follows a link, and the channel behind it stays, so look for the link
+      # itself: its directory and its name, in any case as macOS ignores that.
+      if [[ -z "$LINKED_WALKED_CHANGED" && "${part%/*}/" -ef "${d%/*}/" && "${part##*/}" == [Rr][Ee][Pp][Oo] ]]; then
+        LINKED_WALKED_CHANGED="the link ${d#"$TARGET"/} that linking removes or points elsewhere"
+      fi
+    done
+    if [[ ! -L "$part" ]]; then LINKED_WALKED="$part"; continue; fi
+    hops=$((hops + 1))
+    [[ "$hops" -le 40 ]] || return 1
+    # The dot protects a newline that ends the target. -n, as without it readlink
+    # adds one of its own, but on macOS only if the target has none.
+    link="$(readlink -n "$part" && echo .)" || return 1
+    link="${link%.}"
+    if [[ "$link" == /* ]]; then LINKED_WALKED=""; fi
+    rest="$link/$rest"
+  done
+}
+
+# linked_inside_target <physical-path> — whether it is $TARGET or below it.
+linked_inside_target() {
+  local path="$1"
+  until [[ "${path:-/}" -ef "$TARGET" ]]; do
+    [[ -n "$path" ]] || return 1
+    path="${path%/*}"
+  done
+}
+
+# linked_settings_path — set LINKED_SETTINGS to the physical path of the file a
+# link merges its hooks into: settings.json, or the regular file in this checkout
+# that a settings.json symlink resolves to. The consumer owns that link (L8), so
+# the merge goes through it and never replaces it. Fails, with the reason in
+# LINKED_SETTINGS_PROBLEM, where the merge could not last or is not ours to make:
+# .claude is outside the checkout, wherever settings.json leads from there; the
+# file is outside it, or not a regular file; the way there cannot be read, or
+# depends on a directory or link that this run removes or points elsewhere; or the
+# file is, or could become, one this link writes for itself, even if neither exists
+# yet.
+LINKED_SETTINGS=""
+LINKED_SETTINGS_PROBLEM=""
+linked_settings_path() {
+  local parent="${SETTINGS_JSON%/*}" path rel
+  LINKED_SETTINGS=""
+  LINKED_SETTINGS_PROBLEM="a link on the way to $SETTINGS_JSON cannot be read, so its hooks cannot be merged. Repair that link, or replace it with a regular file or directory."
+  linked_walk "$parent" || return 1
+  if ! linked_inside_target "$LINKED_WALKED" ||
+     { [[ -e "$parent" || -L "$parent" ]] && [[ ! -d "$parent" || ! "$LINKED_WALKED" -ef "$parent" ]]; }; then
+    LINKED_SETTINGS_PROBLEM="$SETTINGS_JSON is not in a directory inside $TARGET, so its hooks cannot be merged. Make $parent a directory in this checkout, or a link to one."
+    return 1
+  fi
+  linked_walk "$SETTINGS_JSON" || return 1
+  path="$LINKED_WALKED"
+  if [[ -e "$SETTINGS_JSON" || -L "$SETTINGS_JSON" ]] &&
+     { [[ ! -f "$path" || ! "$path" -ef "$SETTINGS_JSON" ]] || ! linked_inside_target "$path"; }; then
+    LINKED_SETTINGS_PROBLEM="$SETTINGS_JSON is not a regular file or a link to one inside $TARGET, so its hooks cannot be merged. Point it at a file in this checkout, or replace it with a regular file."
+    return 1
+  fi
+  if [[ -n "$LINKED_WALKED_CHANGED" ]]; then
+    LINKED_SETTINGS_PROBLEM="$SETTINGS_JSON is reached through $LINKED_WALKED_CHANGED. Point it at a file by a path that does not pass through there, and move the file out first if it is inside."
+    return 1
+  fi
+  for rel in .repo/install-metadata.json "$LINKED_AGENTS_MANIFEST_REL" .agents/hooks.json CLAUDE.md AGENTS.md; do
+    if ! linked_walk "$TARGET/$rel"; then
+      LINKED_SETTINGS_PROBLEM="$rel is, or is reached through, a link that cannot be read, so it might share a file with $SETTINGS_JSON. Repair that link."
+      return 1
+    fi
+    if [[ -n "$LINKED_WALKED_CHANGED" ]]; then
+      LINKED_SETTINGS_PROBLEM="$rel is reached through $LINKED_WALKED_CHANGED, so it might share a file with $SETTINGS_JSON after that. Point it at a file by a path that does not pass through there."
+      return 1
+    fi
+    if [[ "$LINKED_WALKED" == "$path" || "$path" -ef "$TARGET/$rel" ]]; then
+      LINKED_SETTINGS_PROBLEM="$SETTINGS_JSON shares its file with $rel, which linking writes for its own use. Keep the settings in a file of their own."
+      return 1
+    fi
+  done
+  LINKED_SETTINGS="$path"
+}
+
+# linked_publish_settings <staged> <settings> <original> — publish the prepared
+# settings once the links exist, but only over the file they were built from.
+# The checks run even when there is nothing to write: settings.json may name
+# another file by now, one without the hooks. Resolve it before opening it, as
+# opening a FIFO blocks, then compare it with <original>, so that a save made
+# during the run is kept. That comparison comes last before the write, to leave a
+# save as little time as possible to slip in between. agents_json_replace keeps
+# the file's mode and refuses a symlink or a non-file in its place.
+linked_publish_settings() {
+  local staged="$1" settings="$2" original="$3" unmerged unchanged=false
+  unmerged="its hooks were not merged. The links are in place and the file was left as it is. "
+  if [[ "$LINKED_SWITCH_FROM_COPY" == true ]]; then
+    # A re-run finds links, not copied directories, so it would keep the
+    # copy-mode entries a switch removes: they have to go by hand first.
+    unmerged+="Remove its Repo Skills entries by hand, then re-run install.sh --link."
+  else
+    unmerged+="Re-run install.sh --link."
+  fi
+  if cmp -s "$staged" "$original"; then unchanged=true; fi
+  { linked_settings_path && [[ "$LINKED_SETTINGS" == "$settings" ]]; } ||
+    error "$SETTINGS_JSON stopped resolving to $settings while the links were written, so $unmerged"
+  if [[ -f "$original" ]]; then
+    [[ -f "$settings" ]] && cmp -s "$original" "$settings"
+  else
+    [[ ! -e "$settings" ]]
+  fi || error "$settings changed while the links were written, so $unmerged"
+  [[ "$unchanged" == true ]] || agents_json_replace "$staged" "$settings" ||
+    error "could not replace $settings, so $unmerged"
+}
+
+# linked_apply <staged-settings> <guard-matchers> <settings> <original> — write
+# the links, then everything that is published once they exist.
 linked_apply() {
-  local staged="$1" guard_matchers="$2" rel sub p d meta_tmp
+  local staged="$1" guard_matchers="$2" settings="$3" original="$4" rel sub p d meta_tmp
   local agy_guard=false agy_discovery=false LINKED_MANIFEST_OWNED=false
   if [[ "$CODEX" == true ]] && linked_agents_manifest_owned "$TARGET"; then
     LINKED_MANIFEST_OWNED=true
@@ -1164,7 +1318,7 @@ linked_apply() {
     ln -s "$LINKED_CHANNEL_HOME/$sub" "$p" || error "could not create the symlink $p"
     success "Linked $rel -> $LINK_ROOT/repo/$LINK_CHANNEL/$sub"
   done < <(linked_link_specs)
-  if ! cmp -s "$staged" "$SETTINGS_JSON"; then mv -f -- "$staged" "$SETTINGS_JSON"; fi
+  linked_publish_settings "$staged" "$settings" "$original"
   if [[ "$CODEX" == true ]] && linked_agents_manifest "$TARGET" true; then
     warn_gitignored_payload "$TARGET" "$TARGET/$LINKED_AGENTS_MANIFEST_REL"
     if ! git -C "$TARGET" check-ignore -q "$LINKED_AGENTS_MANIFEST_REL" 2>/dev/null; then
@@ -1221,7 +1375,10 @@ link_mode() {
   if [[ -z "$LINK_CHANNEL" ]]; then LINK_CHANNEL="stable"; fi
   host_validate_channel_name "$LINK_CHANNEL"
   linked_resolve_root
+  local given_target="$TARGET"
   TARGET="$(cd "$TARGET" 2>/dev/null && pwd -P)" || error "Target directory does not exist"
+  require_exact_target "$given_target" # again, as a link can lead to such a name
+  SETTINGS_JSON="$TARGET/.claude/settings.json"
   LINKED_CHANNEL_HOME="$(linked_channel_dir "$LINK_ROOT" "$LINK_CHANNEL")"
   if [[ ! -f "$LINKED_CHANNEL_HOME/VERSION" ]]; then
     error "channel '$LINK_CHANNEL' is not installed in link root $LINK_ROOT (expected $LINKED_CHANNEL_HOME/VERSION).
@@ -1276,28 +1433,39 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     error "both copy and linked config paths exist. Merge the two by hand at .repo/config.json before linking."
   fi
 
-  # A preview stages outside the consumer. For a real link, stay on the
-  # destination filesystem so publishing settings takes a single rename.
-  local stage_parent="${TMPDIR:-/tmp}" stage_dir staged guard_matchers
+  local stage_parent="${TMPDIR:-/tmp}" stage_dir staged original guard_matchers
   if [[ "$DRY_RUN" != true ]]; then
     confirm "Proceed? [Y/n] " Y || { info "Installation cancelled"; exit 0; }
-    stage_parent="$TARGET/.claude"
+  fi
+  # The hooks are merged into the file settings.json resolves to. Where that
+  # cannot be one, the run stops before it changes anything and a preview says
+  # so.
+  if ! linked_settings_path; then
+    [[ "$DRY_RUN" == true ]] || error "$LINKED_SETTINGS_PROBLEM Nothing was changed."
+    warning "$LINKED_SETTINGS_PROBLEM The real run stops there and writes nothing. Fix the file, then preview again."
+    exit 0
+  fi
+  # A preview stages outside the consumer. A real link stages beside the file
+  # it replaces, so publishing the settings takes a single rename.
+  if [[ "$DRY_RUN" != true ]]; then
+    stage_parent="${LINKED_SETTINGS%/*}"
     mkdir -p "$stage_parent"
   fi
   stage_dir="$(mktemp -d "$stage_parent/.settings.XXXXXX")" || error "could not create a scratch directory for linked settings"
   trap "rm -rf -- $(printf '%q' "$stage_dir")" EXIT
   staged="$(mktemp "$stage_dir/settings.XXXXXX")" || error "could not stage $SETTINGS_JSON"
+  original="$stage_dir/original.json"
 
   if [[ "$DRY_RUN" == true ]]; then
     local dry_plan
-    if ! dry_plan="$(linked_stage_settings "$staged" "$previous_dispatch" >/dev/null 2>&1 &&
+    if ! dry_plan="$(linked_stage_settings "$staged" "$previous_dispatch" "$LINKED_SETTINGS" "$original" >/dev/null 2>&1 &&
                      printf '%s\n' "$LINKED_UNWIRED" "$LINKED_ADDITIONS")"; then
       warning "The hooks cannot be merged into $SETTINGS_JSON: it must be a regular file holding one JSON object whose hooks are lists of matcher blocks, each with a list of hook objects. The real run stops there and writes nothing. Fix the file, then preview again."
       exit 0
     fi
     { IFS= read -r LINKED_UNWIRED; IFS= read -r LINKED_ADDITIONS; } <<<"$dry_plan"
   else
-    linked_stage_settings "$staged" "$previous_dispatch"
+    linked_stage_settings "$staged" "$previous_dispatch" "$LINKED_SETTINGS" "$original"
   fi
   # Only a successful empty lookup lets us drop the Antigravity guard.
   guard_matchers="$(linked_additions_matchers "$LINKED_ADDITIONS" PreToolUse)" || error "could not determine the linked PreToolUse matchers"
@@ -1357,7 +1525,7 @@ $(printf '    %s\n' ${RESYNC_IGNORE_ENTRIES[@]+"${RESYNC_IGNORE_ENTRIES[@]}"})"
     exit 0
   fi
 
-  linked_apply "$staged" "$guard_matchers"
+  linked_apply "$staged" "$guard_matchers" "$LINKED_SETTINGS" "$original"
   echo ""
   success "Repo Skills linked: $TARGET -> $LINK_ROOT/repo/$LINK_CHANNEL (v$LINKED_MIN_VERSION). Commit the symlinks and .repo/install-metadata.json. Try /repo:help in Claude Code."
   exit 0
@@ -1506,7 +1674,9 @@ if [[ "$HOST" == true ]]; then
 fi
 
 [[ -n "$TARGET" ]] || TARGET="."
+_given_target="$TARGET"
 TARGET="$(cd "$TARGET" 2>/dev/null && pwd)" || error "Target directory does not exist"
+require_exact_target "$_given_target"
 
 if [[ "$TARGET" == "$SOURCE_ROOT" && "$DEV" != true ]]; then
   error "Refusing to install into the repo-skills source repo itself (use --dev to dogfood via symlinks)"
