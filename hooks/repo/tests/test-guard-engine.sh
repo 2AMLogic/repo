@@ -40,6 +40,7 @@ INSTALL_SH="$REPO_ROOT/install.sh"
 
 source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/assert.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/../../../commands/repo/tests/lib/git-fixture.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/pinned-guard-assert.sh"
 git_fixture_scrub_env
 
 # Hermetic: ambient engine selection must not leak in.
@@ -105,9 +106,7 @@ new_repo() {  # <name> -> path of a fresh git repo
     printf '%s' "$r"
 }
 
-input() {  # <command> <cwd>
-    jq -cn --arg c "$1" --arg d "$2" '{tool_name:"Bash", tool_input:{command:$c}, cwd:$d}'
-}
+input() { pin_input "$@"; }  # <command> <cwd>
 
 decision() { jq -r '.hookSpecificOutput.permissionDecision // "allow"' <<<"${1:-{\}}" 2>/dev/null; }
 reason()   { jq -r '.hookSpecificOutput.permissionDecisionReason // ""' <<<"${1:-{\}}" 2>/dev/null; }
@@ -568,89 +567,45 @@ echo "--- pinned loom-guard confinement integration (#1233 / #944) ---"
 
 RUST_DENY_VERDICT='deny|worktree-write-confinement|null|understood|'
 
-verdict_tuple() {
-    jq -ers '
-        select(length == 1) | .[0] | objects |
-        [.decision, (.rule // "null"), (.would // "null"), .parse, ((.unresolved // []) | join(","))] |
-        join("|")
-    ' <<<"$1" 2>/dev/null
+# The assertions themselves are lib/pinned-guard-assert.sh, shared with
+# test-guard-engine-heredoc-confinement.sh.
+assert_rust_hook_deny() {
+    REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny pin_expect "$1" "$2" "$3" "$RUST_DENY_VERDICT"
 }
 
-assert_rust_verdict() {
-    local label="$1" cmd="$2" cwd="$3" expected="$4" omitted_path="${5:-}"
-    local payload hook_output hook_status verdict_json verdict_status actual hook_reason=""
-    rm -f "$PIN_ERR_LOG"
-    if ! payload="$(input "$cmd" "$cwd")"; then
-        no "$label" "could not encode the PreToolUse payload"
-        return
-    fi
+assert_rust_hook_allow() {
+    REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny pin_expect "$1" "$2" "$3" 'allow|null|null|understood|'
+}
 
-    hook_output="$("$PIN_IGUARD" <<<"$payload")"
-    hook_status=$?
-    verdict_json="$("$PIN_BIN" --verdict <<<"$payload")"
-    verdict_status=$?
-    if [[ "$hook_status" -ne 0 || "$verdict_status" -ne 0 ]]; then
-        no "$label" "installed hook exit=$hook_status, verdict reader exit=$verdict_status"
-        return
-    fi
+assert_rust_log_mode() {
+    pin_expect "$1" "$2" "$3" 'allow|worktree-write-confinement|deny|understood|'
+}
 
-    if ! actual="$(verdict_tuple "$verdict_json")" || [[ "$actual" != "$expected" ]]; then
-        no "$label" "expected verdict [$expected], got [$verdict_json]"
+# assert_bash_answer_matches <label> <command> <cwd> <verdict tuple>
+#
+# loom-guard could not parse the command, so the installed hook's answer must
+# be the bash guard's: the same hook with Bash forced has to exit 0 and print
+# the same output. Its exit status is checked before its output is compared,
+# because a comparison that fails silently prints what a silent allow prints
+# (repo#1643).
+assert_bash_answer_matches() {
+    local label="$1" payload hook_out verdict_json bash_out bash_rc
+    pin_read_fallback "$@" || return
+    bash_out="$(REPO_GUARD_ENGINE=bash "$PIN_IGUARD" <<<"$payload")"
+    bash_rc=$?
+    if [[ "$bash_rc" -ne 0 ]]; then
+        no "$label" "forced Bash comparison exit=$bash_rc"
         return
     fi
-    if [[ "$expected" == 'allow|null|null|failed|parse-error' ]]; then
-        # loom-guard could not parse it, so the hook's answer is bash's.
-        local bash_output
-        bash_output="$(REPO_GUARD_ENGINE=bash "$PIN_IGUARD" <<<"$payload")"
-        if [[ "$hook_output" != "$bash_output" ]] \
-           || ! grep -qF "could not parse the command" "$PIN_ERR_LOG" 2>/dev/null; then
-            no "$label" "expected the bash answer [$bash_output] and a logged parse failure, got [$hook_output]"
-            return
-        fi
-        ok "$label"
-        return
-    fi
-    if [[ -s "$PIN_ERR_LOG" ]]; then
-        no "$label" "unexpected hook-errors.log: $(cat "$PIN_ERR_LOG")"
-        return
-    fi
-
-    if [[ "$expected" == "$RUST_DENY_VERDICT" ]]; then
-        if ! hook_reason="$(jq -ers '
-            select(length == 1) | .[0].hookSpecificOutput |
-            select(.hookEventName == "PreToolUse" and .permissionDecision == "deny") |
-            .permissionDecisionReason | strings
-        ' <<<"$hook_output" 2>/dev/null)" \
-           || [[ "$hook_reason" != "BLOCKED by loom-guard rule worktree-write-confinement (deny):"* ]]; then
-            no "$label" "expected a loom-guard denial, got hook output [$hook_output]"
-            return
-        fi
-    elif [[ -n "$hook_output" ]]; then
-        no "$label" "expected silent allow, got hook output [$hook_output]"
-        return
-    fi
-
-    if [[ -n "$omitted_path" && ( "$hook_reason" == *"$omitted_path"* || "$verdict_json" == *"$omitted_path"* ) ]]; then
-        no "$label" "unexpected resolved destination [$omitted_path] in hook reason [$hook_reason] or verdict [$verdict_json]"
+    if [[ "$hook_out" != "$bash_out" ]]; then
+        no "$label" "expected the bash answer [${bash_out:-<silent>}], got hook output [${hook_out:-<silent>}]"
         return
     fi
     ok "$label"
 }
 
-assert_rust_hook_deny() {
-    REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny assert_rust_verdict "$1" "$2" "$3" "$RUST_DENY_VERDICT"
-}
-
-assert_rust_hook_allow() {
-    REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny assert_rust_verdict "$1" "$2" "$3" 'allow|null|null|understood|'
-}
-
-assert_rust_log_mode() {
-    assert_rust_verdict "$1" "$2" "$3" 'allow|worktree-write-confinement|deny|understood|'
-}
-
 assert_rust_parse_failed() {
-    REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny assert_rust_verdict "$1" "$2" "$3" 'allow|null|null|failed|parse-error'
+    REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny assert_bash_answer_matches "$1" "$2" "$3" 'allow|null|null|failed|parse-error'
 }
 
 # Exercise the failure checks even when the pinned release is unavailable.
@@ -675,6 +630,32 @@ assert_contains "pinned assertion rejects a silent hook failure with a successfu
     "$STATUS_CONTROL_OUT" "installed hook exit=2, verdict reader exit=0"
 assert_contains "pinned assertion rejects a failed verdict reader even when it prints the expected verdict" \
     "$STATUS_CONTROL_OUT" "installed hook exit=0, verdict reader exit=3"
+
+# The fallback's own control: loom-guard gives the unparsed allow, the hook
+# allows silently and logs the parse failure, so the pair is sound. Only the
+# forced-Bash comparison differs between the two runs: it prints nothing in
+# both and exits 7 in the first.
+verdict_stub "$SCRATCH/status-unparsed-verdict" \
+    '{"decision":"allow","rule":null,"would":null,"parse":"failed","unresolved":["parse-error"]}'
+cat >"$SCRATCH/status-fallback-hook" <<'EOF'
+#!/bin/sh
+cat >/dev/null
+[ "${REPO_GUARD_ENGINE:-}" != bash ] || exit "$STATUS_CONTROL_BASH_EXIT"
+echo "loom-guard could not parse the command" >>"$STATUS_CONTROL_ERR_LOG"
+EOF
+chmod +x "$SCRATCH/status-fallback-hook"
+fallback_control() {  # <exit status of the forced-Bash comparison>
+    PIN_BIN="$SCRATCH/status-unparsed-verdict" PIN_IGUARD="$SCRATCH/status-fallback-hook" \
+        PIN_ERR_LOG="$SCRATCH/status-control.log" STATUS_CONTROL_ERR_LOG="$SCRATCH/status-control.log" \
+        STATUS_CONTROL_BASH_EXIT="$1" assert_rust_parse_failed "Bash comparison exit $1" "pwd" "$REPO"
+}
+FALLBACK_FAILED_OUT="$(fallback_control 7)"
+FALLBACK_PASSED_OUT="$(fallback_control 0)"
+assert_contains "fallback assertion rejects a Bash comparison that exits nonzero with empty stdout" \
+    "$FALLBACK_FAILED_OUT" "forced Bash comparison exit=7"
+assert_not_contains "fallback assertion does not pass that failed comparison" "$FALLBACK_FAILED_OUT" "PASS"
+assert_contains "fallback assertion accepts the same silent answer once the comparison exits 0" \
+    "$FALLBACK_PASSED_OUT" "PASS"
 
 PINNED_VER="$( (source "$REPO_ROOT/lib/guard-engine.sh" && printf '%s' "$LOOM_GUARD_VERSION") )"
 if [[ -z "$TARGET_TRIPLE" ]]; then
@@ -714,7 +695,7 @@ else
             "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT"
 
         printf '%s\n' '{"guards":{"modes":{"worktree-write-confinement":"deny"}}}' >"$PIN_MAIN/.loom/config.json"
-        assert_rust_verdict "pinned $PINNED_VER .loom/config.json mode=deny: hook and verdict reader deny" \
+        pin_expect "pinned $PINNED_VER .loom/config.json mode=deny: hook and verdict reader deny" \
             "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT" "$RUST_DENY_VERDICT"
         rm -f "$PIN_MAIN/.loom/config.json"
 
@@ -847,7 +828,7 @@ else
             skip "0.2.0 gap pins (2AMLogic/loom#17242)" \
                 "the pin is loom-guard $PINNED_VER; re-verify these gap assertions against it and re-record them"
         else
-            REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny assert_rust_verdict \
+            REPO_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT=deny pin_expect \
                 "pinned 0.2.0 gap (2AMLogic/loom#17242): hook reason and verdict omit resolved destination path" \
                 "cat <(case a in a) cp /tmp/src.txt $PIN_MAIN/evil.sh;; esac; )" "$PIN_WT" "$RUST_DENY_VERDICT" "$PIN_MAIN/evil.sh"
 

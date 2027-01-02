@@ -116,6 +116,10 @@ timeline but not in the cost population.
 
 **Ranking.** The hourly and three-hour alternatives are exclusive and are never
 added. The canonical `estMinutesSaved` of a heavy finding is the hourly figure.
+When `--runs` capped the workflow's sample, that figure is scaled to the
+workflow's true run count like every other measured estimate, and the evidence
+line ends with the factor (`scaled x19.35 from a sample of 100 to the window's
+1935 runs`). `alternatives` and the daily rate keep the sample's own figures.
 The queue replay and batching avoid the same default-branch runs, so each
 workflow counts its single largest default-branch figure once
 (`estDefaultBranchMinutes`); `summary.estMinutesSavedTotal` applies this and is

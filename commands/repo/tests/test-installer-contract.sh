@@ -504,6 +504,128 @@ check_c9_command_sweep "install" "$REPO_ROOT/install.sh" -y --skills=help,tidy
 check_c9_command_sweep "resync preview" .claude/skills/repo/scripts/resync-installed.sh --dry-run
 check_c9_command_sweep "resync apply" .claude/skills/repo/scripts/resync-installed.sh
 
+# repo#1718 — a `!` rule that restores the payload is not an exclusion. Verbose
+# `git check-ignore` names the rule that DECIDED each path, and below that is
+# the exception on line 2 or 3: Git can track every installed guide, so the
+# install, the preview and the apply all stay silent. One warning per restored
+# file (54 of them on this install) buried the real hits. `--skills=help`
+# keeps the six runs below short; the swept roots are the same.
+C9_NEG="$SCRATCH/c9-restored"; new_target "$C9_NEG"
+printf '%s\n' '*.md' '!.claude/**/*.md' '!.agents/**/*.md' >"$C9_NEG/.gitignore"
+C9_NEG_OUT="$( HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" -y --skills=help "$C9_NEG" 2>&1 </dev/null )"
+C9_NEG_RC=$?
+C9_NEG_RULE="$( git -C "$C9_NEG" check-ignore -v .claude/commands/repo/help.md 2>/dev/null || true )"
+if [[ "$C9_NEG_RULE" == ".gitignore:2:!.claude/"* ]] &&
+    ! git -C "$C9_NEG" check-ignore -q .claude/commands/repo/help.md 2>/dev/null; then
+    ok "a \`!\` rule decides the payload path while Git still tracks it (fixture precondition)"
+else
+    no "a \`!\` rule decides the payload path while Git still tracks it (fixture precondition)" \
+        "${C9_NEG_RULE:-<no match>}"
+    C9_OK=false
+fi
+# c9_quiet <label> <expected exit> <actual exit> <output> — the run ended as
+# expected and printed no C9 warning at all: no heading, no hit, no advice.
+c9_quiet() {
+    if [[ "$3" -eq "$2" && "$4" != *"INSTALLER-CONTRACT.md C9"* && "$4" != *"  <- "* &&
+        "$4" != *"meant to be tracked"* ]]; then
+        ok "$1"
+    else
+        no "$1" "exit $3 (expected $2)
+$4"
+        C9_OK=false
+    fi
+}
+c9_quiet "install.sh stays silent about payload a \`!\` rule restores" 0 "$C9_NEG_RC" "$C9_NEG_OUT"
+C9_NEG_RESYNC_SH="$C9_NEG/.claude/skills/repo/scripts/resync-installed.sh"
+C9_NEG_OUT="$( cd "$C9_NEG" && HOME="$FAKE_HOME" bash "$C9_NEG_RESYNC_SH" --dry-run 2>&1 )"
+c9_quiet "the resync preview stays silent about it too" 0 $? "$C9_NEG_OUT"
+C9_NEG_OUT="$( cd "$C9_NEG" && HOME="$FAKE_HOME" bash "$C9_NEG_RESYNC_SH" 2>&1 )"
+c9_quiet "the resync apply stays silent about it too" 0 $? "$C9_NEG_OUT"
+
+# A real exclusion among the restored files is still reported, alone. The rule
+# below comes after the exceptions, so it wins for the Codex copy of one guide;
+# the local edit gives the resync something to repair, which shows the warning
+# changes neither what it writes nor how it exits.
+C9_GUIDE=".agents/skills/repo/references/guard-config.md"
+printf '%s\n' "/$C9_GUIDE" >>"$C9_NEG/.gitignore"
+C9_GUIDE_HIT="$C9_GUIDE  <- .gitignore:$(grep -c '' "$C9_NEG/.gitignore"):/$C9_GUIDE"
+echo "local edit" >>"$C9_NEG/$C9_GUIDE"
+# c9_only_guide <label> <expected exit> <actual exit> <output> — the run ended
+# as expected and its C9 warning holds one hit: that guide and its winning rule.
+c9_only_guide() {
+    if [[ "$3" -eq "$2" && "$4" == *"$C9_GUIDE_HIT"* &&
+        "$(grep -c -- '  <- ' <<<"$4")" -eq 1 ]]; then
+        ok "$1"
+    else
+        no "$1" "exit $3 (expected $2), expected the one hit [$C9_GUIDE_HIT]
+$4"
+        C9_OK=false
+    fi
+}
+C9_NEG_OUT="$( cd "$C9_NEG" && HOME="$FAKE_HOME" bash "$C9_NEG_RESYNC_SH" --dry-run 2>&1 )"
+c9_only_guide "the preview names only the excluded guide and its winning rule, and exits 2 for the drift" \
+    2 $? "$C9_NEG_OUT"
+if ! cmp -s "$C9_NEG/$C9_GUIDE" "$REPO_ROOT/skills/repo/references/guard-config.md"; then
+    ok "the preview leaves the edited guide as it found it"
+else
+    no "the preview leaves the edited guide as it found it"
+    C9_OK=false
+fi
+C9_NEG_OUT="$( cd "$C9_NEG" && HOME="$FAKE_HOME" bash "$C9_NEG_RESYNC_SH" 2>&1 )"
+c9_only_guide "the apply names only that guide and still exits 0" 0 $? "$C9_NEG_OUT"
+if cmp -s "$C9_NEG/$C9_GUIDE" "$REPO_ROOT/skills/repo/references/guard-config.md"; then
+    ok "the apply repairs the excluded guide"
+else
+    no "the apply repairs the excluded guide"
+    C9_OK=false
+fi
+C9_NEG_OUT="$( cd "$C9_NEG" && HOME="$FAKE_HOME" bash "$C9_NEG_RESYNC_SH" --dry-run 2>&1 )"
+c9_only_guide "the next preview is in sync and names only that guide" 0 $? "$C9_NEG_OUT"
+
+# The same rules, put to the shared helper directly for the cases no installed
+# file can stage: a name that really starts with `!`, a file under an ignored
+# directory, a name holding a line break, and a call with no roots at all.
+C9_UNIT="$SCRATCH/c9-helper"; new_target "$C9_UNIT"
+mkdir -p "$C9_UNIT/pay/shut"
+: >"$C9_UNIT/pay/restored.md"
+: >"$C9_UNIT/pay/!literal.md"
+: >"$C9_UNIT/pay/shut/inside.md"
+: >"$C9_UNIT/pay/two"$'\n'"lines.md"
+printf '%s\n' '*.md' '!pay/restored.md' '\!literal.md' 'pay/shut/' '!pay/shut/inside.md' \
+    >"$C9_UNIT/.gitignore"
+# c9_helper <root>... — the helper's warnings for the fixture, one per line. It
+# runs from the fixture's top, where a sweep of the current directory would
+# find every file above.
+c9_helper() {
+    ( warn() { printf '%s\n' "$*"; }
+      source "$REPO_ROOT/lib/gitignore-check.sh"
+      cd "$C9_UNIT" && warn_gitignored_payload "$C9_UNIT" "$@" ) 2>&1
+}
+c9_same() {  # <label> <expected> <actual>
+    if [[ "$2" == "$3" ]]; then
+        ok "$1"
+    else
+        no "$1" "expected [$2], got [$3]"
+        C9_OK=false
+    fi
+}
+C9_UNIT_OUT="$(c9_helper "$C9_UNIT/absent" "$C9_UNIT/pay")"
+c9_same "the helper reports an escaped \`\\!\` rule, an ignored parent and a two-line name, one line each" \
+    "$(printf '%s\n' \
+        '  pay/!literal.md  <- .gitignore:3:\!literal.md' \
+        '  pay/shut/inside.md  <- .gitignore:4:pay/shut/' \
+        '  pay/two?lines.md  <- .gitignore:1:*.md')" \
+    "$(grep -- '  <- ' <<<"$C9_UNIT_OUT" | LC_ALL=C sort)"
+if [[ "$C9_UNIT_OUT" == "Installed file(s) are hidden"*"INSTALLER-CONTRACT.md C9"*"  <- "*"instead of fixing anything." ]]; then
+    ok "the helper puts its heading before those hits and its advice after them"
+else
+    no "the helper puts its heading before those hits and its advice after them" "$C9_UNIT_OUT"
+    C9_OK=false
+fi
+c9_same "the helper prints nothing when every match is a \`!\` rule" \
+    "" "$(c9_helper "$C9_UNIT/pay/restored.md")"
+c9_same "the helper checks nothing when it is given no roots" "" "$(c9_helper)"
+
 # repo#425 — a gitignored *runtime* file under the tool root (guard-hook logs,
 # not installer payload) must never trigger the C9 warning. Unlike the C6
 # sidecar case above, this file is not written by the installer at all: it is

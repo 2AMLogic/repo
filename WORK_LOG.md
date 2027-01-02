@@ -4,12 +4,20 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 
 ## Archives
 
+- [2026-11](work_log/WORK_LOG_2026-11.md)
 - [2026-10](work_log/WORK_LOG_2026-10.md)
 - [2026-09](work_log/WORK_LOG_2026-09.md)
 - [2026-08](work_log/WORK_LOG_2026-08.md)
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 
 ## Entries
+
+### 2027-01-01
+
+- **PR #1679**: test: isolate guard suites from inherited Cargo and stash settings
+- **PR #1670**: perf: cache rmAllowDirs once per Bash guard request
+- **Issue #1654** (closed): Share one environment reset across guard tests to isolate Cargo and stash checks
+- **Issue #1652** (closed): Remove the per-target subshell so the Bash guard loads rmAllowDirs once per request
 
 ### 2026-12-30
 
@@ -731,15 +739,4 @@ Chronological record of merged PRs and closed issues, maintained automatically b
 ### 2026-11-02
 - **PR #741**: fix(repo-remote): keep recently-authorized SSH ingress rules for alternating egress IPs
 - **Issue #703** (closed): repo-remote: SSH ingress flip-flops between a host's two egress IPs (revokes the other as 'stale'), leaving boxes unreachable
-
-### 2026-11-01
-- **PR #685**: fix(repo): treat a failed git status as unknown, not clean
-- **Issue #684** (closed): branches: a failed git status (e.g. broken submodule gitfile) reads as a clean worktree
-- **PR #735**: deps: CI value `none` with a local-check substitute (#731); uv ecosystem row and scaffold (#730)
-- **Issue #730** (closed): deps: ecosystem detection table lacks Dependabot's dedicated uv ecosystem
-- **Issue #731** (closed): deps: define the evidence bar for PR review when the repo has no CI
-
-### 2026-10-31
-- **PR #724**: fix: skip SQL DDL scan of heredoc bodies fed to inert consumers
-- **Issue #721** (closed): guards.sqlDdl blocks a gh comment or issue body whose prose contains a DDL phrase; match only commands that can execute SQL
 

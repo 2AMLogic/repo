@@ -327,57 +327,11 @@ assert_ask() {
     fi
 }
 
-# print_labeled <label> <text>: one `       <label>: <text>` line, with each
-# further line of a multi-line <text> indented under it: run.sh's
-# print_failures drops the rest of a FAIL block at its first column-0 line.
-print_labeled() {
-    printf '       %s: %s\n' "$1" "$2" | sed '1!s/^/                /'
-}
-
-# print_raw <what> <text>: the captured bytes, escaped onto one indented line.
-# The length is a real byte count: ${#var} counts characters in a UTF-8 locale
-# (repo#1198), and wc -c reads to EOF, so this pipe has no early-exit reader.
-print_raw() {
-    printf '       Raw %s (%s bytes): %q\n' "$1" "$(printf %s "$2" | wc -c | tr -d ' ')" "$2"
-}
-
-# Assert the guard asks AND the ask reason matches an extended regex.
-assert_ask_reason_matches() {
-    local description="$1"
-    local cmd="$2"
-    local pattern="$3"
-    local cwd="${4:-$REPO_ROOT}"
-    TOTAL=$((TOTAL + 1))
-
-    local output reason decision decision_ok=0
-    output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(jq -r '.hookSpecificOutput.permissionDecisionReason // empty' <<<"$output" 2>/dev/null) || reason=""
-    if jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 <<<"$output"; then
-        decision_ok=1
-    fi
-
-    if [[ "$decision_ok" -eq 1 ]] && grep -qE "$pattern" <<<"$reason"; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $description"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $description"
-        print_labeled Command "$cmd"
-        print_labeled Expected "ask with reason matching /$pattern/"
-        if [[ -z "$output" ]]; then
-            echo "       Failed condition: the guard printed no output"
-        elif ! jq -e . >/dev/null 2>&1 <<<"$output"; then
-            echo "       Failed condition: the captured output is not parseable JSON"
-        elif [[ "$decision_ok" -eq 0 ]]; then
-            decision=$(jq -r '.hookSpecificOutput.permissionDecision // "null"' <<<"$output" 2>/dev/null) || decision="null"
-            echo "       Failed condition: permissionDecision is not \"ask\" (got: $decision)"
-        else
-            echo "       Failed condition: the reason does not match the pattern"
-        fi
-        print_raw reason "$reason"
-        print_raw output "$output"
-    fi
-}
+# assert_ask_reason_matches, and the print_labeled and print_raw helpers that
+# every reason assertion's FAIL block is built from, are shared with the
+# force-scope harness (repo#1673).
+# shellcheck source=lib/guard-destructive-reason-assert.sh
+. "$SCRIPT_DIR/lib/guard-destructive-reason-assert.sh"
 
 # Assert the guard denies AND the deny reason matches an extended regex.
 assert_deny_reason_matches() {
@@ -466,6 +420,12 @@ case "${LOOM_GUARD_READONLY_FASTPATH:-}" in 0|false|no) _FP_AMBIENT_ON=0 ;; esac
 _FP_DDL="DR""OP TA""BLE"
 _FP_ROOT="/"
 
+# Each helper below is defined only here. A second definition inside a
+# run_part_N body would replace this one for the rest of a sequential run but
+# not for a `--part K` run, so the two modes could disagree (repo#1658).
+
+# Assert the shell itself refuses to parse a command — the load-bearing half of
+# the KNOWN LIMIT argument (an allow cannot matter if nothing can execute).
 assert_shell_rejects() {
     local description="$1"
     local cmd="$2"
@@ -482,6 +442,10 @@ assert_shell_rejects() {
     fi
 }
 
+# The inverse of assert_shell_rejects: pin that bash really DOES parse a
+# command, so a deny assertion next to it is protecting a shape that genuinely
+# executes (used by the #450 block, whose whole point is that its payload is
+# parseable — it is NOT a member of the unparseable #130 family).
 assert_shell_accepts() {
     local description="$1"
     local cmd="$2"
@@ -498,6 +462,8 @@ assert_shell_accepts() {
     fi
 }
 
+# assert_allow_silent: allow AND zero stdout+stderr bytes. The fast path must
+# emit nothing at all on admission (no decision JSON, no log noise).
 assert_allow_silent() {
     local description="$1"; local cmd="$2"; local cwd="${3:-$REPO_ROOT}"
     TOTAL=$((TOTAL + 1))
@@ -514,6 +480,7 @@ assert_allow_silent() {
     fi
 }
 
+# dl_assert <description> <status: 0=pass> [detail-on-fail]
 dl_assert() {
     TOTAL=$((TOTAL + 1))
     if [[ "$2" -eq 0 ]]; then
@@ -526,6 +493,14 @@ dl_assert() {
     fi
 }
 
+# Build a throwaway git repo with a REAL linked worktree at the default
+# worktree.sh layout (<repo>/.loom/worktrees/issue-N) carrying the
+# `.loom-managed` sentinel — the write-confinement block's
+# _any_managed_worktree_exists()/_in_any_managed_worktree() gates walk real
+# files on disk, unlike the pure-string rm-scope tests, so a fixture with an
+# actual `git worktree add` + sentinel is required to exercise them.
+# Echoes "<main-repo-path> <worktree-path>" (space-separated; mktemp paths
+# never contain a space).
 make_wt_confinement_repo() {
     local main wt branch
     main=$(mktemp -d 2>/dev/null)
@@ -539,6 +514,9 @@ make_wt_confinement_repo() {
     printf '%s %s' "$main" "$wt"
 }
 
+# Same fixture, but with a SPACE in the main-checkout path (repo#194 review).
+# Echoes "<main> <worktree>" separated by a TAB, since the paths themselves
+# contain spaces — callers must read with IFS=$'\t'.
 make_wt_confinement_repo_spaced() {
     local base main wt branch
     base=$(mktemp -d 2>/dev/null)
@@ -555,6 +533,12 @@ make_wt_confinement_repo_spaced() {
     printf '%s\t%s' "$main" "$wt"
 }
 
+# Assert a deny AND the exact decision-log tag it was recorded under — the
+# distinction between "resolved, then denied by the normal containment test"
+# (worktree-write-confinement) and "never resolved, fail-closed backstop"
+# (worktree-write-confinement-unresolved-var) is the whole point of the
+# repo#293 cases this helper was written for, and assert_deny alone cannot
+# see it.
 assert_deny_tag() {
     local description="$1" cmd="$2" cwd="$3" want_tag="$4"
     TOTAL=$((TOTAL + 1))
@@ -564,6 +548,9 @@ assert_deny_tag() {
     out=$(make_input "$cmd" "$cwd" | \
         env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
     decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
+    # `|| got_tag=""`: an allow verdict writes no decision log, and under
+    # `set -euo pipefail` the failed `tail` would abort the whole suite
+    # instead of recording this one FAIL.
     got_tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern' 2>/dev/null) || got_tag=""
     rm -rf "$logdir"
     if [[ "$decision" == "deny" && "$got_tag" == "$want_tag" ]]; then
@@ -578,6 +565,10 @@ assert_deny_tag() {
     fi
 }
 
+# Verdict helper: cwd + space-separated env assignments + command. Prints
+# deny / ask / allow (anything that is neither a deny nor an ask is an allow).
+# The assignments go to `env(1)` as written, so `-u NAME` (unset for that one
+# invocation, repo#907) is accepted in the same slot.
 _wc_verdict() {
     local cwd="$1" envs="$2" cmd="$3" out
     local -a ea=()
@@ -601,6 +592,7 @@ assert_wc() {  # <allow|deny|ask> <description> <cwd> <env-assignments> <command
         echo -e "       Expected: $want, got: $got"
     fi
 }
+# Deny reason (or decision-log tag) must contain a fixed string.
 assert_wc_reason() {  # <description> <cwd> <env-assignments> <command> <needle>
     local desc="$1" cwd="$2" envs="$3" cmd="$4" needle="$5" out reason
     local -a ea=()
@@ -3786,44 +3778,6 @@ assert_allow "#113: gh api body carrying an escaped quote is allowed" \
 # whatever the forward scan paired with), tracked in #130 — not the #113
 # close-index bookkeeping, which is what makes the balanced cases above work.
 
-# Assert the shell itself refuses to parse a command — the load-bearing half of
-# the KNOWN LIMIT argument (an allow cannot matter if nothing can execute).
-assert_shell_rejects() {
-    local description="$1"
-    local cmd="$2"
-    TOTAL=$((TOTAL + 1))
-    if bash -n <<<"$cmd" 2>/dev/null; then
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: bash rejects it (syntax error)"
-        echo -e "       Got: bash PARSED it — the allow below is now executable"
-    else
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $description"
-    fi
-}
-
-# The inverse of the helper above: pin that bash really DOES parse a command, so
-# a deny assertion next to it is protecting a shape that genuinely executes
-# (used by the #450 block, whose whole point is that its payload is parseable —
-# it is NOT a member of the unparseable #130 family).
-assert_shell_accepts() {
-    local description="$1"
-    local cmd="$2"
-    TOTAL=$((TOTAL + 1))
-    if bash -n <<<"$cmd" 2>/dev/null; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $description"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: bash parses it (the deny below guards a real, executable shape)"
-        echo -e "       Got: bash REJECTED it (syntax error)"
-    fi
-}
-
 _Q113_STRAY='"'           # a STRAY unmatched double quote after the span
 _Q113_STRAYBS='\\\\"'     # an escaped-backslash run, then a stray quote
 _Q113_TRAILQ='"trailing"' # the later quote pair the stray one reaches first
@@ -5270,24 +5224,6 @@ echo ""
 echo -e "${YELLOW}--- Read-only fast path (guards.readOnlyFastPath / LOOM_GUARD_READONLY_FASTPATH, #3687) ---${NC}"
 # =========================================================================
 
-# assert_allow_silent: allow AND zero stdout+stderr bytes. The fast path must
-# emit nothing at all on admission (no decision JSON, no log noise).
-assert_allow_silent() {
-    local description="$1"; local cmd="$2"; local cwd="${3:-$REPO_ROOT}"
-    TOTAL=$((TOTAL + 1))
-    local output; local exit_code=0
-    output=$(run_guard "$cmd" "$cwd") || exit_code=$?
-    if [[ $exit_code -eq 0 && -z "$output" ]]; then
-        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $description"
-    else
-        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd"
-        echo -e "       Expected: allow with EMPTY output (exit 0, 0 bytes)"
-        echo -e "       Exit code: $exit_code  Output bytes: ${#output}"
-        echo -e "       Got: $output"
-    fi
-}
-
 # --- Admission + silence: every built-in allowlisted verb allows with 0 bytes ---
 assert_allow_silent "Fast path: git status admits silently" "git status"
 assert_allow_silent "Fast path: git log admits silently" "git log --oneline -5"
@@ -6359,19 +6295,6 @@ echo -e "${YELLOW}--- Decision telemetry log (#3771) ---${NC}"
 DL_DIR="$(mktemp -d)"
 DL_LOG="$DL_DIR/guard-decisions.log"
 
-# dl_assert <description> <status: 0=pass> [detail-on-fail]
-dl_assert() {
-    TOTAL=$((TOTAL + 1))
-    if [[ "$2" -eq 0 ]]; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $1"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $1"
-        [[ -n "${3:-}" ]] && echo -e "       ${3}"
-    fi
-}
-
 # (a) A deny-triggering command writes a JSONL record with decision=deny,
 # tier=catastrophic, and non-empty pattern + command, when the toggle is on.
 rm -f "$DL_LOG"
@@ -6818,46 +6741,6 @@ run_part_2() {
 echo -e "${YELLOW}--- BASH-TOOL WRITE CONFINEMENT (rjwalters/repo#188, #168, Loom #4178/#4495) ---${NC}"
 # =========================================================================
 
-# Build a throwaway git repo with a REAL linked worktree at the default
-# worktree.sh layout (<repo>/.loom/worktrees/issue-N) carrying the
-# `.loom-managed` sentinel — the write-confinement block's
-# _any_managed_worktree_exists()/_in_any_managed_worktree() gates walk real
-# files on disk, unlike the pure-string rm-scope tests above, so a fixture
-# with an actual `git worktree add` + sentinel is required to exercise them.
-# Echoes "<main-repo-path> <worktree-path>" (space-separated; mktemp paths
-# never contain a space).
-make_wt_confinement_repo() {
-    local main wt branch
-    main=$(mktemp -d 2>/dev/null)
-    git -C "$main" init -q >/dev/null 2>&1
-    git -C "$main" -c user.email=test@example.com -c user.name=test commit -q --allow-empty -m init >/dev/null 2>&1
-    mkdir -p "$main/.loom/worktrees"
-    wt="$main/.loom/worktrees/issue-1"
-    branch="wtc-$(basename "$main")"
-    git -C "$main" worktree add -q -b "$branch" "$wt" >/dev/null 2>&1
-    touch "$wt/.loom-managed"
-    printf '%s %s' "$main" "$wt"
-}
-
-# Same fixture, but with a SPACE in the main-checkout path (repo#194 review).
-# Echoes "<main> <worktree>" separated by a TAB, since the paths themselves
-# contain spaces — callers must read with IFS=$'\t'.
-make_wt_confinement_repo_spaced() {
-    local base main wt branch
-    base=$(mktemp -d 2>/dev/null)
-    main="$base/main dir"
-    mkdir -p "$main"
-    git -C "$main" init -q >/dev/null 2>&1
-    git -C "$main" -c user.email=test@example.com -c user.name=test \
-        commit -q --allow-empty -m init >/dev/null 2>&1
-    mkdir -p "$main/.loom/worktrees"
-    wt="$main/.loom/worktrees/issue-1"
-    branch="wtcs-$(basename "$base")"
-    git -C "$main" worktree add -q -b "$branch" "$wt" >/dev/null 2>&1
-    touch "$wt/.loom-managed"
-    printf '%s\t%s' "$main" "$wt"
-}
-
 # shellcheck disable=SC2046 # main/wt are mktemp paths, never contain IFS chars
 read -r WTC_MAIN WTC_WT <<< "$(make_wt_confinement_repo)"
 
@@ -7222,37 +7105,6 @@ assert_deny 'write-confinement: unexpanded $VAR write target fails closed' \
 # literal denies with the plain `worktree-write-confinement` tag rather than
 # allowing. And every shape that cannot be proven static must keep failing
 # closed with the unresolved-var tag.
-
-# Assert a deny AND the exact decision-log tag it was recorded under — the
-# distinction between "resolved, then denied by the normal containment test"
-# (worktree-write-confinement) and "never resolved, fail-closed backstop"
-# (worktree-write-confinement-unresolved-var) is the whole point of these
-# cases, and assert_deny alone cannot see it.
-assert_deny_tag() {
-    local description="$1" cmd="$2" cwd="$3" want_tag="$4"
-    TOTAL=$((TOTAL + 1))
-    local logdir log out decision got_tag
-    logdir=$(mktemp -d 2>/dev/null)
-    log="$logdir/decisions.log"
-    out=$(make_input "$cmd" "$cwd" | \
-        env REPO_GUARD_DECISION_LOG=1 REPO_GUARD_DECISION_LOG_FILE="$log" "$GUARD" 2>&1) || true
-    decision=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)
-    # `|| got_tag=""`: an allow verdict writes no decision log, and under
-    # `set -euo pipefail` the failed `tail` would abort the whole suite
-    # instead of recording this one FAIL.
-    got_tag=$(tail -1 "$log" 2>/dev/null | jq -r '.pattern' 2>/dev/null) || got_tag=""
-    rm -rf "$logdir"
-    if [[ "$decision" == "deny" && "$got_tag" == "$want_tag" ]]; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $description"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $description"
-        echo -e "       Command: $cmd (cwd: $cwd)"
-        echo -e "       Expected: deny / tag '$want_tag'"
-        echo -e "       Got: '$decision' / tag '$got_tag'"
-    fi
-}
 
 # ---- (a) The motivating example from the issue body, in every spelling. ----
 assert_allow 'write-confinement (#293): $VAR holding a worktree literal, fully-quoted use, allows' \
@@ -13172,52 +13024,6 @@ echo ""
 # branch recognition for detached recovery resets, configured-root hints.
 # =========================================================================
 echo -e "${YELLOW}--- write confinement / managed worktree rules (#582) ---${NC}"
-
-# Verdict helper: cwd + space-separated env assignments + command. Prints
-# deny / ask / allow (anything that is neither a deny nor an ask is an allow).
-# The assignments go to `env(1)` as written, so `-u NAME` (unset for that one
-# invocation, repo#907) is accepted in the same slot.
-_wc_verdict() {
-    local cwd="$1" envs="$2" cmd="$3" out
-    local -a ea=()
-    [[ -n "$envs" ]] && read -r -a ea <<< "$envs"
-    out=$(make_input "$cmd" "$cwd" | env ${ea[@]+"${ea[@]}"} "$GUARD" 2>&1) || true
-    case "$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecision // ""' 2>/dev/null)" in
-        deny) echo deny ;;
-        ask) echo ask ;;
-        *) echo allow ;;
-    esac
-}
-assert_wc() {  # <allow|deny|ask> <description> <cwd> <env-assignments> <command>
-    local want="$1" desc="$2" cwd="$3" envs="$4" cmd="$5" got
-    TOTAL=$((TOTAL + 1))
-    got=$(_wc_verdict "$cwd" "$envs" "$cmd")
-    if [[ "$got" == "$want" ]]; then
-        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
-    else
-        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
-        echo -e "       Command: $cmd (cwd: $cwd, env: ${envs:-none})"
-        echo -e "       Expected: $want, got: $got"
-    fi
-}
-# Deny reason (or decision-log tag) must contain a fixed string.
-assert_wc_reason() {  # <description> <cwd> <env-assignments> <command> <needle>
-    local desc="$1" cwd="$2" envs="$3" cmd="$4" needle="$5" out reason
-    local -a ea=()
-    [[ -n "$envs" ]] && read -r -a ea <<< "$envs"
-    TOTAL=$((TOTAL + 1))
-    out=$(make_input "$cmd" "$cwd" | env ${ea[@]+"${ea[@]}"} "$GUARD" 2>&1) || true
-    reason=$(echo "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)
-    if [[ "$reason" == *"$needle"* ]]; then
-        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $desc"
-    else
-        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $desc"
-        echo -e "       Wanted: $needle"
-        echo -e "       Reason: ${reason:-<none>}"
-    fi
-}
-
-_wc_git() { git -c user.email=test@example.com -c user.name=test "$@"; }
 
 # Fixture: a main checkout (physical spelling) with
 #   .loom/worktrees/issue-1   managed linked worktree, `# Branch:` sentinel

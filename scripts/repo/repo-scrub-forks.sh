@@ -53,10 +53,10 @@
 #   1   findings: sweep confirmed >=1 fork/fingerprint-match carrying the
 #       content (`sweep`), or the repo has >=1 fork (`warn-before-private`,
 #       advisory only — this script cannot block a visibility change itself)
-#   2   error: usage, missing `gh`/`jq`, `gh` not authenticated, or an API
-#       failure (rate limit, auth, network) during the recursive forks-API
-#       walk or a required content lookup. An incomplete lookup makes the
-#       sweep INCONCLUSIVE even when other paths produced confirmed findings.
+#   2   error: usage, missing `gh`/`jq`, `gh` not authenticated, failure to save
+#       the fork list, or an API failure during the recursive forks-API walk
+#       or a required content lookup. An incomplete lookup makes the sweep
+#       INCONCLUSIVE even when other paths produced confirmed findings.
 #
 # Testability hooks:
 #   PATH                        a mocked `gh` is picked up from PATH
@@ -71,32 +71,6 @@ die()  { local code="$1"; shift; printf '%s\n' "${SCRIPT_NAME}: ERROR: $*" >&2; 
 
 usage() {
   awk 'NR >= 4 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
-}
-
-# ── json emission (no external dependency for output; values are controlled) ─
-json_escape() {
-  local s="$1"
-  s="${s//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  s="${s//$'\n'/\\n}"
-  s="${s//$'\t'/\\t}"
-  s="${s//$'\r'/}"
-  printf '%s' "$s"
-}
-
-# percent-encode for GitHub search `q=` query strings (bash 3.2 compatible —
-# this repo's macOS builds ship bash 3.2, no associative arrays / mapfile).
-urlencode() {
-  local s="$1" out="" c hex i
-  for (( i = 0; i < ${#s}; i++ )); do
-    c="${s:i:1}"
-    case "$c" in
-      [a-zA-Z0-9.~_-]) out+="$c" ;;
-      ' ') out+='+' ;;
-      *) printf -v hex '%%%02X' "'$c"; out+="$hex" ;;
-    esac
-  done
-  printf '%s' "$out"
 }
 
 # in_array <needle> <haystack-array-elements...>
@@ -162,8 +136,6 @@ FORK_PARENT=()      # full_name of the repo this fork was discovered under
 FORK_FULLNAME=()
 FORK_OWNER=()
 FORK_DEFAULT_BRANCH=()
-FORK_DESCRIPTION=()
-
 
 # NOTE on the pattern below: fetch_forks_page's caller MUST capture its output
 # via plain command substitution (`page="$(fetch_forks_page ...)"`) and check
@@ -178,16 +150,9 @@ FORK_DESCRIPTION=()
 # it is never reintroduced. `$(...)` command substitution is safe here because
 # its exit status IS reflected in `$?` immediately after the assignment,
 # unlike `<(...)`.
-FETCH_ERR=""
-fetch_forks_page() {  # <owner/repo> -> tsv rows on stdout; return 1 + sets FETCH_ERR on API failure
-  local fn="$1" out errfile rc
-  errfile="$(mktemp)"
-  out="$(gh api "repos/${fn}/forks?per_page=100" --paginate 2>"$errfile")"
-  rc=$?
-  FETCH_ERR="$(cat "$errfile" 2>/dev/null)"
-  rm -f "$errfile"
-  [[ $rc -eq 0 ]] || return 1
-  printf '%s' "$out" | jq -r '.[] | [.full_name, .owner.login, .default_branch, (.description // "")] | @tsv'
+fetch_forks_page() {  # <owner/repo> -> tsv rows on stdout
+  gh api "repos/$1/forks?per_page=100" --paginate |
+    jq -r '.[] | [.full_name, .owner.login, .default_branch] | @tsv'
 }
 
 walk_fork_network() {  # <root owner/repo>
@@ -206,13 +171,13 @@ walk_fork_network() {  # <root owner/repo>
 
     local page
     page="$(fetch_forks_page "$cur")" \
-      || die 2 "fork enumeration failed at ${cur} (rate limit / auth / network) — sweep is INCONCLUSIVE, not 'no forks found'. ${FETCH_ERR}"
+      || die 2 "fork enumeration failed at ${cur} — sweep is INCONCLUSIVE, not 'no forks found'."
 
-    local fn owner branch desc
-    while IFS=$'\t' read -r fn owner branch desc; do
+    local fn owner branch
+    while IFS=$'\t' read -r fn owner branch; do
       [[ -n "$fn" ]] || continue
       FORK_PARENT+=("$cur"); FORK_FULLNAME+=("$fn"); FORK_OWNER+=("$owner")
-      FORK_DEFAULT_BRANCH+=("$branch"); FORK_DESCRIPTION+=("$desc")
+      FORK_DEFAULT_BRANCH+=("$branch")
       if ! in_array "$fn" "${VISITED[@]}"; then
         VISITED+=("$fn")
         queue+=("$fn"); depth+=($((curdepth + 1)))
@@ -243,22 +208,21 @@ readme_first_line() {  # <owner/repo> -> first line of README on stdout, or empt
 }
 
 fingerprint_search() {  # <exact-phrase> <field: description|readme> <root-owner>
-  local phrase="$1" field="$2" root_owner="$3" q json rc errfile
+  local phrase="$1" field="$2" root_owner="$3" q matches
   [[ -n "$phrase" ]] || return 0
-  q="$(urlencode "\"${phrase}\" in:${field}")"
-  errfile="$(mktemp)"
-  json="$(gh api "search/repositories?q=${q}&per_page=50" 2>"$errfile")"
-  rc=$?
-  if [[ $rc -ne 0 ]]; then
-    log "WARNING: ${field} fingerprint search failed (non-fatal, degrades coverage): $(cat "$errfile")"
+  # Compare descriptions before @tsv escapes backslashes and control characters.
+  if ! q="$(jq -nr --arg q "\"${phrase}\" in:${field}" '$q | @uri')" ||
+     ! matches="$(gh api "search/repositories?q=${q}&per_page=50" |
+       jq -r --arg field "$field" --arg phrase "$phrase" '
+         .items[]? | select($field != "description" or .description == $phrase)
+         | [.full_name, .owner.login, .default_branch] | @tsv')"; then
+    log "WARNING: ${field} fingerprint search failed (non-fatal, degrades coverage)"
     FP_DEGRADED=true
-    rm -f "$errfile"
     return 0
   fi
-  rm -f "$errfile"
 
-  local fn owner branch fdesc
-  while IFS=$'\t' read -r fn owner branch fdesc; do
+  local fn owner branch
+  while IFS=$'\t' read -r fn owner branch; do
     [[ -n "$fn" ]] || continue
     [[ "$owner" == "$root_owner" ]] && continue
     in_array "$fn" "${VISITED[@]}" && continue
@@ -267,10 +231,7 @@ fingerprint_search() {  # <exact-phrase> <field: description|readme> <root-owner
     # the first fingerprint hit aborted the whole sweep (#814).
     in_array "$fn" ${FP_FULLNAME[@]+"${FP_FULLNAME[@]}"} && continue
 
-    if [[ "$field" == "description" ]]; then
-      # Exact-match confirmation (per issue: "flag exact matches").
-      [[ "$fdesc" == "$phrase" ]] || continue
-    else
+    if [[ "$field" == "readme" ]]; then
       # README search hits are confirmed by re-fetching the candidate's own
       # README and comparing its first line exactly — "in:readme" only proves
       # the phrase appears SOMEWHERE in the README, not that it IS the first
@@ -280,7 +241,7 @@ fingerprint_search() {  # <exact-phrase> <field: description|readme> <root-owner
     fi
 
     FP_FULLNAME+=("$fn"); FP_OWNER+=("$owner"); FP_DEFAULT_BRANCH+=("$branch"); FP_BASIS+=("$field")
-  done < <(printf '%s' "$json" | jq -r '.items[]? | [.full_name, .owner.login, .default_branch, (.description // "")] | @tsv')
+  done <<<"$matches"
 }
 
 # ── per-candidate content check (presence-confirmed, not presence-assumed) ──
@@ -332,7 +293,7 @@ INCOMPLETE_PATH=()
 do_sweep() {
   local root="$TARGET" root_json root_desc root_owner root_readme_line
 
-  root_json="$(gh api "repos/${root}" 2>/dev/null)" \
+  root_json="$(gh api "repos/${root}")" \
     || die 2 "could not fetch root repo metadata for ${root} (rate limit / auth / not found)"
   root_owner="$(printf '%s' "$root_json" | jq -r '.owner.login')"
   root_desc="$(printf '%s' "$root_json" | jq -r '.description // empty')"
@@ -379,24 +340,24 @@ emit_sweep_result() {  # <root> <candidate-count>
   local root="$1" cand_count="$2" nfindings="${#FINDINGS_FULLNAME[@]}" i
 
   if [[ "$JSON_OUT" == true ]]; then
-    printf '{'
-    printf '"action":"sweep","root":"%s","candidates_checked":%s,"fingerprint_degraded":%s,"findings":[' \
-      "$(json_escape "$root")" "$cand_count" "$FP_DEGRADED"
-    local first=true
-    for i in "${!FINDINGS_FULLNAME[@]}"; do
-      [[ "$first" == true ]] && first=false || printf ','
-      printf '{"fork":"%s","owner":"%s","path":"%s","discovered_via":"%s","parent":"%s","remediable":false,"recommended_action":"outreach"}' \
-        "$(json_escape "${FINDINGS_FULLNAME[$i]}")" "$(json_escape "${FINDINGS_OWNER[$i]}")" \
-        "$(json_escape "${FINDINGS_PATH[$i]}")" "$(json_escape "${FINDINGS_BASIS[$i]}")" \
-        "$(json_escape "${FINDINGS_PARENT[$i]}")"
-    done
-    printf '],"incomplete_lookups":['
-    for i in "${!INCOMPLETE_FULLNAME[@]}"; do
-      [[ "$i" -eq 0 ]] || printf ','
-      jq -cnj --arg fork "${INCOMPLETE_FULLNAME[$i]}" --arg path "${INCOMPLETE_PATH[$i]}" '{fork:$fork,path:$path}'
-    done
-    printf '],"leaf_first_removal_note":"%s"}\n' \
-      "$(json_escape "If removal is ever pursued by the fork owners themselves: delete leaf-first. Deleting a fork network's ROOT promotes a child fork to become the new root, so the content survives naive root-first deletion.")"
+    # Stream findings first, then incomplete lookups, keeping large reports off argv.
+    {
+      for i in "${!FINDINGS_FULLNAME[@]}"; do
+        jq -cn --arg fork "${FINDINGS_FULLNAME[$i]}" --arg owner "${FINDINGS_OWNER[$i]}" \
+          --arg path "${FINDINGS_PATH[$i]}" --arg discovered_via "${FINDINGS_BASIS[$i]}" \
+          --arg parent "${FINDINGS_PARENT[$i]}" \
+          '$ARGS.named + {remediable:false, recommended_action:"outreach"}' || exit 2
+      done
+      for i in "${!INCOMPLETE_FULLNAME[@]}"; do
+        jq -cn --arg fork "${INCOMPLETE_FULLNAME[$i]}" --arg path "${INCOMPLETE_PATH[$i]}" \
+          '$ARGS.named' || exit 2
+      done
+    } | jq -cs --arg root "$root" --argjson count "$cand_count" --argjson degraded "$FP_DEGRADED" \
+      --argjson n "$nfindings" \
+      --arg note "If removal is ever pursued by the fork owners themselves: delete leaf-first. Deleting a fork network's ROOT promotes a child fork to become the new root, so the content survives naive root-first deletion." '
+      {action:"sweep", root:$root, candidates_checked:$count, fingerprint_degraded:$degraded,
+       findings: .[:$n], incomplete_lookups: .[$n:], leaf_first_removal_note:$note}
+    ' || die 2 "could not write sweep report"
   else
     if [[ $nfindings -eq 0 && ${#INCOMPLETE_FULLNAME[@]} -eq 0 ]]; then
       if [[ "$cand_count" -eq 0 ]]; then
@@ -429,27 +390,23 @@ do_warn_before_private() {
 
   local state_dir ts snap_file
   state_dir="${REPO_SCRUB_FORKS_STATE_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.loom/state/repo-scrub-forks}"
-  mkdir -p "$state_dir" 2>/dev/null || true
+  mkdir -p "$state_dir" || die 2 "fork list not saved: could not create ${state_dir}"
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
   snap_file="${state_dir}/$(printf '%s' "$root" | tr '/' '__')-forks-${ts}.json"
 
-  {
-    printf '{"root":"%s","captured_at":"%s","forks":[' "$(json_escape "$root")" "$ts"
-    local i first=true
-    for i in "${!FORK_FULLNAME[@]}"; do
-      [[ "$first" == true ]] && first=false || printf ','
-      printf '{"full_name":"%s","owner":"%s","default_branch":"%s","parent":"%s"}' \
-        "$(json_escape "${FORK_FULLNAME[$i]}")" "$(json_escape "${FORK_OWNER[$i]}")" \
-        "$(json_escape "${FORK_DEFAULT_BRANCH[$i]}")" "$(json_escape "${FORK_PARENT[$i]}")"
-    done
-    printf ']}\n'
-  } >"$snap_file"
-
-  local nforks="${#FORK_FULLNAME[@]}"
+  local i nforks="${#FORK_FULLNAME[@]}"
+  for i in "${!FORK_FULLNAME[@]}"; do
+    jq -cn --arg full_name "${FORK_FULLNAME[$i]}" --arg owner "${FORK_OWNER[$i]}" \
+      --arg default_branch "${FORK_DEFAULT_BRANCH[$i]}" --arg parent "${FORK_PARENT[$i]}" \
+      '$ARGS.named' || exit 2
+  done | jq -cs --arg root "$root" --arg ts "$ts" \
+    '{root:$root, captured_at:$ts, forks:.}' >"$snap_file" \
+    || die 2 "fork list not saved: could not write ${snap_file}"
 
   if [[ "$JSON_OUT" == true ]]; then
-    printf '{"action":"warn-before-private","root":"%s","fork_count":%s,"snapshot_file":"%s","has_forks":%s}\n' \
-      "$(json_escape "$root")" "$nforks" "$(json_escape "$snap_file")" "$([[ $nforks -gt 0 ]] && echo true || echo false)"
+    jq -cn --arg root "$root" --argjson count "$nforks" --arg file "$snap_file" '
+      {action:"warn-before-private", root:$root, fork_count:$count, snapshot_file:$file, has_forks:($count > 0)}
+    ' || die 2 "could not write warn-before-private report"
   else
     log "fork list captured BEFORE any visibility change: ${nforks} fork(s), snapshot written to ${snap_file}"
     if [[ $nforks -gt 0 ]]; then

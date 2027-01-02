@@ -132,9 +132,16 @@ Codex CLI scans `.agents/skills` in every directory from your working directory 
 
 **`$repo` is a router.** The umbrella skill keeps the canonical help body and a list of the `$repo-<verb>` skills; it no longer carries per-verb procedure copies.
 
-**Migration (one-time).** Installs from before this change have `.agents/skills/repo/references/` holding per-command copies. Re-running `install.sh`, or `resync-installed.sh`, removes those copies — only when `.agents/skills/repo/SKILL.md` carries the Repo Skills marker; an unmarked `repo/` is left untouched. The directory itself stays: it now holds the shared reference guides from `skills/repo/references/`, which the same run installs or refreshes. Re-runs are no-ops. If you had pinned a `references/` file in `.repo/resync-ignore`, re-point the pin at `.agents/skills/repo-<verb>/SKILL.md`.
+**Migration from per-command copies.** Older installs kept command procedures in `.agents/skills/repo/references/`. If `.agents/skills/repo/SKILL.md` carries the Repo Skills marker, reinstall and resync remove the old copies and refresh the shared guides from `skills/repo/references/`. Only a file named after one of those commands (`tidy.md`, `help.md` and so on) counts as a copy; any other file you keep there is left alone. [Check the preview before refreshing](#updating-an-existing-install).
 
-**Ownership.** Unlike `.claude/skills/repo/`, the `.agents/skills/` namespace is *shared* — Codex loads every skill any tool or person puts there. So the installer writes only `.agents/skills/repo/` and its own `.agents/skills/repo-<verb>/` directories, marks what it wrote, and refuses to overwrite a same-named skill it did not write; `uninstall.sh` applies the same test before removing anything, prunes the shared parent directories only when it emptied them, and leaves sibling skills alone. `.claude/skills/repo/scripts/resync-installed.sh` refreshes the Codex surface too and reports drift in it — but only when it is already installed, so a repo that declined it never has it added behind the operator's back.
+If you customized and pinned an old command copy, move your edits before the pin. A pin protects a file but does not copy its content. Changing the pin first lets the migration delete your edited copy.
+
+1. Keep `.agents/skills/repo/references/<verb>.md` pinned and reinstall with `install.sh`. From a version without per-command skills, the first resync can leave the new skill missing.
+2. Copy only your edits into the generated `.agents/skills/repo-<verb>/SKILL.md`. Keep the generated frontmatter and `repo-skills:codex-managed` marker.
+3. Check that the new file contains all your edits, then replace the old pin with `.agents/skills/repo-<verb>/SKILL.md`.
+4. Run `.claude/skills/repo/scripts/resync-installed.sh --dry-run`. It should list the new path as `pinned` and the old one as `would drop`. Rerun without `--dry-run` to apply.
+
+**Ownership.** Unlike `.claude/skills/repo/`, the `.agents/skills/` namespace is *shared* — Codex loads every skill any tool or person puts there. So the installer writes only `.agents/skills/repo/` and its own `.agents/skills/repo-<verb>/` directories, marks what it wrote, and refuses to overwrite a same-named skill it did not write; `uninstall.sh` applies the same test before removing anything, prunes the shared parent directories only when it emptied them, and leaves sibling skills alone. `.claude/skills/repo/scripts/resync-installed.sh` refreshes the Codex surface too and reports drift in it — but only when it is already installed, so a repo that declined it never has it added behind the operator's back. A marker reached through a symlink does not count. When `.agents` or `.agents/skills` is a link, or `.agents/skills/repo` is a link to anything but a linked install's channel, the marked skills behind it belong to wherever it points. Resync and uninstall name the link and change nothing behind it, and a copy-mode reinstall leaves a marked `repo` skill there alone. A resync whose source clone is too old to make this check refuses to run there; update the source clone and retry. The installer does not yet protect anything else behind a linked `.agents` or `.agents/skills`: it writes the Codex skills through the link when no `repo` skill is there, and it replaces or removes a linked install's `repo` link. Give a checkout its own `.agents/skills` directory before installing into it.
 
 ## Installation
 
@@ -248,37 +255,45 @@ from `PATH` or `REPO_GUARD_BIN`.
 
 ### Updating an existing install
 
-Installed surfaces are **copies**, so a fix merged here does not reach a repo
-that already installed. Refresh one from its recorded source clone without
-re-running the installer:
+For a copy install, preview changes from the recorded source clone in the
+consumer repository before applying them.
 
 ```bash
-# From inside the consumer repo
-.claude/skills/repo/scripts/resync-installed.sh --dry-run   # report drift, write nothing
-.claude/skills/repo/scripts/resync-installed.sh             # apply
+.claude/skills/repo/scripts/resync-installed.sh --dry-run
 ```
 
-It is idempotent, reports per-file created/updated/unchanged/skipped, skips
-symlinked (`--dev`) destinations, and **never removes a file** — a file with no
-source counterpart is named and left alone. Exit status is `0` in sync, `2` from
-`--dry-run` when drift was found, `1` on error. Add `--quiet` for a one-line
-summary (what a fleet-wide driver wants).
+**Check the preview for `would drop` before applying.** Resync can remove
+retired files, obsolete managed Codex skills and old command copies. In
+`.agents/skills/repo/references/`, a file named after an old command copy, such
+as `tidy.md`, counts as one even if you wrote or edited it. Before reinstalling
+or resyncing, move such a file outside the managed directory or pin its path as
+described below. Notes under other names stay, as
+[C7](INSTALLER-CONTRACT.md#c7--consumer-side-resync) requires. A source clone
+from before the fix for [#1657](https://github.com/2AMLogic/repo/issues/1657)
+can remove those too, so update the clone first.
 
-This is requirement C7 of [`INSTALLER-CONTRACT.md`](INSTALLER-CONTRACT.md), the
-normative installer contract this repo owns for the whole tool-package family
-(Loom, Anvil, Repo Skills, squad).
+To apply the changes, rerun the command without `--dry-run`.
+Resync is idempotent and reports per-file outcomes. It does not write through
+symlinked (`--dev`) destinations, but the Codex migration can remove an unpinned
+symlink named after an old command copy in `.agents/skills/repo/references/`.
+The link's target is kept.
+Resync exits with `0` when in sync, `2` when `--dry-run` finds drift and `1` on
+error. Add `--quiet` for a one-line summary.
 
 ### Keeping a local customization (`resync-ignore`)
 
 Because the installed surfaces are copies, **an edit to one of them reverts on
-the next install or resync.** A consumer declares a path its own by listing it
-in `.claude/skills/repo/resync-ignore` — one target-relative path per line, `#`
-comments and blank lines ignored, a trailing `/` pinning a whole subtree:
+the next install or resync.** For a copy install, list paths in
+`.repo/resync-ignore` or `.claude/skills/repo/resync-ignore`. Both files
+contribute to the same list. Use one target-relative path per line and a
+trailing `/` to pin a subtree. Blank lines and `#` comments are ignored.
 
 ```
 # keep our allowlist-drift wiring in /repo:scrub
 .claude/commands/repo/scrub.md
 .agents/skills/repo-scrub/SKILL.md
+# keep an edited old command copy until its edits are moved
+.agents/skills/repo/references/tidy.md
 ```
 
 `install.sh` and `resync-installed.sh` read the same list through
@@ -289,6 +304,9 @@ uninstall, so it still removes pinned paths — it just names them in the
 pre-removal preview first, so the operator can copy anything they want to keep.
 Every honored pin is reported; an entry that
 matches nothing is reported as a dead pin rather than silently doing nothing.
+A pin covers a file's permissions as well as its contents: neither writer sets
+a mode on a pinned path, so a pinned hook or helper script has to keep its own
+execute bit.
 Install bookkeeping (`install-metadata.json`, `.install-local.json`) is
 deliberately not pinnable — freezing the version stamp would make the consumer
 repo lie about what it has installed.
