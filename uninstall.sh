@@ -142,6 +142,10 @@ remove_settings_hook_entry() {  # <settings-path> <hook-key> <command> <label>
 
 TARGET=""
 YES=false
+# Read by merge_agents_hooks_json (lib/gitignore-check.sh). There is no preview
+# flag here, and an exported DRY_RUN must not skip one file of a real uninstall.
+# shellcheck disable=SC2034
+DRY_RUN=false
 GLOBAL=false
 for arg in "$@"; do
   case "$arg" in
@@ -280,35 +284,6 @@ agents_dir_is_linked() { [[ -L "$TARGET/${CODEX_SKILLS_ROOT_REL%/*}" ]]; }
 agents_hooks_has_ours() {
   agents_dir_is_linked && return 1
   agents_json_read_object "$TARGET/.agents/hooks.json" | agents_hooks_has_owned_entries 2>/dev/null
-}
-
-remove_agents_hooks_json() {
-  local hooks_json="$TARGET/.agents/hooks.json" hooks tmp
-  agents_dir_is_linked && return 0
-  [[ -e "$hooks_json" && ! -L "$hooks_json" ]] || return 0
-  command -v jq >/dev/null 2>&1 || return 0
-  hooks="$(agents_json_read_object "$hooks_json")" || {
-    warning "Skipping .agents/hooks.json cleanup: $hooks_json must contain one JSON object"
-    return 0
-  }
-  agents_hooks_has_owned_entries <<<"$hooks" || return 0
-  if ! tmp="$(mktemp "$TARGET/.agents/.hooks.XXXXXX")"; then
-    warning "Could not stage cleanup of $hooks_json"
-    return 0
-  fi
-  if jq 'del(.["repo-skills-guard"], .["repo-skills-handoff"])' <<<"$hooks" >"$tmp"; then
-    if jq -e 'length == 0' "$tmp" >/dev/null 2>&1; then
-      rm -f "$tmp" "$hooks_json"
-      success "Removed .agents/hooks.json (no remaining hooks)"
-    elif agents_json_replace "$tmp" "$hooks_json"; then
-      success "Removed Repo Skills hooks from .agents/hooks.json"
-    else
-      rm -f "$tmp"
-      warning "Failed to replace $hooks_json — left unchanged"
-    fi
-  else
-    rm -f "$tmp"
-  fi
 }
 
 agents_md_has_separate_block() {
@@ -496,7 +471,8 @@ elif [[ -d "$CODEX_SKILL_DIR" ]]; then
   warning "Left $CODEX_SKILL_REL/ in place: its SKILL.md carries no Repo Skills marker,"
   warning "so it was authored elsewhere. Remove it by hand if you do want it gone."
 fi
-remove_agents_hooks_json
+# Left alone, and already reported above, when the file or `.agents` is a link.
+agents_dir_is_linked || [[ -L "$TARGET/.agents/hooks.json" ]] || merge_agents_hooks_json false false
 remove_agents_local_ignore "$TARGET"
 agents_link >/dev/null || rmdir "$TARGET/$CODEX_SKILLS_ROOT_REL" "$TARGET/$(dirname "$CODEX_SKILLS_ROOT_REL")" 2>/dev/null || true
 

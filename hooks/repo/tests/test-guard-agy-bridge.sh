@@ -420,6 +420,18 @@ HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_CLEAN" >/dev/null 2>&1
 assert_absent "uninstall deletes .agents/hooks.json when empty" "$T_CLEAN/.agents/hooks.json"
 assert_absent "uninstall prunes empty .agents/ directory" "$T_CLEAN/.agents"
 
+# install.sh's preview flag is a shell global, and uninstall.sh shares the hook
+# editor that reads it. An exported DRY_RUN must not leave wiring behind that
+# points at the hooks the same run deletes.
+T_ENV_DRY="$(new_target agy-uninstall-env-dry-run)"
+install_into "$T_ENV_DRY" >/dev/null
+assert_file "fixture: the install wired .agents/hooks.json" "$T_ENV_DRY/.agents/hooks.json"
+ENV_DRY_OUT="$(DRY_RUN=true HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_ENV_DRY" 2>&1)"
+assert_eq "uninstall with DRY_RUN=true exported exits 0" "0" "$?"
+assert_absent "uninstall with DRY_RUN=true exported removes the payload" "$T_ENV_DRY/.claude/skills/repo"
+assert_absent "uninstall with DRY_RUN=true exported removes the Antigravity wiring too" "$T_ENV_DRY/.agents/hooks.json"
+assert_not_contains "uninstall with DRY_RUN=true exported prints no preview line" "$ENV_DRY_OUT" "(drop repo-skills-guard and repo-skills-handoff)"
+
 # A stream of JSON objects is not a hook configuration. In particular,
 # deleting Repo Skills keys from the last object can leave it empty even
 # though the first object contained consumer hooks.
@@ -427,6 +439,17 @@ T_INVALID_HOOKS="$(new_target agy-invalid-hooks)"
 install_into "$T_INVALID_HOOKS" >/dev/null
 printf '%s\n' '{"mine":{}}' '{"repo-skills-handoff":{}}' '' >"$SCRATCH/invalid-hooks.json"
 cp "$SCRATCH/invalid-hooks.json" "$T_INVALID_HOOKS/.agents/hooks.json"
+# The preview refuses what the real run refuses (#1697): it carries the
+# diagnostic and never promises the merge the install then declines.
+INVALID_PREVIEW_OUT="$(install_into "$T_INVALID_HOOKS" --dry-run)"; INVALID_PREVIEW_RC=$?
+assert_eq "--dry-run exits 0 over a hook file with multiple JSON objects" "0" "$INVALID_PREVIEW_RC"
+assert_contains "--dry-run diagnoses a hook file with multiple JSON objects" "$INVALID_PREVIEW_OUT" "must contain one JSON object"
+assert_not_contains "--dry-run promises no merge of an invalid hook file" "$INVALID_PREVIEW_OUT" "merge repo-skills-handoff"
+INVALID_NOCODEX_PREVIEW_OUT="$(install_into "$T_INVALID_HOOKS" --dry-run --no-codex)"
+assert_contains "--dry-run --no-codex diagnoses a hook file with multiple JSON objects" "$INVALID_NOCODEX_PREVIEW_OUT" "must contain one JSON object"
+assert_not_contains "--dry-run --no-codex promises no removal from an invalid hook file" "$INVALID_NOCODEX_PREVIEW_OUT" "drop repo-skills-guard and repo-skills-handoff"
+cmp -s "$SCRATCH/invalid-hooks.json" "$T_INVALID_HOOKS/.agents/hooks.json"
+assert_eq "the previews leave an invalid hook file byte for byte" "0" "$?"
 INVALID_INSTALL_OUT="$(install_into "$T_INVALID_HOOKS")"
 assert_contains "install diagnoses a hook file with multiple JSON objects" "$INVALID_INSTALL_OUT" "must contain one JSON object"
 INVALID_UNINSTALL_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_INVALID_HOOKS" 2>&1)"
@@ -454,9 +477,23 @@ ln -sfn ../config/agy.json "$T_HOOK_LINK/.agents/hooks.json"
 printf '%s\n' '{"mine":{},"repo-skills-handoff":{}}' >"$T_HOOK_LINK/config/agy.json"
 git -C "$T_HOOK_LINK" add config/agy.json
 HOOK_LINK_OUT="$(HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_HOOK_LINK" 2>&1)"
-assert_contains "uninstall diagnoses a symlinked hook file" "$HOOK_LINK_OUT" "is a symlink"
+assert_eq "uninstall diagnoses a symlinked hook file once" "1" "$(grep -c "is a symlink" <<<"$HOOK_LINK_OUT")"
 assert_eq "uninstall preserves the tracked hook symlink and its target" "" \
     "$(git -C "$T_HOOK_LINK" diff -- .agents/hooks.json config/agy.json)"
+
+# Nor does it edit another checkout's hook file through a linked `.agents` (#1692).
+T_DIR_LINK="$(new_target agy-dir-link)"
+T_DIR_LINK_OTHER="$(new_target agy-dir-link-other)"
+install_into "$T_DIR_LINK" >/dev/null
+install_into "$T_DIR_LINK_OTHER" >/dev/null
+rm -rf "$T_DIR_LINK/.agents"
+ln -s "$T_DIR_LINK_OTHER/.agents" "$T_DIR_LINK/.agents"
+cp "$T_DIR_LINK_OTHER/.agents/hooks.json" "$SCRATCH/dir-link-hooks.json"
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_DIR_LINK" >/dev/null 2>&1
+assert_eq "uninstall exits 0 when .agents links to another checkout" "0" "$?"
+assert_absent "...and removes this checkout's payload" "$T_DIR_LINK/.claude/skills/repo"
+cmp -s "$SCRATCH/dir-link-hooks.json" "$T_DIR_LINK_OTHER/.agents/hooks.json"
+assert_eq "...and leaves the other checkout's hook file byte for byte" "0" "$?"
 
 # --no-guard omits repo-skills-guard and removes it if previously wired
 T_NOGUARD="$(new_target agy-noguard)"
@@ -882,6 +919,7 @@ T_L1="$(new_target agy-link-fresh)"
 printf '# Agents\n' > "$T_L1/AGENTS.md"
 link_into "$T_L1" --dry-run
 assert_contains "linked dry run previews Antigravity discovery" "$LINK6_OUT" "register linked Repo Skills for Antigravity discovery"
+assert_contains "linked dry run previews the hooks.json merge" "$LINK6_OUT" "merge repo-skills-handoff + repo-skills-guard"
 assert_absent "linked dry run creates no discovery manifest" "$T_L1/.agents/skills.json"
 link_into "$T_L1"
 assert_eq "fresh --link exits 0" "0" "$LINK6_RC"
@@ -942,6 +980,34 @@ assert_not_contains "copy stays silent about a hook file that a \`!\` rule resto
     "$output" ".agents/hooks.json  <-"
 clone_visible_files "$target" || exit 1
 assert_file "a clone gets the restored hook wiring" "$target-clone/.agents/hooks.json"
+
+# The linked preview refuses what the real link refuses (#1697). A hook file
+# holding more than one JSON object is diagnosed in the plan, never promised
+# as a merge, and the link that follows still declines it and keeps every byte.
+T_LINK_INVALID="$(new_target agy-link-invalid-hooks)"
+mkdir -p "$T_LINK_INVALID/.agents"
+printf '%s\n' '{"mine":{}}' '{"repo-skills-handoff":{}}' '' >"$T_LINK_INVALID/.agents/hooks.json"
+cp "$T_LINK_INVALID/.agents/hooks.json" "$SCRATCH/linked-invalid-hooks.json"
+LINK_INVALID_STATUS="$(git -C "$T_LINK_INVALID" status --porcelain)"
+link_into "$T_LINK_INVALID" --dry-run
+assert_eq "linked dry run exits 0 over a hook file with multiple JSON objects" "0" "$LINK6_RC"
+assert_contains "linked dry run diagnoses a hook file with multiple JSON objects" "$LINK6_OUT" "must contain one JSON object"
+assert_not_contains "linked dry run promises no merge of an invalid hook file" "$LINK6_OUT" "merge repo-skills-handoff"
+assert_eq "linked dry run leaves the invalid hook consumer untouched" "$LINK_INVALID_STATUS" "$(git -C "$T_LINK_INVALID" status --porcelain)"
+cmp -s "$SCRATCH/linked-invalid-hooks.json" "$T_LINK_INVALID/.agents/hooks.json"
+assert_eq "linked dry run leaves the invalid hook file byte for byte" "0" "$?"
+link_into "$T_LINK_INVALID"
+assert_eq "fresh --link exits 0 over a hook file with multiple JSON objects" "0" "$LINK6_RC"
+assert_contains "linked install diagnoses a hook file with multiple JSON objects" "$LINK6_OUT" "must contain one JSON object"
+assert_not_contains "linked install claims no update of an invalid hook file" "$LINK6_OUT" "Updated Repo Skills hooks"
+cmp -s "$SCRATCH/linked-invalid-hooks.json" "$T_LINK_INVALID/.agents/hooks.json"
+assert_eq "linked install leaves the invalid hook file byte for byte" "0" "$?"
+link_into "$T_LINK_INVALID" --no-codex --dry-run
+assert_contains "linked --no-codex dry run diagnoses a hook file with multiple JSON objects" "$LINK6_OUT" "must contain one JSON object"
+assert_not_contains "linked --no-codex dry run promises no removal from an invalid hook file" "$LINK6_OUT" "drop repo-skills-guard and repo-skills-handoff"
+HOME="$FAKE_HOME" bash "$UNINSTALL_SH" -y "$T_LINK_INVALID" >/dev/null 2>&1
+cmp -s "$SCRATCH/linked-invalid-hooks.json" "$T_LINK_INVALID/.agents/hooks.json"
+assert_eq "linked uninstall leaves the invalid hook file byte for byte" "0" "$?"
 
 T_HIDDEN_LINK="$(new_target agy-hidden-link)"
 printf '# Consumer instructions\n' > "$T_HIDDEN_LINK/AGENTS.md"
@@ -1019,9 +1085,276 @@ done
 T_L3="$(new_target agy-link-convert)"
 HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_L3" >/dev/null 2>&1 </dev/null
 assert_file "copy install wrote the Claude reference" "$T_L3/.claude/skills/repo/references/shared-guide.md"
+# The preview decides the guard as the link does, once the copy install's own
+# entries are gone: previewed_guard and the installed keys must agree.
+previewed_guard() {  # <--link --dry-run output> — true | false | none
+    case "$1" in
+        *".agents/hooks.json (merge repo-skills-handoff + repo-skills-guard; idempotent)"*) echo true ;;
+        *".agents/hooks.json (merge repo-skills-handoff; drop repo-skills-guard; idempotent)"*) echo false ;;
+        *) echo none ;;
+    esac
+}
+T_L3_SETTINGS="$(cat "$T_L3/.claude/settings.json")"
+T_L3_HOOKS="$(cat "$T_L3/.agents/hooks.json")"
+link_into "$T_L3" --dry-run
+assert_eq "copy -> --link --dry-run exits 0" "0" "$LINK6_RC"
+L3_PREVIEWED="$(previewed_guard "$LINK6_OUT")"
+assert_eq "the copy -> link preview keeps the guard" "true" "$L3_PREVIEWED"
+assert_not_contains "...and does not take the copy install's guard for another tool's" "$LINK6_OUT" "another destructive-command guard is already wired"
+assert_eq "...and leaves settings.json as it was" "$T_L3_SETTINGS" "$(cat "$T_L3/.claude/settings.json")"
+assert_eq "...and leaves .agents/hooks.json as it was" "$T_L3_HOOKS" "$(cat "$T_L3/.agents/hooks.json")"
 link_into "$T_L3"
 assert_eq "copy -> --link converts shipped references (exit 0)" "0" "$LINK6_RC"
+assert_eq "the link installs the guard decision the preview named" "$L3_PREVIEWED" "$(jq 'has("repo-skills-guard")' "$T_L3/.agents/hooks.json")"
+
+# Another tool's guard beside the copy install's own is still deferred to.
+T_L3_OTHER="$(new_target agy-link-convert-other-guard)"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_L3_OTHER" >/dev/null 2>&1 </dev/null
+jq '.hooks.PreToolUse += [{matcher:"Bash",hooks:[{type:"command",command:"${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh"}]}]' \
+    "$T_L3_OTHER/.claude/settings.json" >"$SCRATCH/other-guard.json"
+cp "$SCRATCH/other-guard.json" "$T_L3_OTHER/.claude/settings.json"
+link_into "$T_L3_OTHER" --dry-run
+L3_PREVIEWED="$(previewed_guard "$LINK6_OUT")"
+assert_eq "the copy -> link preview defers to another tool's guard" "false" "$L3_PREVIEWED"
+link_into "$T_L3_OTHER"
+assert_eq "copy -> --link beside another guard exits 0" "0" "$LINK6_RC"
+assert_eq "...and the link defers as previewed" "$L3_PREVIEWED" "$(jq 'has("repo-skills-guard")' "$T_L3_OTHER/.agents/hooks.json")"
 if [[ -L "$T_L3/.claude/skills/repo" ]]; then ok "converted consumer links .claude/skills/repo"; else no "converted consumer links .claude/skills/repo" "$LINK6_OUT"; fi
+
+# The link and its preview stage settings.json, which can hold secrets, in one
+# private directory and read the guard decision from that copy. A fault or a
+# cancellation must leave no copy behind and announce no decision. The shims
+# fail a rename out of the private directory, fail or cancel at the guard
+# lookup, and save settings.json from another process just before it is staged.
+FAULT_BIN="$SCRATCH/fault-bin"
+mkdir -p "$FAULT_BIN"
+cat >"$FAULT_BIN/mktemp" <<EOF
+#!/usr/bin/env bash
+if [[ "\$FAULT" == save && "\$*" == *"/.claude/.settings."* ]]; then
+    cp "$SCRATCH/fault-save.json" "$SCRATCH/fault-save.tmp"
+    "$(command -v mv)" -f "$SCRATCH/fault-save.tmp" "\$FAULT_TARGET/.claude/settings.json"
+    : >"$SCRATCH/fault-saved"
+fi
+exec "$(command -v mktemp)" "\$@"
+EOF
+cat >"$FAULT_BIN/mv" <<EOF
+#!/usr/bin/env bash
+if [[ "\$FAULT" == rename && "\$*" == *"/repo-settings."* ]]; then exit 1; fi
+exec "$(command -v mv)" "\$@"
+EOF
+cat >"$FAULT_BIN/jq" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1 \$2 \$3" == "-c --arg previous" ]]; then
+    : >"$SCRATCH/fault-lookup"
+    if [[ "\$FAULT" == lookup ]]; then exit 5; fi
+    if [[ "\$FAULT" == cancel ]]; then kill -TERM "\$(cat "$SCRATCH/fault-pid")"; fi
+fi
+exec "$(command -v jq)" "\$@"
+EOF
+chmod +x "$FAULT_BIN/mktemp" "$FAULT_BIN/mv" "$FAULT_BIN/jq"
+# SIGTERM only: a suite started in the background inherits SIGINT ignored, and
+# the installer could not trap it. Both handlers exit the same way.
+fault_link() {  # <rename|lookup|cancel|save> <target> [install.sh args...] — FAULT_RC / FAULT_OUT / FAULT_TMP
+    local fault="$1" t="$2"; shift 2
+    FAULT_TMP="$(mktemp -d "$SCRATCH/fault-tmp.XXXXXX")"
+    rm -f "$SCRATCH/fault-lookup" "$SCRATCH/fault-saved"
+    FAULT="$fault" FAULT_TARGET="$t" TMPDIR="$FAULT_TMP" HOME="$FAKE_HOME" PATH="$FAULT_BIN:$PATH" \
+        bash "$SRC_REFS/install.sh" --link --root "$LINK_ROOT6" -y "$@" "$t" >"$SCRATCH/fault-out" 2>&1 </dev/null &
+    echo "$!" >"$SCRATCH/fault-pid"
+    wait "$!"
+    FAULT_RC=$?
+    FAULT_OUT="$(cat "$SCRATCH/fault-out")"
+}
+consumer_state() {  # <target> — every path with its checksum or link target
+    (cd "$1" && find . -path ./.git -prune -o \( -type f -o -type l \) -print | LC_ALL=C sort |
+        while IFS= read -r f; do
+            if [[ -L "$f" ]]; then echo "$f -> $(readlink "$f")"; else echo "$f $(cksum <"$f")"; fi
+        done)
+}
+T_FAULT="$(new_target agy-link-fault)"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_FAULT" >/dev/null 2>&1 </dev/null
+FAULT_STATE="$(consumer_state "$T_FAULT")"
+assert_contains "fixture: the copy install wired settings.json" "$FAULT_STATE" "./.claude/settings.json"
+
+for fault in rename lookup cancel; do
+    fault_link "$fault" "$T_FAULT" --dry-run
+    if [[ "$fault" == cancel ]]; then
+        assert_eq "a preview cancelled at the guard lookup exits 143" "143" "$FAULT_RC"
+    else
+        assert_eq "a preview under the $fault fault exits 0" "0" "$FAULT_RC"
+        assert_contains "...and says why there is no plan" "$FAULT_OUT" "The hooks cannot be merged into"
+    fi
+    if [[ "$fault" != rename ]]; then assert_file "...after reaching the guard lookup" "$SCRATCH/fault-lookup"; fi
+    assert_eq "...and announces no guard decision for .agents/hooks.json" "none" "$(previewed_guard "$FAULT_OUT")"
+    assert_not_contains "...nor one for settings.json" "$FAULT_OUT" "PreToolUse"
+    assert_eq "...and leaves no scratch file" "" "$(ls -A "$FAULT_TMP")"
+    assert_eq "...and leaves the consumer untouched" "$FAULT_STATE" "$(consumer_state "$T_FAULT")"
+done
+for fault in rename lookup; do
+    fault_link "$fault" "$T_FAULT"
+    assert_eq "a link under the $fault fault exits 1" "1" "$FAULT_RC"
+    assert_eq "...and leaves no scratch file" "" "$(ls -A "$FAULT_TMP")"
+    assert_eq "...and leaves the copy install untouched" "$FAULT_STATE" "$(consumer_state "$T_FAULT")"
+done
+
+# The linked -> copy switch edits settings.json without that private directory.
+T_UNLINK="$(new_target agy-unlink-fault)"
+link_into "$T_UNLINK"
+FAULT_STATE="$(cat "$T_UNLINK/.claude/settings.json")"
+FAULT_TMP="$(mktemp -d "$SCRATCH/fault-tmp.XXXXXX")"
+FAULT=rename TMPDIR="$FAULT_TMP" HOME="$FAKE_HOME" PATH="$FAULT_BIN:$PATH" \
+    bash "$SRC_REFS/install.sh" -y "$T_UNLINK" >/dev/null 2>&1 </dev/null
+assert_eq "a linked -> copy switch under the rename fault exits 1" "1" "$?"
+assert_eq "...and leaves no copy of the settings in scratch storage" "" "$(find "$FAULT_TMP" -name 'repo-settings.*')"
+assert_eq "...and leaves settings.json as it was" "$FAULT_STATE" "$(cat "$T_UNLINK/.claude/settings.json")"
+
+# One decision for both files, read from the settings that are published: a
+# save that lands just before staging must not leave both runtimes without a
+# guard, nor one Bash block with two.
+OTHER_GUARD="\${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh"
+jq -n --arg c "$OTHER_GUARD" \
+    '{hooks:{PreToolUse:[{matcher:"Bash",hooks:[{type:"command",command:$c}]}]}}' >"$SCRATCH/with-other-guard.json"
+printf '%s\n' '{"env":{"test":"edit"}}' >"$SCRATCH/without-other-guard.json"
+bash_guards() {  # <target> — one word per Bash PreToolUse command: other | ours
+    jq -r --arg c "$OTHER_GUARD" '[.hooks.PreToolUse[]? | select(.matcher == "Bash") | .hooks[] |
+        if .command == $c then "other" else "ours" end] | join(" ")' "$1/.claude/settings.json"
+}
+for saved in without with; do
+    if [[ "$saved" == with ]]; then before=without guards=other agy=false; else before=with guards=ours agy=true; fi
+    T_SAVE="$(new_target "agy-link-save-$saved")"
+    mkdir -p "$T_SAVE/.claude"
+    cp "$SCRATCH/$before-other-guard.json" "$T_SAVE/.claude/settings.json"
+    cp "$SCRATCH/$saved-other-guard.json" "$SCRATCH/fault-save.json"
+    fault_link save "$T_SAVE"
+    assert_eq "a link exits 0 when settings $saved another guard are saved at staging" "0" "$FAULT_RC"
+    assert_file "...and the fixture did save them" "$SCRATCH/fault-saved"
+    assert_eq "...and settings.json has one Bash guard" "$guards" "$(bash_guards "$T_SAVE")"
+    assert_eq "...and .agents/hooks.json follows the same decision" "$agy" "$(jq 'has("repo-skills-guard")' "$T_SAVE/.agents/hooks.json")"
+    assert_eq "...and no staged settings are left" "" "$(find "$T_SAVE/.claude" -name '.settings.*')"
+done
+
+# The same race on .agents/hooks.json: another tool saves the file while the
+# editor computes its change. The save must survive, whether the edit would
+# have deleted the file or replaced it. The shims save at the ownership check
+# or at staging; `churn` saves new contents at every staging.
+SAVE_BIN="$SCRATCH/hooks-save-bin"
+mkdir -p "$SAVE_BIN"
+cat >"$SAVE_BIN/save" <<EOF
+#!/usr/bin/env bash
+if [[ "\$SAVE_AT" == churn ]]; then
+    echo x >>"$SCRATCH/hooks-saved"
+    printf '{"repo-skills-handoff":{},"save":%s}\n' "\$(wc -l <"$SCRATCH/hooks-saved")" >"$SCRATCH/hooks-save.json"
+else
+    : >"$SCRATCH/hooks-saved"
+fi
+cp "$SCRATCH/hooks-save.json" "$SCRATCH/hooks-save.tmp"
+mv -f "$SCRATCH/hooks-save.tmp" "\$SAVE_TARGET/.agents/hooks.json"
+EOF
+cat >"$SAVE_BIN/jq" <<EOF
+#!/usr/bin/env bash
+"$(command -v jq)" "\$@"
+rc=\$?
+if [[ "\$SAVE_AT" == check && \$rc == 0 && "\$*" == *'has("repo-skills-handoff") or has("repo-skills-guard")'* ]]; then
+    "$SAVE_BIN/save"
+fi
+exit \$rc
+EOF
+cat >"$SAVE_BIN/mktemp" <<EOF
+#!/usr/bin/env bash
+if [[ "\$SAVE_AT" == stage || "\$SAVE_AT" == churn ]] && [[ "\$*" == *"/.agents/.hooks."* ]]; then "$SAVE_BIN/save"; fi
+exec "$(command -v mktemp)" "\$@"
+EOF
+chmod +x "$SAVE_BIN/save" "$SAVE_BIN/jq" "$SAVE_BIN/mktemp"
+save_during() {  # <check|stage|churn> <copy|linked|uninstall> <target> [install.sh args...] — SAVE_RC / SAVE_OUT
+    local at="$1" run="$2" t="$3"; shift 3
+    local -a cmd=(bash "$SRC_REFS/install.sh" -y)
+    case "$run" in
+        linked) cmd+=(--link --root "$LINK_ROOT6") ;;
+        uninstall) cmd=(bash "$UNINSTALL_SH" -y) ;;
+    esac
+    rm -f "$SCRATCH/hooks-saved"
+    SAVE_OUT="$(SAVE_AT="$at" SAVE_TARGET="$t" HOME="$FAKE_HOME" PATH="$SAVE_BIN:$PATH" \
+        "${cmd[@]}" "$@" "$t" 2>&1 </dev/null)"
+    SAVE_RC=$?
+}
+hook_keys() { jq -rs 'map(keys | join(" ")) | join(" | ")' "$1/.agents/hooks.json" 2>&1; }
+
+T_RACE_COPY="$(new_target agy-hooks-save-copy)"
+HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_RACE_COPY" >/dev/null 2>&1 </dev/null
+T_RACE_LINKED="$(new_target agy-hooks-save-linked)"
+link_into "$T_RACE_LINKED"
+for run in copy linked uninstall; do
+    fixture="$T_RACE_COPY"; args=(--no-codex)
+    if [[ "$run" == linked ]]; then fixture="$T_RACE_LINKED"; fi
+    if [[ "$run" == uninstall ]]; then args=(); fi
+    for at in check stage; do
+        for saved in only beside invalid; do
+            T_RACE="$SCRATCH/agy-hooks-save-$run-$at-$saved"
+            cp -R "$fixture" "$T_RACE"
+            case "$saved" in
+                only)   # our keys alone: the edit would delete the file
+                    jq '.["loom-guards"] = {}' "$fixture/.agents/hooks.json" >"$SCRATCH/hooks-save.json"
+                    want="loom-guards" ;;
+                beside) # a sibling is already there: the edit would replace the file
+                    jq '.mine = {}' "$fixture/.agents/hooks.json" >"$T_RACE/.agents/hooks.json"
+                    jq '.["loom-guards"] = {}' "$T_RACE/.agents/hooks.json" >"$SCRATCH/hooks-save.json"
+                    want="loom-guards mine" ;;
+                invalid)
+                    cp "$SCRATCH/invalid-hooks.json" "$SCRATCH/hooks-save.json"
+                    want="mine | repo-skills-handoff" ;;
+            esac
+            save_during "$at" "$run" "$T_RACE" ${args[@]+"${args[@]}"}
+            label="$run removal, save at $at ($saved)"
+            assert_eq "$label: exits 0" "0" "$SAVE_RC"
+            assert_file "$label: the fixture did save" "$SCRATCH/hooks-saved"
+            assert_eq "$label: keeps what was saved" "$want" "$(hook_keys "$T_RACE")"
+            if [[ "$saved" == invalid ]]; then
+                cmp -s "$SCRATCH/invalid-hooks.json" "$T_RACE/.agents/hooks.json"
+                assert_eq "$label: leaves the saved file byte for byte" "0" "$?"
+                assert_contains "$label: diagnoses it" "$SAVE_OUT" "must contain one JSON object"
+            fi
+            assert_eq "$label: leaves no staged file" "" "$(find "$T_RACE/.agents" -name '.hooks.*')"
+        done
+    done
+done
+
+# An install merges into what was saved, also when there was no file to read.
+for run in copy linked; do
+    for before in absent present; do
+        T_RACE="$(new_target "agy-hooks-save-merge-$run-$before")"
+        mkdir -p "$T_RACE/.agents"
+        if [[ "$before" == present ]]; then printf '{"mine":{}}\n' >"$T_RACE/.agents/hooks.json"; fi
+        printf '{"loom-guards":{},"mine":{}}\n' >"$SCRATCH/hooks-save.json"
+        save_during stage "$run" "$T_RACE"
+        assert_eq "$run install, save at staging (hook file $before): exits 0" "0" "$SAVE_RC"
+        assert_file "...and the fixture did save" "$SCRATCH/hooks-saved"
+        assert_eq "...and both the save and our keys are there" \
+            "loom-guards mine repo-skills-guard repo-skills-handoff" "$(hook_keys "$T_RACE")"
+    done
+done
+
+# A file that never settles is left as last saved, with a warning.
+T_RACE="$SCRATCH/agy-hooks-save-churn"
+cp -R "$T_RACE_COPY" "$T_RACE"
+save_during churn copy "$T_RACE" --no-codex
+assert_eq "a hook file saved at every attempt: exits 0" "0" "$SAVE_RC"
+assert_contains "...and says so" "$SAVE_OUT" "kept changing during the edit"
+cmp -s "$SCRATCH/hooks-save.json" "$T_RACE/.agents/hooks.json"
+assert_eq "...and keeps the last save byte for byte" "0" "$?"
+assert_eq "...and leaves no staged file" "" "$(find "$T_RACE/.agents" -name '.hooks.*')"
+
+# Settings the link refuses are refused in the preview too, guard or no guard.
+printf '%s\n' '{"env":{}}' '{"hooks":{}}' >"$T_FAULT/.claude/settings.json"
+FAULT_STATE="$(consumer_state "$T_FAULT")"
+for policy in --yes --no-guard; do
+    link_into "$T_FAULT" "$policy" --dry-run
+    assert_eq "--link $policy --dry-run exits 0 over invalid settings.json" "0" "$LINK6_RC"
+    assert_contains "...and diagnoses the file" "$LINK6_OUT" "The hooks cannot be merged into"
+    assert_not_contains "...and promises no write" "$LINK6_OUT" "Would write:"
+    link_into "$T_FAULT" "$policy"
+    assert_eq "--link $policy refuses the same settings.json" "1" "$LINK6_RC"
+    assert_eq "...and changes nothing" "$FAULT_STATE" "$(consumer_state "$T_FAULT")"
+done
 
 T_L4="$(new_target agy-link-foreign)"
 HOME="$FAKE_HOME" bash "$SRC_REFS/install.sh" -y "$T_L4" >/dev/null 2>&1 </dev/null
